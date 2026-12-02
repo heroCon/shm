@@ -1,3 +1,4 @@
+import gc
 import multiprocessing as mp
 import os
 
@@ -67,6 +68,46 @@ def test_loan_is_bounded_and_received_loans_are_read_only():
     assert bytes(taken_b) == b"abyz"
     first.release(id_a)
     second.release(id_b)
+
+
+def _view_from_dropped_topic(name):
+    topic = shm_pubsub.Topic(name)
+    pub = topic.publisher()
+    sub = topic.subscriber()
+    pub.publish(b"keep")
+    taken, _ident = sub.take()
+    return taken.memoryview()
+
+
+def test_view_keeps_topic_mapped():
+    view = _view_from_dropped_topic("/shm_pubsub_py_keep_%d" % os.getpid())
+    gc.collect()
+    assert bytes(view) == b"keep"
+
+
+def test_published_and_released_loans_are_invalid():
+    name = "/shm_pubsub_py_inval_%d" % os.getpid()
+    topic = shm_pubsub.Topic(name)
+    pub = topic.publisher()
+    sub = topic.subscriber()
+    view, ident = pub.loan(2)
+    view[:] = b"hi"
+    pub.publish_loan(ident)
+    for action in (lambda: view.__setitem__(slice(None), b"no"), lambda: bytes(view)):
+        try:
+            action()
+            raise AssertionError("published loan still usable")
+        except ValueError:
+            pass
+    taken, rid = sub.take()
+    assert bytes(taken) == b"hi"
+    sub.release(rid)
+    try:
+        bytes(taken)
+        raise AssertionError("released loan still readable")
+    except ValueError:
+        pass
+    assert topic.free_blocks() == 256
 
 
 def test_multiprocess():
