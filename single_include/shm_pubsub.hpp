@@ -1332,6 +1332,9 @@ class Topic {
           targets |= member_bit(j);
         }
       }
+      // The recheck below may filter every target out; the pins announced
+      // here still have to be cleared, or reclaimers wait on them forever.
+      const uint64_t announced = targets;
       if (targets) {
         slot.pinned.store(targets, std::memory_order_relaxed);
         // Pairs with the fence in reclaim_slot(): either this publisher sees
@@ -1389,7 +1392,7 @@ class Topic {
         if (!any_blocked) drop_own(id);
         end();
       }
-      if (targets) slot.pinned.store(0, std::memory_order_release);
+      if (announced) slot.pinned.store(0, std::memory_order_release);
       held_ -= static_cast<uint32_t>(count);
       slot.stats.held_loans.store(held_, std::memory_order_relaxed);
       // Pairs with the fence in wait_take(): either the waiter sees the
@@ -2390,7 +2393,11 @@ class Topic {
     auto& rec = group(g);
     const uint64_t bit = member_bit(i);
     const uint64_t previous = rec.member_mask.fetch_and(~bit, std::memory_order_acq_rel);
-    if (previous == bit && !detail::policy_durable(rec.policy.load(std::memory_order_relaxed))) {
+    // Test the remaining mask, not whether this call cleared the last bit: a
+    // reclaimer resuming a leave that died mid-drain finds the bit already
+    // gone and must still finish the drain.
+    if ((previous & ~bit) == 0 &&
+        !detail::policy_durable(rec.policy.load(std::memory_order_relaxed))) {
       drain_group(rec.queue);
     }
   }
