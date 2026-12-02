@@ -148,8 +148,51 @@ static bool run_point(const char* point, int hit, bool garbage_only) {
   return recovered && conserved && works && report.inconsistencies == 0;
 }
 
+// The last member of a non-durable group dies partway through discarding the
+// backlog on unsubscribe. Reclaiming it must finish the discard, so a later
+// member does not receive messages from before the group emptied.
+static bool interrupted_last_leave() {
+  ScopedName name("crash_drain");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  Topic topic(o);
+  SubscriberOptions worker;
+  worker.group = 2;
+  const pid_t child = fork();
+  if (child == 0) {
+    setenv("SHM_PUBSUB_CRASH_AT", "group.drain_after_release:1", 1);
+    Topic t(o);
+    Topic::Publisher pub(t);
+    Topic::Subscriber member(t, worker);
+    for (int i = 0; i < 4; ++i) {
+      if (pub.publish_copy("old", 3).delivered != 1) _exit(10);
+    }
+    member.unsubscribe();
+    _exit(0);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)) {
+    std::fprintf(stderr, "interrupted_last_leave: point not reached (status %d)\n", status);
+    return false;
+  }
+  topic.collect_garbage();
+  shm_pubsub::RecoveryReport report;
+  const bool recovered = recover_fully(topic, report);
+  const auto snap = topic.snapshot();
+  Topic::Subscriber late(topic, worker);
+  Topic::ReadLoan loan;
+  const Status first = late.take(loan);
+  std::printf("interrupted last leave: recovered=%d depth=%llu free=%u/%u take=%s\n", recovered,
+              static_cast<unsigned long long>(snap.groups[1].queue_depth), snap.free_blocks,
+              Topic::kBlockCount, shm_pubsub::to_string(first));
+  return recovered && snap.groups[1].members == 0 && snap.groups[1].queue_depth == 0 &&
+         snap.free_blocks == Topic::kBlockCount && first == Status::kWouldBlock;
+}
+
 int main() {
   int failures = 0;
+  if (!interrupted_last_leave()) ++failures;
   for (size_t p = 0; p < shm_pubsub::detail::kFaultPointCount; ++p) {
     const int hits[] = {1, 2, 3, 5};
     for (int hit : hits) {
