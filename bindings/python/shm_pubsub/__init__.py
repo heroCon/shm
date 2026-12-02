@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import weakref
 from pathlib import Path
 
 OK = 0
@@ -26,23 +27,37 @@ class Loan:
     private subscribers share the block, so a write would change what the
     others receive. Assignment is bounded by the loan; a slice uses the same
     rules as a memoryview of this length.
+
+    The loan keeps its endpoint (and so the mapping) alive. Publishing or
+    releasing it invalidates the Loan; a memoryview taken earlier stays mapped
+    but may then show another message.
     """
 
-    def __init__(self, address, size, writable=True):
+    def __init__(self, address, size, writable, owner):
         self._address = address
         self._size = size
         self._writable = writable
+        self._owner = owner
 
     def __len__(self):
         return self._size
 
+    def _invalidate(self):
+        self._address = None
+
+    def _live_address(self):
+        if self._address is None:
+            raise ValueError("loan was published or released")
+        return self._address
+
     def __setitem__(self, key, value):
         if not self._writable:
             raise TypeError("read-only loan")
+        address = self._live_address()
         data = bytes(value)
         start, length = self._assign_span(key, len(data))
         if length:
-            ctypes.memmove(self._address + start, data, length)
+            ctypes.memmove(address + start, data, length)
 
     def _assign_span(self, key, nbytes):
         if isinstance(key, slice):
@@ -63,10 +78,13 @@ class Loan:
         raise TypeError("loan index must be an int or a slice")
 
     def __bytes__(self):
-        return ctypes.string_at(self._address, self._size)
+        return ctypes.string_at(self._live_address(), self._size)
 
     def memoryview(self):
-        raw = (ctypes.c_ubyte * self._size).from_address(self._address)
+        raw = (ctypes.c_ubyte * self._size).from_address(self._live_address())
+        # The view references raw, and raw the endpoint, so the topic is not
+        # unmapped while the view exists.
+        raw._owner = self._owner
         view = memoryview(raw)
         if not self._writable:
             return view.toreadonly()
@@ -179,9 +197,15 @@ class Publisher:
         _check(lib().shm_pubsub_publisher_create(topic._topic, ctypes.byref(out)))
         self._owner = topic
         self._pub = out
+        # Weak, so endpoint and loan form no cycle the collector could tear
+        # down in an order that unmaps the topic first.
+        self._loans = weakref.WeakValueDictionary()
 
     def close(self):
         if self._pub:
+            for loan in list(self._loans.values()):
+                loan._invalidate()
+            self._loans.clear()
             lib().shm_pubsub_publisher_destroy(self._pub)
             self._pub = None
 
@@ -200,10 +224,16 @@ class Publisher:
         data = ctypes.c_void_p()
         ident = ctypes.c_uint32()
         _check(lib().shm_pubsub_loan(self._pub, size, ctypes.byref(data), ctypes.byref(ident)))
-        return Loan(data.value, size, writable=True), ident.value
+        loan = Loan(data.value, size, True, self)
+        self._loans[ident.value] = loan
+        return loan, ident.value
 
     def publish_loan(self, ident):
-        _check(lib().shm_pubsub_publish_loan(self._pub, ident))
+        status = lib().shm_pubsub_publish_loan(self._pub, ident)
+        loan = self._loans.pop(ident, None)
+        if loan is not None:
+            loan._invalidate()
+        _check(status)
 
 
 class Subscriber:
@@ -212,9 +242,11 @@ class Subscriber:
         _check(lib().shm_pubsub_subscriber_create(topic._topic, group, 0, ctypes.byref(out)))
         self._owner = topic
         self._sub = out
+        self._loan = None
 
     def close(self):
         if self._sub:
+            self._drop_loan()
             lib().shm_pubsub_subscriber_destroy(self._sub)
             self._sub = None
 
@@ -243,7 +275,16 @@ class Subscriber:
         if status == WOULD_BLOCK:
             return None
         _check(status)
-        return Loan(data.value, size.value, writable=False), ident.value
+        loan = Loan(data.value, size.value, False, self)
+        self._loan = weakref.ref(loan)
+        return loan, ident.value
 
     def release(self, ident):
         _check(lib().shm_pubsub_release_read(self._sub, ident))
+        self._drop_loan()
+
+    def _drop_loan(self):
+        loan = self._loan() if self._loan is not None else None
+        if loan is not None:
+            loan._invalidate()
+        self._loan = None
