@@ -309,6 +309,9 @@ class Topic {
           targets |= member_bit(j);
         }
       }
+      // The recheck below may filter every target out; the pins announced
+      // here still have to be cleared, or reclaimers wait on them forever.
+      const uint64_t announced = targets;
       if (targets) {
         slot.pinned.store(targets, std::memory_order_relaxed);
         // Pairs with the fence in reclaim_slot(): either this publisher sees
@@ -356,7 +359,7 @@ class Topic {
         drop_own(id);
         end();
       }
-      if (targets) slot.pinned.store(0, std::memory_order_release);
+      if (announced) slot.pinned.store(0, std::memory_order_release);
       held_ -= static_cast<uint32_t>(count);
       slot.stats.held_loans.store(held_, std::memory_order_relaxed);
       // Pairs with the fence in wait_take(): either the waiter sees the

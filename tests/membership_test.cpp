@@ -5,8 +5,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <memory>
 #include <random>
+#include <thread>
 
 #include "test_util.hpp"
 
@@ -93,10 +95,39 @@ static void check_policy_and_drain(Topic& topic) {
   CHECK(snap.groups[1].policy_set && snap.groups[1].overflow == Overflow::kDropOldest);
 }
 
+// A publisher pins the subscribers it saw, then rechecks them after a fence.
+// When the recheck drops every one of them, the pins must still be cleared,
+// or the next reclaim of those slots waits on a live publisher forever.
+static void check_pins_cleared_while_toggling(Topic& topic) {
+  Topic::Publisher pub(topic);
+  Topic::Subscriber toggled(topic);
+  std::atomic<bool> stop{false};
+  std::thread toggler([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      toggled.unsubscribe();
+      toggled.subscribe();
+    }
+  });
+  int stale = 0;
+  for (int i = 0; i < 200000 && stale == 0; ++i) {
+    pub.publish_copy("p", 1);
+    if (topic.snapshot().slots[pub.slot()].pins != 0) ++stale;
+  }
+  stop.store(true);
+  toggler.join();
+  if (stale) std::fprintf(stderr, "publisher pins left set after publish\n");
+  CHECK(stale == 0);
+}
+
 int main() {
   ScopedName name("membership");
   shm_pubsub::Options o;
   o.name = name.name;
+  {
+    Topic::destroy(o.name);
+    Topic topic(o);
+    check_pins_cleared_while_toggling(topic);
+  }
   check_kill_while_toggling(o, 400);
   {
     Topic::destroy(o.name);
