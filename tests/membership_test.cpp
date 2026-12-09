@@ -8,7 +8,9 @@
 #include <atomic>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "test_util.hpp"
 
@@ -119,10 +121,48 @@ static void check_pins_cleared_while_toggling(Topic& topic) {
   CHECK(stale == 0);
 }
 
+// A group subscriber that cannot get a slot must leave the group's policy
+// unset, so the first member that does register chooses it.
+static void check_failed_registration_leaves_policy(Topic& topic) {
+  std::vector<std::unique_ptr<Topic::Subscriber>> fill;
+  for (uint32_t i = 0; i < Topic::kMaxSubscribers; ++i)
+    fill.emplace_back(new Topic::Subscriber(topic));
+  SubscriberOptions oldest;
+  oldest.group = 1;
+  oldest.overflow = Overflow::kDropOldest;
+  bool full = false;
+  try {
+    Topic::Subscriber rejected(topic, oldest);
+  } catch (const std::runtime_error&) {
+    full = true;
+  }
+  CHECK(full);
+  CHECK(!topic.snapshot().groups[0].policy_set);
+  fill.pop_back();
+  SubscriberOptions newest;
+  newest.group = 1;
+  newest.overflow = Overflow::kDropNewest;
+  bool registered = false;
+  try {
+    Topic::Subscriber first(topic, newest);
+    registered = true;
+    const auto snap = topic.snapshot();
+    CHECK(snap.groups[0].policy_set && snap.groups[0].overflow == Overflow::kDropNewest);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "first real member rejected: %s\n", e.what());
+  }
+  CHECK(registered);
+}
+
 int main() {
   ScopedName name("membership");
   shm_pubsub::Options o;
   o.name = name.name;
+  {
+    Topic::destroy(o.name);
+    Topic topic(o);
+    check_failed_registration_leaves_policy(topic);
+  }
   {
     Topic::destroy(o.name);
     Topic topic(o);

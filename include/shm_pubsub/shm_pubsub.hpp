@@ -467,13 +467,16 @@ class Topic {
     explicit Subscriber(Topic& topic, const SubscriberOptions& options = SubscriberOptions())
         : topic_(&topic), group_(options.group) {
       if (options.group > kMaxGroups) throw std::invalid_argument("subscriber group out of range");
-      if (group_) {
-        topic.claim_group_policy(
-            group_, detail::make_policy(static_cast<uint32_t>(options.overflow), false, 0, 0));
-      }
       fd_ = topic.open_endpoint_fd();
       try {
         slot_ = topic.acquire_slot(fd_, kMaxPublishers, kSlots);
+        // The policy is permanent once set, so a constructor that fails to
+        // get a slot must not have set it. Until activate() the slot is still
+        // FREE; closing the descriptor hands it back.
+        if (group_) {
+          topic.claim_group_policy(
+              group_, detail::make_policy(static_cast<uint32_t>(options.overflow), false, 0, 0));
+        }
       } catch (...) {
         close(fd_);
         throw;
