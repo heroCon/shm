@@ -720,6 +720,18 @@ class Topic {
           end();
           return Status::kCorrupted;
         }
+        // Crash recovery in at-least-once groups can queue a block again
+        // while a member still holds it. One holder bit cannot count a second
+        // loan, so the copy is dropped: the member already has the message.
+        // The block stays allocated, since this slot still holds it.
+        if (topic_->header(id).state.load(std::memory_order_acquire) & (1ULL << slot_)) {
+          begin(detail::kOpTake, id);
+          topic_->release_bits(id, detail::kQueueUnit);
+          queue.release(pos);
+          begin(detail::kOpTake, detail::kNoBlock);
+          if (wakes_space_) topic_->wake_space(group_);
+          continue;
+        }
         // One atomic step turns the queue reference into this slot's holder
         // bit, so a crash leaves exactly one of the two.
         topic_->record_loan(slot_, cell);
@@ -1531,10 +1543,15 @@ class Topic {
     begin_activity(i, counter, detail::kOpReclaim, detail::kNoBlock);
     s.subscribed.store(0, std::memory_order_release);
     // Takes leave nothing behind that queue resolution and the loan table do
-    // not cover. A release can die between dropping the last reference and
-    // pushing the block; a still-referenced block shows it got no further.
+    // not cover, except a take that was discarding a duplicate copy of a
+    // block it already held (it names the block): queue resolution cannot
+    // tell whether that copy's reference was dropped yet. A release can die
+    // between dropping the last reference and pushing the block; a
+    // still-referenced block shows it got no further.
     bool may_leak = resumed;
-    if (last_op == detail::kOpRelease) {
+    if (last_op == detail::kOpTake) {
+      may_leak |= detail::activity_block(last) != detail::kNoBlock;
+    } else if (last_op == detail::kOpRelease) {
       const uint32_t id = detail::activity_block(last);
       may_leak |= id >= kBlockIds || header(id).state.load(std::memory_order_acquire) == 0;
     } else if (last_op != detail::kOpIdle && last_op != detail::kOpTake) {

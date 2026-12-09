@@ -255,9 +255,61 @@ static bool interrupted_last_leave() {
          snap.free_blocks == Topic::kBlockCount && first == Status::kWouldBlock;
 }
 
+// An at-least-once member dies inside requeue() after the enqueue, so
+// reclaiming it requeues the block a second time. A member that already took
+// the first copy must not take its own block again: one holder bit cannot
+// count two loans, and the carry would land on a dead slot's bit, which
+// recover() then drops, freeing the block under the live member.
+static bool duplicate_copy_for_holder() {
+  ScopedName name("crash_dup");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal = false;
+  Topic topic(o);
+  SubscriberOptions alo;
+  alo.group = 2;
+  alo.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+  Topic::Subscriber holder(topic, alo);
+  const pid_t child = fork();
+  if (child == 0) {
+    setenv("SHM_PUBSUB_CRASH_AT", "redeliver.after_enqueue:1", 1);
+    Topic t(o);
+    Topic::Publisher pub(t);
+    Topic::Subscriber dying(t, alo);
+    if (pub.publish_copy("dup", 3).delivered != 1) _exit(10);
+    Topic::ReadLoan loan;
+    if (dying.take(loan) != Status::kOk) _exit(11);
+    loan.requeue();
+    _exit(0);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)) {
+    std::fprintf(stderr, "duplicate_copy_for_holder: point not reached (status %d)\n", status);
+    return false;
+  }
+  Topic::ReadLoan first;
+  bool ok = holder.take(first) == Status::kOk && first.size() == 3;
+  topic.collect_garbage();
+  Topic::ReadLoan second;
+  const Status again = holder.take(second);
+  shm_pubsub::RecoveryReport report;
+  ok &= recover_fully(topic, report);
+  const uint32_t free_while_held = free_blocks(topic);
+  std::printf("duplicate copy for holder: second take=%s free while held=%u/%u\n",
+              shm_pubsub::to_string(again), free_while_held, Topic::kBlockCount);
+  ok &= again == Status::kWouldBlock;
+  ok &= free_while_held == Topic::kBlockCount - 1;
+  first.reset();
+  second.reset();
+  ok &= recover_fully(topic, report) && free_blocks(topic) == Topic::kBlockCount;
+  return ok;
+}
+
 int main() {
   int failures = 0;
   if (!interrupted_last_leave()) ++failures;
+  if (!duplicate_copy_for_holder()) ++failures;
   for (size_t p = 0; p < shm_pubsub::detail::kFaultPointCount; ++p) {
     const int hits[] = {1, 2, 3, 5};
     for (int hit : hits) {
