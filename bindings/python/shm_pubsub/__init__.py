@@ -167,16 +167,34 @@ def lib():
     return _LIB.lib
 
 
+class _NativeTopic:
+    """The native topic handle, shared by a Topic and every endpoint made from it.
+
+    It is closed when the last holder is gone, so Topic.close() cannot unmap
+    memory a live endpoint, loan or view still points at.
+    """
+
+    def __init__(self, pointer):
+        self.pointer = pointer
+
+    def __del__(self):
+        try:
+            lib().shm_pubsub_topic_close(self.pointer)
+        except Exception:
+            pass
+
+
 class Topic:
     def __init__(self, name):
         out = ctypes.c_void_p()
         _check(lib().shm_pubsub_topic_open(name.encode(), ctypes.byref(out)))
+        self._native = _NativeTopic(out)
         self._topic = out
 
     def close(self):
-        if self._topic:
-            lib().shm_pubsub_topic_close(self._topic)
-            self._topic = None
+        """Closes this handle; endpoints made from it keep working until closed."""
+        self._native = None
+        self._topic = None
 
     def __del__(self):
         self.close()
@@ -195,7 +213,9 @@ class Publisher:
     def __init__(self, topic):
         out = ctypes.c_void_p()
         _check(lib().shm_pubsub_publisher_create(topic._topic, ctypes.byref(out)))
-        self._owner = topic
+        # The handle, not the Topic: a closed Topic must not unmap what this
+        # endpoint and its loans' views still use.
+        self._owner = topic._native
         self._pub = out
         # Weak, so endpoint and loan form no cycle the collector could tear
         # down in an order that unmaps the topic first.
@@ -240,7 +260,7 @@ class Subscriber:
     def __init__(self, topic, group=0):
         out = ctypes.c_void_p()
         _check(lib().shm_pubsub_subscriber_create(topic._topic, group, 0, ctypes.byref(out)))
-        self._owner = topic
+        self._owner = topic._native
         self._sub = out
         self._loan = None
 

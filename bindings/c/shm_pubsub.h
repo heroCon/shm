@@ -34,6 +34,8 @@ typedef struct shm_pubsub_publisher shm_pubsub_publisher;
 typedef struct shm_pubsub_subscriber shm_pubsub_subscriber;
 
 int shm_pubsub_topic_open(const char* name, shm_pubsub_topic** out);
+/* Drops the caller's handle. Endpoints keep the topic mapped until they are
+   destroyed; loan pointers stay valid as long as their endpoint does. */
 void shm_pubsub_topic_close(shm_pubsub_topic* topic);
 int shm_pubsub_collect_garbage(shm_pubsub_topic* topic);
 int shm_pubsub_recover(shm_pubsub_topic* topic);

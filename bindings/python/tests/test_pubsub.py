@@ -1,6 +1,8 @@
 import gc
 import multiprocessing as mp
 import os
+import subprocess
+import sys
 
 import shm_pubsub
 
@@ -83,6 +85,47 @@ def test_view_keeps_topic_mapped():
     view = _view_from_dropped_topic("/shm_pubsub_py_keep_%d" % os.getpid())
     gc.collect()
     assert bytes(view) == b"keep"
+
+
+_CLOSE_WITH_LIVE_DEPENDENTS = """
+import shm_pubsub, sys
+topic = shm_pubsub.Topic(sys.argv[1])
+pub = topic.publisher()
+sub = topic.subscriber()
+pub.publish(b"keep")
+taken, ident = sub.take()
+view = taken.memoryview()
+topic.close()
+assert bytes(view) == b"keep"
+assert bytes(taken) == b"keep"
+sub.release(ident)
+pub.publish(b"more")
+assert sub.receive() == b"more"
+pub.close()
+sub.close()
+assert len(bytes(view)) == 4
+try:
+    topic.publisher()
+    raise AssertionError("closed topic created an endpoint")
+except shm_pubsub.Error:
+    pass
+print("ok")
+"""
+
+
+def test_explicit_close_keeps_native_topic_for_dependents():
+    # In a child, so a use after unmap fails the test instead of the run.
+    name = "/shm_pubsub_py_close_%d" % os.getpid()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    done = subprocess.run(
+        [sys.executable, "-c", _CLOSE_WITH_LIVE_DEPENDENTS, name],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
 
 
 def test_published_and_released_loans_are_invalid():

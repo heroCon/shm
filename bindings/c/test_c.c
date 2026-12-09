@@ -1,14 +1,13 @@
 #include <stdio.h>
-#include <unistd.h>
-
 #include <string.h>
+#include <unistd.h>
 
 #include "shm_pubsub.h"
 
 static int g_failures = 0;
-#define CHECK(c)                                                                               \
-  do {                                                                                         \
-    if (!(c)) g_failures++;                                                                    \
+#define CHECK(c)            \
+  do {                      \
+    if (!(c)) g_failures++; \
   } while (0)
 
 int main(void) {
@@ -40,8 +39,16 @@ int main(void) {
   CHECK(shm_pubsub_recover(topic) == SHM_PUBSUB_OK);
   CHECK(shm_pubsub_free_blocks(topic) == 256);
 
+  /* Closing the topic first leaves the endpoints and a held loan usable. */
+  CHECK(shm_pubsub_publish_copy(pub, "late", 4) == SHM_PUBSUB_OK);
+  CHECK(shm_pubsub_take_loan(sub, &view, &size, &rid) == SHM_PUBSUB_OK);
+  shm_pubsub_topic_close(topic);
+  CHECK(size == 4 && memcmp(view, "late", 4) == 0);
+  CHECK(shm_pubsub_release_read(sub, rid) == SHM_PUBSUB_OK);
+  CHECK(shm_pubsub_publish_copy(pub, "on", 2) == SHM_PUBSUB_OK);
+  CHECK(shm_pubsub_receive(sub, buf, sizeof(buf), &size) == SHM_PUBSUB_OK && size == 2 &&
+        memcmp(buf, "on", 2) == 0);
   shm_pubsub_subscriber_destroy(sub);
   shm_pubsub_publisher_destroy(pub);
-  shm_pubsub_topic_close(topic);
   return g_failures ? 1 : 0;
 }

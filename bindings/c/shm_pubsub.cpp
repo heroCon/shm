@@ -1,5 +1,6 @@
 #include "shm_pubsub.h"
 
+#include <atomic>
 #include <cstring>
 #include <new>
 #include <string>
@@ -35,18 +36,43 @@ struct Subscriber {
 
 }  // namespace
 
+// Endpoints point into the mapping, so each holds a reference and
+// shm_pubsub_topic_close only drops the caller's.
 struct shm_pubsub_topic {
   Topic impl;
+  std::atomic<uint32_t> refs{1};
   explicit shm_pubsub_topic(const std::string& name) : impl(name) {}
 };
+
+namespace {
+
+void unref(shm_pubsub_topic* topic) {
+  if (topic->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete topic;
+}
+
+struct TopicRef {
+  shm_pubsub_topic* topic;
+  explicit TopicRef(shm_pubsub_topic* t) : topic(t) {
+    topic->refs.fetch_add(1, std::memory_order_relaxed);
+  }
+  TopicRef(const TopicRef&) = delete;
+  TopicRef& operator=(const TopicRef&) = delete;
+  ~TopicRef() { unref(topic); }
+};
+
+}  // namespace
+
+// ref is declared first so the topic outlives the endpoint's destructor.
 struct shm_pubsub_publisher {
+  TopicRef ref;
   Publisher impl;
-  explicit shm_pubsub_publisher(Topic& topic) : impl(topic) {}
+  explicit shm_pubsub_publisher(shm_pubsub_topic* topic) : ref(topic), impl(topic->impl) {}
 };
 struct shm_pubsub_subscriber {
+  TopicRef ref;
   Subscriber impl;
-  explicit shm_pubsub_subscriber(Topic& topic, const shm_pubsub::SubscriberOptions& options)
-      : impl(topic, options) {}
+  shm_pubsub_subscriber(shm_pubsub_topic* topic, const shm_pubsub::SubscriberOptions& options)
+      : ref(topic), impl(topic->impl, options) {}
 };
 
 int shm_pubsub_topic_open(const char* name, shm_pubsub_topic** out) {
@@ -61,7 +87,9 @@ int shm_pubsub_topic_open(const char* name, shm_pubsub_topic** out) {
   return SHM_PUBSUB_OK;
 }
 
-void shm_pubsub_topic_close(shm_pubsub_topic* topic) { delete topic; }
+void shm_pubsub_topic_close(shm_pubsub_topic* topic) {
+  if (topic) unref(topic);
+}
 
 int shm_pubsub_collect_garbage(shm_pubsub_topic* topic) {
   if (!topic) return SHM_PUBSUB_INVALID_ARGUMENT;
@@ -81,7 +109,7 @@ unsigned shm_pubsub_free_blocks(shm_pubsub_topic* topic) {
 int shm_pubsub_publisher_create(shm_pubsub_topic* topic, shm_pubsub_publisher** out) {
   if (!topic || !out) return SHM_PUBSUB_INVALID_ARGUMENT;
   try {
-    *out = new shm_pubsub_publisher(topic->impl);
+    *out = new shm_pubsub_publisher(topic);
   } catch (const std::exception&) {
     return SHM_PUBSUB_BUSY;
   }
@@ -131,7 +159,7 @@ int shm_pubsub_subscriber_create(shm_pubsub_topic* topic, uint32_t group, uint32
   options.group = group;
   options.overflow = static_cast<shm_pubsub::Overflow>(overflow);
   try {
-    *out = new shm_pubsub_subscriber(topic->impl, options);
+    *out = new shm_pubsub_subscriber(topic, options);
   } catch (const std::invalid_argument&) {
     return SHM_PUBSUB_INVALID_ARGUMENT;
   } catch (const std::exception&) {
