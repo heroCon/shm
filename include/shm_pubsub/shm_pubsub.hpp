@@ -725,10 +725,16 @@ class Topic {
         // loan, so the copy is dropped: the member already has the message.
         // The block stays allocated, since this slot still holds it.
         if (topic_->header(id).state.load(std::memory_order_acquire) & (1ULL << slot_)) {
-          begin(detail::kOpTake, id);
+          // Still the same operation: recovery waits for it to end before it
+          // treats the claimed cell as left behind, so only this side drops
+          // the copy's reference. If this process dies here, the named block
+          // tells its reclamation to recount.
+          topic_->mark_block(slot_, id);
+          SHM_PUBSUB_FAULT_POINT("take.duplicate_marked");
           topic_->release_bits(id, detail::kQueueUnit);
+          SHM_PUBSUB_FAULT_POINT("take.duplicate_dropped");
           queue.release(pos);
-          begin(detail::kOpTake, detail::kNoBlock);
+          topic_->mark_block(slot_, detail::kNoBlock);
           if (wakes_space_) topic_->wake_space(group_);
           continue;
         }
@@ -1349,6 +1355,14 @@ class Topic {
     // the activity word above.
     std::atomic_thread_fence(std::memory_order_release);
   }
+  // Names the block an operation is working on without ending it: recovery
+  // keeps waiting for the operation, and its reclamation sees the block.
+  void mark_block(uint32_t i, uint32_t id) {
+    auto& a = slot(i).activity;
+    a.store((a.load(std::memory_order_relaxed) & ~uint64_t{0xffffff}) | (id & 0xffffff),
+            std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+  }
   void mark_dropping(uint32_t i) {
     auto& a = slot(i).activity;
     a.store(a.load(std::memory_order_relaxed) | detail::kActivityDropping,
@@ -1720,9 +1734,13 @@ class Topic {
     }
     const uint64_t deadline = detail::monotonic_ns() + wait_ns;
     while (pending) {
+      SHM_PUBSUB_FAULT_POINT("repair.waiting_for_writers");
       for (uint64_t p = pending; p; p &= p - 1) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(p));
-        if (slot(i).activity.load(std::memory_order_acquire) != seen[i]) pending &= ~(1ULL << i);
+        // Only a new counter ends the operation; marks within it do not.
+        if ((slot(i).activity.load(std::memory_order_acquire) >> 32) != (seen[i] >> 32)) {
+          pending &= ~(1ULL << i);
+        }
       }
       if (!pending) break;
       if (detail::monotonic_ns() > deadline) return false;

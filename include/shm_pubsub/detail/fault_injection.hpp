@@ -65,7 +65,17 @@ inline FaultSpec& fault_spec() {
   return spec;
 }
 
+// Lets a test act at any point, including points not in kFaultPoints that
+// only a dedicated test can reach: stop the process to force an interleaving
+// with another one, or kill it there.
+using FaultHook = void (*)(const char* name);
+inline FaultHook& fault_hook() {
+  static FaultHook hook = nullptr;
+  return hook;
+}
+
 inline void fault_point(const char* name) {
+  if (FaultHook hook = fault_hook()) hook(name);
   FaultSpec& spec = fault_spec();
   if (spec.remaining.load(std::memory_order_relaxed) <= 0 || spec.name != name) return;
   if (spec.remaining.fetch_sub(1) == 1) kill(getpid(), SIGKILL);

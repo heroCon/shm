@@ -306,10 +306,212 @@ static bool duplicate_copy_for_holder() {
   return ok;
 }
 
+// A live member H holds block X while a redelivered copy of X waits in the
+// group queue, and a dead member E awaits reclamation. H is parked in a
+// child, about to take the copy; the parent then drives the interleaving.
+struct DuplicateScene {
+  pid_t holder = 0;
+  int go = -1;      // parent -> holder: take the copy; then: finish
+  int result = -1;  // holder -> parent: status of that take
+};
+
+static const char* g_holder_point = nullptr;
+static bool g_holder_stops = false;
+
+static int g_holder_stopped = 0;
+
+// Stops once after claiming the copy and once at the point.
+static void holder_hook(const char* name) {
+  const bool at_point = std::strcmp(name, g_holder_point) == 0;
+  if (!g_holder_stops) {
+    if (at_point) kill(getpid(), SIGKILL);
+    return;
+  }
+  if ((g_holder_stopped == 0 && std::strcmp(name, "take.after_claim") == 0) ||
+      (g_holder_stopped == 1 && at_point)) {
+    ++g_holder_stopped;
+    raise(SIGSTOP);
+  }
+}
+
+static pid_t g_resume = 0;
+static void resume_while_reclaim_waits(const char* name) {
+  if (g_resume && std::strcmp(name, "repair.waiting_for_writers") == 0) {
+    kill(g_resume, SIGCONT);
+    g_resume = 0;
+  }
+}
+
+static bool stage_duplicate(Topic& topic, const shm_pubsub::Options& o,
+                            const SubscriberOptions& alo, const char* point, bool stops,
+                            DuplicateScene& scene) {
+  const pid_t dying = fork();
+  if (dying == 0) {
+    setenv("SHM_PUBSUB_CRASH_AT", "redeliver.after_enqueue:1", 1);
+    Topic t(o);
+    Topic::Publisher pub(t);
+    Topic::Subscriber member(t, alo);
+    if (pub.publish_copy("dup", 3).delivered != 1) _exit(10);
+    Topic::ReadLoan loan;
+    if (member.take(loan) != Status::kOk) _exit(11);
+    loan.requeue();
+    _exit(0);
+  }
+  int status = 0;
+  waitpid(dying, &status, 0);
+  if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)) return false;
+
+  int ready[2], go[2], result[2];
+  if (pipe(ready) != 0 || pipe(go) != 0 || pipe(result) != 0) return false;
+  scene.holder = fork();
+  if (scene.holder == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    {
+      Topic t(o);
+      Topic::Subscriber holder(t, alo);
+      Topic::ReadLoan first, second;
+      char c = holder.take(first) == Status::kOk ? 'r' : 'x';
+      if (write(ready[1], &c, 1) != 1 || read(go[0], &c, 1) != 1) _exit(12);
+      g_holder_point = point;
+      g_holder_stops = stops;
+      shm_pubsub::detail::fault_hook() = holder_hook;
+      c = static_cast<char>(holder.take(second));
+      shm_pubsub::detail::fault_hook() = nullptr;
+      if (write(result[1], &c, 1) != 1 || read(go[0], &c, 1) != 1) _exit(13);
+    }
+    _exit(0);
+  }
+  char c = 0;
+  if (read(ready[0], &c, 1) != 1 || c != 'r') return false;
+  // Reclaiming the first dead member queues the copy of X.
+  topic.collect_garbage();
+  if (topic.snapshot().groups[1].queue_depth != 1) return false;
+
+  const pid_t doomed = fork();
+  if (doomed == 0) {
+    Topic t(o);
+    Topic::Subscriber member(t, alo);
+    c = 'e';
+    if (write(ready[1], &c, 1) != 1) _exit(14);
+    pause();
+    _exit(0);
+  }
+  if (read(ready[0], &c, 1) != 1) return false;
+  kill(doomed, SIGKILL);
+  waitpid(doomed, nullptr, 0);
+  close(ready[0]);
+  close(ready[1]);
+  close(go[0]);
+  close(result[1]);
+  scene.go = go[1];
+  scene.result = result[0];
+  return true;
+}
+
+// Reclaiming E waits for H's take to end, because H has the copy's cell
+// claimed. H then drops the copy's reference and stops before releasing the
+// cell. If the reclaimer takes that cell for one a dead process left behind,
+// both sides drop the same reference.
+static bool duplicate_drop_vs_reclaim() {
+  ScopedName name("crash_dup_race");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal = false;
+  Topic topic(o);
+  SubscriberOptions alo;
+  alo.group = 2;
+  alo.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+  Topic::Subscriber keeper(topic, alo);
+  DuplicateScene scene;
+  if (!stage_duplicate(topic, o, alo, "take.duplicate_dropped", true, scene)) {
+    std::fprintf(stderr, "duplicate_drop_vs_reclaim: setup failed\n");
+    return false;
+  }
+  char c = 'g';
+  int status = 0;
+  bool ok = write(scene.go, &c, 1) == 1;
+  ok &= waitpid(scene.holder, &status, WUNTRACED) == scene.holder && WIFSTOPPED(status);
+  g_resume = scene.holder;
+  shm_pubsub::detail::fault_hook() = resume_while_reclaim_waits;
+  topic.collect_garbage();
+  shm_pubsub::detail::fault_hook() = nullptr;
+  const bool interleaved = g_resume == 0;
+  ok &= interleaved;
+  ok &= waitpid(scene.holder, &status, WUNTRACED) == scene.holder && WIFSTOPPED(status);
+  kill(scene.holder, SIGCONT);
+  ok &= read(scene.result, &c, 1) == 1;
+  const Status again = static_cast<Status>(c);
+  topic.collect_garbage();
+  shm_pubsub::RecoveryReport report;
+  ok &= recover_fully(topic, report);
+  const uint32_t free_while_held = free_blocks(topic);
+  std::printf(
+      "duplicate drop vs reclaim: interleaved=%d take=%s free while held=%u/%u "
+      "states repaired=%u inconsistencies=%u\n",
+      interleaved, shm_pubsub::to_string(again), free_while_held, Topic::kBlockCount,
+      report.states_repaired, report.inconsistencies);
+  ok &= again == Status::kWouldBlock && free_while_held == Topic::kBlockCount - 1;
+  ok &= report.states_repaired == 0 && report.inconsistencies == 0;
+  ok &= write(scene.go, &c, 1) == 1;
+  ok &= waitpid(scene.holder, &status, 0) == scene.holder && WIFEXITED(status) &&
+        WEXITSTATUS(status) == 0;
+  ok &= recover_fully(topic, report) && free_blocks(topic) == Topic::kBlockCount;
+  close(scene.go);
+  close(scene.result);
+  return ok;
+}
+
+// H dies while dropping the copy, before or after dropping its reference.
+// Recovery must neither leak X nor free it twice, and X must still reach the
+// group, because H never finished with it.
+static bool duplicate_drop_crash(const char* point) {
+  ScopedName name("crash_dup_kill");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal = false;
+  Topic topic(o);
+  SubscriberOptions alo;
+  alo.group = 2;
+  alo.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+  Topic::Subscriber keeper(topic, alo);
+  DuplicateScene scene;
+  if (!stage_duplicate(topic, o, alo, point, false, scene)) {
+    std::fprintf(stderr, "duplicate_drop_crash %s: setup failed\n", point);
+    return false;
+  }
+  char c = 'g';
+  int status = 0;
+  bool ok = write(scene.go, &c, 1) == 1;
+  ok &= waitpid(scene.holder, &status, 0) == scene.holder && WIFSIGNALED(status) &&
+        WTERMSIG(status) == SIGKILL;
+  topic.collect_garbage();
+  shm_pubsub::RecoveryReport report;
+  ok &= recover_fully(topic, report);
+  uint32_t delivered = 0;
+  Topic::ReadLoan loan;
+  while (keeper.take(loan) == Status::kOk) {
+    delivered += loan.size() == 3 && std::memcmp(loan.data(), "dup", 3) == 0;
+    loan.reset();
+  }
+  shm_pubsub::RecoveryReport after;
+  ok &= recover_fully(topic, after);
+  const uint32_t free_after = free_blocks(topic);
+  std::printf("duplicate drop crash at %-22s delivered=%u free=%u/%u repaired after drain=%u\n",
+              point, delivered, free_after, Topic::kBlockCount, after.states_repaired);
+  ok &= delivered >= 1 && free_after == Topic::kBlockCount;
+  ok &= after.states_repaired == 0 && after.orphans_freed == 0 && after.inconsistencies == 0;
+  close(scene.go);
+  close(scene.result);
+  return ok;
+}
+
 int main() {
   int failures = 0;
   if (!interrupted_last_leave()) ++failures;
   if (!duplicate_copy_for_holder()) ++failures;
+  if (!duplicate_drop_vs_reclaim()) ++failures;
+  if (!duplicate_drop_crash("take.duplicate_marked")) ++failures;
+  if (!duplicate_drop_crash("take.duplicate_dropped")) ++failures;
   for (size_t p = 0; p < shm_pubsub::detail::kFaultPointCount; ++p) {
     const int hits[] = {1, 2, 3, 5};
     for (int hit : hits) {
