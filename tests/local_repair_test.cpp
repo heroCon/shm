@@ -334,4 +334,3 @@ int main() {
   reclaim_interrupted_after_pending();
   return finish("local_repair_test");
 }
-
