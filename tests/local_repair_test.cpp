@@ -77,6 +77,40 @@ void publish_some(const shm_pubsub::Options& o) {
   }
 }
 
+void collect_some(const shm_pubsub::Options& o) {
+  Topic topic(o);
+  topic.collect_garbage();
+}
+
+void leak_one_loan(const shm_pubsub::Options& o) {
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Topic::WriteLoan loan;
+  CHECK(pub.loan(8, loan) == Status::kOk);
+}
+
+// A reclaimer can die after recording that a dead slot may have leaked a
+// block. The next collector must finish the RECLAIMING slot and run repair.
+void reclaim_interrupted_after_pending() {
+  ScopedName name("local_reclaim_resume");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal = false;
+  Topic topic(o);
+  CHECK(killed_at("loan.after_pop:1", leak_one_loan, o));
+  CHECK(free_blocks(topic) == Topic::kBlockCount - 1);
+  CHECK(killed_at("reclaim.before_free:1", collect_some, o));
+  CHECK(free_blocks(topic) == Topic::kBlockCount - 1);
+  shm_pubsub::RecoveryReport report;
+  CHECK(topic.collect_garbage(&report) == 1);
+  CHECK(free_blocks(topic) == Topic::kBlockCount);
+  CHECK(topic.recover(&report) == Status::kOk);
+  CHECK(report.orphans_freed == 0u);
+  CHECK(report.inconsistencies == 0u);
+  std::printf("reclaim interrupted after pending: recovered=1 free=%u/%u\n",
+              free_blocks(topic), Topic::kBlockCount);
+}
+
 // After the victim died: collect_garbage(), then a healthy publisher must
 // reach the busy reader(s), and stopping everything must return all blocks.
 void check_repair(const char* label, Topic& topic, Shared* g, pid_t* readers, int n,
@@ -260,8 +294,8 @@ void self_heal_stalled_reader(bool blocking) {
               g->received.load() - before);
 }
 
-// A leaked block is found when a loan exhausts the pool.
-void self_heal_exhausted_pool() {
+// A leaked block is found while the publisher is under queue pressure.
+void self_heal_under_queue_pressure() {
   ScopedName name("self_heal_pool");
   shm_pubsub::Options o;
   o.name = name.name;
@@ -283,7 +317,7 @@ void self_heal_exhausted_pool() {
   Topic::ReadLoan r;
   while (sub.take(r) == Status::kOk) r.reset();
   CHECK(free_blocks(topic) == Topic::kBlockCount);
-  std::printf("self-heal, exhausted pool  published=%u\n", sent);
+  std::printf("self-heal, queue pressure  published=%u\n", sent);
 }
 
 }  // namespace
@@ -296,6 +330,8 @@ int main() {
   dead_publisher_mid_fanout();
   self_heal_stalled_reader(false);
   self_heal_stalled_reader(true);
-  self_heal_exhausted_pool();
+  self_heal_under_queue_pressure();
+  reclaim_interrupted_after_pending();
   return finish("local_repair_test");
 }
+
