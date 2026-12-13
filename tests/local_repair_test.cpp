@@ -304,8 +304,8 @@ void self_heal_under_queue_pressure() {
   CHECK(killed_at("loan.after_pop:1", publish_some, o));
   CHECK(free_blocks(topic) == Topic::kBlockCount - 1);
   std::this_thread::sleep_for(std::chrono::milliseconds(15));
-  // Loans pile up in the queue (as a slow reader would) until the pool runs
-  // dry; the loan that finds it empty heals and gets the leaked block.
+  // Loans pile up in the queue (as a slow reader would) while pressure is
+  // applied; self-heal must still reclaim the leaked block before draining.
   Topic::Publisher pub(topic);
   uint32_t sent = 0;
   for (uint32_t i = 0; i < Topic::kBlockCount + 4; ++i) {
