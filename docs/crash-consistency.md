@@ -63,8 +63,11 @@ queue cells they left behind. It does not need a quiescent topic. It waits, boun
 
 If a wait times out the slot stays `RECLAIMING` and the next pass resumes it. Where a
 dead owner may have leaked a block that this pass cannot attribute, it sets a shared
-`repair_pending` flag. The next `collect_garbage()`, or the next `loan()` that finds
-the pool empty, then runs `recover()` and clears the flag. `collect_garbage()` takes
+`repair_pending` flag before changing the slot from `RECLAIMING` to `FREE`. If the
+reclaimer dies in that window, the next pass still sees the `RECLAIMING` slot and
+finishes it; after the slot is `FREE`, the flag remains until the next
+`collect_garbage()`, or the next `loan()` that finds the pool empty, runs `recover()`
+and clears it. `collect_garbage()` takes
 an optional `RecoveryReport`; `full_repair` says that fallback ran.
 
 `recover()` is unchanged in shape:
@@ -116,6 +119,8 @@ later `recover()` to find nothing left to repair.
 | `reclaim.after_pin_wait` | A reclaimer died mid-reclaim | next reclaim (idempotent) | 1 2 3 5 + gc |
 | `reclaim.after_mark` | Queue cell marked released, reference not dropped | recompute | 1 2 3 5 + gc |
 | `reclaim.after_resolve` | A reclaimer died after resolving other queues | next reclaim | 1 2 3 5 + gc |
+| `reclaim.before_free` | `repair_pending` set, slot still `RECLAIMING` | next reclaim and recover | 1 2 3 5 + gc |
+| `reclaim.after_free` | Slot `FREE`, `repair_pending` already set | recover | 1 2 3 5 + gc |
 | `endpoint.after_construct` | Slot activated, constructor not finished | slot reclaim | 1 2 3 5 + gc |
 | `endpoint.before_destroy` | Destructor entered, slot not yet reclaimed | slot reclaim | 1 2 3 5 + gc |
 | `subscribe.after_join` | Joined a group, subscribed flag not yet stored | slot reclaim | 1 2 3 5 + gc |
