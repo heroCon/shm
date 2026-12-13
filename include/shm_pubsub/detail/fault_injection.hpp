@@ -17,6 +17,7 @@ constexpr const char* kFaultPoints[] = {
     "take.after_claim",         "take.after_convert",
     "release.before_push",      "reclaim.after_pin_wait",
     "reclaim.after_mark",       "reclaim.after_resolve",
+    "reclaim.before_free",      "reclaim.after_free",
     "endpoint.after_construct", "endpoint.before_destroy",
     "subscribe.after_join",     "unsubscribe.before_leave",
     "repair.before_tombstone",  "repair.before_cell_release",
