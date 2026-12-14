@@ -2,7 +2,25 @@
 #define SHM_PUBSUB_IO_URING_HPP_
 
 #include <linux/futex.h>
+#include <linux/version.h>
+
+// 1 when the kernel UAPI headers declare IORING_OP_FUTEX_WAIT, sqe->futex_flags
+// and the futex2 flags (Linux 6.7+). Older headers, such as Ubuntu 22.04's 5.15,
+// leave prepare_futex_wait out; arm_futex_wait and disarm_futex_wait remain for
+// callers that fill the SQE themselves (liburing 2.5+ bundles its own UAPI copy).
+// Define it to 0 to keep <linux/io_uring.h> out of the translation unit: with
+// glibc before 2.36 that header breaks a later #include <sys/mount.h>.
+#ifndef SHM_PUBSUB_HAS_IO_URING_FUTEX
+#if defined(FUTEX2_SIZE_U32) && defined(LINUX_VERSION_CODE) && LINUX_VERSION_CODE >= 0x060700
+#define SHM_PUBSUB_HAS_IO_URING_FUTEX 1
+#else
+#define SHM_PUBSUB_HAS_IO_URING_FUTEX 0
+#endif
+#endif
+
+#if SHM_PUBSUB_HAS_IO_URING_FUTEX
 #include <linux/io_uring.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -46,7 +64,7 @@ FutexWait arm_futex_wait(Subscriber& subscriber, bool* should_wait) {
   out.address = detail::futex_address(handle.generation);
   out.expected = handle.generation->load(std::memory_order_acquire);
   out.mask = FUTEX_BITSET_MATCH_ANY;
-  out.futex_flags = FUTEX2_SIZE_U32;
+  out.futex_flags = detail::kFutex2SizeU32;
   out.waiters = handle.waiters;
   out.armed = true;
   const bool running = handle.running->load(std::memory_order_acquire);
@@ -61,6 +79,7 @@ inline void disarm_futex_wait(FutexWait* wait) {
   wait->armed = false;
 }
 
+#if SHM_PUBSUB_HAS_IO_URING_FUTEX
 // Fills a kernel SQE the way liburing's io_uring_prep_futex_wait does.
 // The futex2 size flags go in fd; sqe->futex_flags carries io_uring SQE flags
 // (none here) and addr3 carries the bitset mask.
@@ -73,6 +92,7 @@ inline void prepare_futex_wait(io_uring_sqe* sqe, const FutexWait& wait) {
   sqe->addr3 = wait.mask;
   sqe->futex_flags = 0;
 }
+#endif
 
 }  // namespace shm_pubsub
 

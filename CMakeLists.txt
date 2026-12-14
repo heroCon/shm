@@ -63,6 +63,21 @@ if(SHM_PUBSUB_BUILD_TESTS)
   target_compile_definitions(local_repair_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(work_queue_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(group_epoch_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  # The path taken with UAPI headers older than Linux 6.7, on any build host.
+  add_executable(io_uring_off_test tests/io_uring_test.cpp)
+  shm_pubsub_internal_target(io_uring_off_test)
+  target_compile_definitions(io_uring_off_test PRIVATE SHM_PUBSUB_HAS_IO_URING_FUTEX=0)
+  add_test(NAME io_uring_off_test COMMAND io_uring_off_test)
+  # Uses only single_include/, not the shm_pubsub target's include/.
+  add_executable(single_include_test tests/single_include_test.cpp)
+  set_target_properties(single_include_test PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON
+                                                       CXX_EXTENSIONS OFF)
+  target_compile_options(single_include_test PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+  target_include_directories(single_include_test PRIVATE
+                             ${CMAKE_CURRENT_SOURCE_DIR}/single_include)
+  target_link_libraries(single_include_test PRIVATE Threads::Threads rt)
+  add_test(NAME single_include_test COMMAND single_include_test)
+  set_tests_properties(io_uring_off_test single_include_test PROPERTIES TIMEOUT 60)
   # Counts context switches, so CPU contention from parallel tests skews it.
   set_tests_properties(wakeup_test PROPERTIES RUN_SERIAL TRUE)
   set_tests_properties(group_epoch_test PROPERTIES TIMEOUT 120)

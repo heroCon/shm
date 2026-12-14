@@ -1,6 +1,7 @@
 // Submits one IORING_OP_FUTEX_WAIT whose expected value does not match, so a
 // kernel that supports the opcode completes it with EAGAIN. ENOSYS or EINVAL
 // skips: the kernel is older than 6.7 or was built without io_uring futexes.
+// With UAPI headers older than 6.7 only the arm/disarm bookkeeping runs.
 #include "shm_pubsub/io_uring.hpp"
 
 #include <linux/io_uring.h>
@@ -15,6 +16,7 @@
 
 #include "test_util.hpp"
 
+#if SHM_PUBSUB_HAS_IO_URING_FUTEX
 #ifndef SYS_io_uring_setup
 #define SYS_io_uring_setup 425
 #endif
@@ -26,8 +28,27 @@ static int skip(const char* why) {
   std::printf("io_uring_test skipped: %s\n", why);
   return 0;
 }
+#endif
 
 int main() {
+  ScopedName name("iouring");
+  shm_pubsub::Options options;
+  options.name = name.name;
+  shm_pubsub::Topic<SmallConfig> topic(options);
+  shm_pubsub::Topic<SmallConfig>::Subscriber sub(topic);
+  bool should_wait = false;
+  shm_pubsub::FutexWait wait = shm_pubsub::arm_futex_wait(sub, &should_wait);
+  CHECK(should_wait);
+  CHECK(wait.armed);
+  CHECK(wait.futex_flags == 0x02);
+  CHECK(sub.wait_handle().waiters->load() == 1);
+  shm_pubsub::disarm_futex_wait(&wait);
+  CHECK(!wait.armed);
+  CHECK(sub.wait_handle().waiters->load() == 0);
+#if !SHM_PUBSUB_HAS_IO_URING_FUTEX
+  std::printf("io_uring_test: UAPI headers lack IORING_OP_FUTEX_WAIT, ring checks skipped\n");
+  return finish("io_uring_test");
+#else
   io_uring_params params;
   std::memset(&params, 0, sizeof(params));
   const int ring = static_cast<int>(syscall(SYS_io_uring_setup, 4, &params));
@@ -77,13 +98,7 @@ int main() {
     return result;
   };
 
-  ScopedName name("iouring");
-  shm_pubsub::Options options;
-  options.name = name.name;
-  shm_pubsub::Topic<SmallConfig> topic(options);
-  shm_pubsub::Topic<SmallConfig>::Subscriber sub(topic);
-  bool should_wait = false;
-  shm_pubsub::FutexWait wait = shm_pubsub::arm_futex_wait(sub, &should_wait);
+  wait = shm_pubsub::arm_futex_wait(sub, &should_wait);
   CHECK(should_wait);
   CHECK(wait.armed);
   const uint64_t armed_generation = wait.expected;
@@ -159,4 +174,5 @@ int main() {
   CHECK(sub.wait_handle().waiters->load() == 0);
   close(ring);
   return finish("io_uring_test");
+#endif
 }

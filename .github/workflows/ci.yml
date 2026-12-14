@@ -36,6 +36,27 @@ jobs:
         if: matrix.compiler == 'g++' && matrix.build_type == 'Release' && matrix.os == 'ubuntu-24.04'
         run: build/chaos_test 10
 
+  # Linux 5.15 UAPI headers and glibc 2.35: the io_uring futex path compiles out.
+  jammy:
+    name: ${{ matrix.compiler }} ubuntu-22.04
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - run: dpkg-query -W linux-libc-dev libc6-dev && ${{ matrix.compiler }} --version
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DCMAKE_CXX_FLAGS=-Werror
+      - run: cmake --build build -j2
+      # Includes single_include_test, built against single_include/ alone.
+      - run: ctest --test-dir build --output-on-failure
+      - name: io_uring futex is compiled out
+        run: build/single_include_test | grep 'compiled out'
+
   sanitizers:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
