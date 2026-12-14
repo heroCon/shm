@@ -148,7 +148,9 @@ running and checks that `collect_garbage()` alone unblocks the readers. It also
 interrupts a collector on both sides of the transition to `FREE`. Even with zero
 slots left to reclaim, the next collection must return the orphan and a second
 pass must require no full repair. A separate test exhausts a one-block large
-pool and checks that a new loan recovers an orphan but respects a live loan.
+pool and checks that a new loan recovers an orphan but respects a live loan. Two more
+check that a loan still recovers a leak right after a queue-pressure heal, and that two
+threads which find the pool empty while one of them is healing both get a block.
 
 `chaos_test` restarts publishers under busy-polling readers with no supervisor,
 and under blocking readers with `collect_garbage()`. The two `chaos_mixed_*`
@@ -191,10 +193,14 @@ These are known and deliberate; none silently loses capacity.
   50k msg/s on a 4-vCPU VM).
   A hole left by a dead producer stops readers of that queue only until
   `collect_garbage()` runs. With `Options::self_heal` (the default) a reader that finds
-  a non-empty queue whose head is not ready, or a publisher that finds a full queue or
-  an empty pool, runs it itself, at most once per `self_heal_interval` (default 10 ms)
-  and only if no other thread in the process is already collecting. `loan()` still
-  reports `kPoolExhausted` only when that repair cannot find a block.
+  a non-empty queue whose head is not ready, or a publisher that finds a full queue,
+  runs it itself, at most once per `self_heal_interval` (default 10 ms) and only if no
+  other thread in the process is already collecting. A `loan()` that finds the pool
+  empty has its own `self_heal_interval` budget, so those light heals cannot use it up.
+  It waits for a heal already running in another thread of the process, runs
+  `collect_garbage()` and `recover()`, and retries `recover()` up to three times while
+  it returns `kBusy`. It reports `kPoolExhausted` only when no block is free after that,
+  or when a pool heal already ran within the interval and freed nothing it could take.
 - **Free-list structure.** A crash cannot corrupt the free list: pop and push each
   commit with a single CAS, and the crash points around them are covered above. If the
   list is found structurally damaged anyway (for example by a stray write into shared

@@ -39,7 +39,7 @@ The library has no threads, so reclamation happens on demand:
 |---|---|
 | A new endpoint lands on a slot whose owner died | `reclaim_slot` for that slot. |
 | `Topic::collect_garbage()` | `reclaim_slot` for every dead slot; if any was reclaimed, one `recover()` attempt. Returns the number of slots reclaimed. |
-| `loan()` finds the pool empty | `collect_garbage()`, then `recover()`, then `kPoolExhausted`. |
+| `loan()` finds the pool empty | `collect_garbage()`, then `recover()` (retried while `kBusy` under `self_heal`), then `kPoolExhausted`. With `self_heal` this runs at most once per `self_heal_interval`, and a thread that finds it running waits for it. |
 | `Topic::recover(&report)` | Full repair, see [crash consistency](crash-consistency.md). |
 
 Reclaiming a slot, while holding its lock byte:

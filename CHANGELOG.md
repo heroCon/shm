@@ -43,6 +43,11 @@ share a region. Source changes are small: see the migration notes below.
   second message; after a close, a durable one returns `kQueueFull` instead.
 - `Subscriber::take(ReadLoan*, n)` dereferenced a null array when `n > 0` and crashed
   the process; it now returns 0.
+- With `self_heal`, `loan()` reported `kPoolExhausted` for a recoverable leak when a
+  queue-pressure heal had run within `self_heal_interval`, when another thread was
+  already healing, or when its one `recover()` attempt found an endpoint
+  mid-operation. A pool heal now has its own rate limit, waits for a heal in progress
+  and retries a busy `recover()`.
 
 ### Changed
 
