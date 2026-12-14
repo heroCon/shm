@@ -153,6 +153,39 @@ def test_published_and_released_loans_are_invalid():
     assert topic.free_blocks() == 256
 
 
+def test_publish_statuses_match_publish_result_ok():
+    name = "/shm_pubsub_py_status_%d" % os.getpid()
+    topic = shm_pubsub.Topic(name)
+    pub = topic.publisher()
+    assert pub.publish(b"nobody") == shm_pubsub.NO_SUBSCRIBERS
+    view, ident = pub.loan(1)
+    view[:] = b"n"
+    assert pub.publish_loan(ident) == shm_pubsub.NO_SUBSCRIBERS
+    try:
+        bytes(view)
+        raise AssertionError("loan published to nobody still usable")
+    except ValueError:
+        pass
+    full = topic.subscriber()
+    for _ in range(8):  # DefaultConfig::kQueueCapacity
+        assert pub.publish(b"f") == shm_pubsub.OK
+    other = topic.subscriber()
+    assert pub.publish(b"p") == shm_pubsub.PARTIAL
+    view, ident = pub.loan(1)
+    view[:] = b"q"
+    assert pub.publish_loan(ident) == shm_pubsub.PARTIAL
+    assert other.receive() == b"p" and other.receive() == b"q"
+    other.close()
+    try:
+        pub.publish(b"x")
+        raise AssertionError("publish into a full queue did not raise")
+    except shm_pubsub.Error as e:
+        assert e.status == shm_pubsub.QUEUE_FULL
+    while full.receive() is not None:
+        pass
+    assert topic.free_blocks() == 256
+
+
 def test_multiprocess():
     name = "/shm_pubsub_py_mp_%d" % os.getpid()
     topic = shm_pubsub.Topic(name)

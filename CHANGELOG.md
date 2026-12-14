@@ -48,6 +48,10 @@ share a region. Source changes are small: see the migration notes below.
   already healing, or when its one `recover()` attempt found an endpoint
   mid-operation. A pool heal now has its own rate limit, waits for a heal in progress
   and retries a busy `recover()`.
+- Python `Publisher.publish()` and `publish_loan()` raised `Error` for
+  `NO_SUBSCRIBERS` and `PARTIAL`, which `PublishResult::ok()` counts as success. They
+  now return the status and raise only for the others; `publish_loan()` consumes the
+  loan either way.
 
 ### Changed
 

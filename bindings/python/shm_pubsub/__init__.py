@@ -6,6 +6,9 @@ import weakref
 from pathlib import Path
 
 OK = 0
+NO_SUBSCRIBERS = 1
+PARTIAL = 2
+QUEUE_FULL = 3
 WOULD_BLOCK = 8
 
 
@@ -99,6 +102,13 @@ class Error(RuntimeError):
 
 def _check(status):
     if status != OK:
+        raise Error(status)
+    return status
+
+
+def _check_publish(status):
+    # Same success set as PublishResult::ok().
+    if status not in (OK, NO_SUBSCRIBERS, PARTIAL):
         raise Error(status)
     return status
 
@@ -236,9 +246,10 @@ class Publisher:
             pass
 
     def publish(self, payload):
+        """Returns OK, NO_SUBSCRIBERS or PARTIAL; raises Error for any other status."""
         data = bytes(payload)
         buf = ctypes.create_string_buffer(data)
-        _check(lib().shm_pubsub_publish_copy(self._pub, buf, len(data)))
+        return _check_publish(lib().shm_pubsub_publish_copy(self._pub, buf, len(data)))
 
     def loan(self, size):
         data = ctypes.c_void_p()
@@ -249,11 +260,12 @@ class Publisher:
         return loan, ident.value
 
     def publish_loan(self, ident):
+        """As publish(). The loan is consumed whatever the status."""
         status = lib().shm_pubsub_publish_loan(self._pub, ident)
         loan = self._loans.pop(ident, None)
         if loan is not None:
             loan._invalidate()
-        _check(status)
+        return _check_publish(status)
 
 
 class Subscriber:
