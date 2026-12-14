@@ -119,6 +119,7 @@ class _Lib:
         L = self.lib
         L.shm_pubsub_topic_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
         L.shm_pubsub_topic_close.argtypes = [ctypes.c_void_p]
+        L.shm_pubsub_destroy.argtypes = [ctypes.c_char_p]
         L.shm_pubsub_publisher_create.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
         L.shm_pubsub_publisher_destroy.argtypes = [ctypes.c_void_p]
         L.shm_pubsub_subscriber_create.argtypes = [
@@ -154,6 +155,7 @@ class _Lib:
         L.shm_pubsub_free_blocks.restype = ctypes.c_uint
         for name in (
             "shm_pubsub_topic_open",
+            "shm_pubsub_destroy",
             "shm_pubsub_publisher_create",
             "shm_pubsub_subscriber_create",
             "shm_pubsub_publish_copy",
@@ -175,6 +177,11 @@ def lib():
     if _LIB is None:
         _LIB = _Lib()
     return _LIB.lib
+
+
+def destroy(name):
+    """Unlinks the named region. Returns False if there was none."""
+    return lib().shm_pubsub_destroy(name.encode()) == OK
 
 
 class _NativeTopic:

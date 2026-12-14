@@ -52,6 +52,9 @@ share a region. Source changes are small: see the migration notes below.
   `NO_SUBSCRIBERS` and `PARTIAL`, which `PublishResult::ok()` counts as success. They
   now return the status and raise only for the others; `publish_loan()` consumes the
   loan either way.
+- The C API and Python tests left their regions in `/dev/shm` after every run. They
+  now remove them, through the new `shm_pubsub_destroy()` C function and
+  `shm_pubsub.destroy()` Python function.
 
 ### Changed
 

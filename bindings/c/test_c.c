@@ -13,6 +13,8 @@ static int g_failures = 0;
 int main(void) {
   char name[64];
   snprintf(name, sizeof(name), "/shm_pubsub_c_%d", (int)getpid());
+  /* A region left by an earlier run with the same pid would be attached, not created. */
+  shm_pubsub_destroy(name);
   shm_pubsub_topic* topic = NULL;
   CHECK(shm_pubsub_topic_open(name, &topic) == SHM_PUBSUB_OK);
   shm_pubsub_publisher* pub = NULL;
@@ -50,5 +52,13 @@ int main(void) {
         memcmp(buf, "on", 2) == 0);
   shm_pubsub_subscriber_destroy(sub);
   shm_pubsub_publisher_destroy(pub);
+
+  /* Repeated runs must not leave regions behind. */
+  CHECK(shm_pubsub_destroy(name) == SHM_PUBSUB_OK);
+  CHECK(shm_pubsub_destroy(name) == SHM_PUBSUB_INVALID_ARGUMENT);
+  CHECK(shm_pubsub_destroy(NULL) == SHM_PUBSUB_INVALID_ARGUMENT);
+  char path[96];
+  snprintf(path, sizeof(path), "/dev/shm%s", name);
+  CHECK(access(path, F_OK) != 0);
   return g_failures ? 1 : 0;
 }
