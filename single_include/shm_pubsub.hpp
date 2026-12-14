@@ -527,6 +527,13 @@ enum Op : uint32_t {
   kOpLeave,
   kOpRequeue,
 };
+// Diagnostic names for SlotInfo::op, indexed by Op.
+inline const char* op_name(uint32_t op) {
+  static const char* const names[] = {"-",       "loan",    "publish", "take",
+                                      "release", "reclaim", "leave",   "requeue"};
+  static_assert(sizeof(names) / sizeof(names[0]) == kOpRequeue + 1, "one name per Op");
+  return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
+}
 constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
 
@@ -2122,7 +2129,13 @@ class Topic {
     // Messages dropped because the incarnation they were queued for ended.
     uint64_t discarded;
   };
+  // slots[i] describes slot i (Publisher::slot(), Subscriber::slot()). groups
+  // holds groups 1..kMaxGroups, so groups[i] is group i + 1; group(id) looks
+  // one up by id.
   struct Snapshot {
+    const GroupInfo* group(uint32_t id) const {
+      return id >= 1 && id <= groups.size() ? &groups[id - 1] : nullptr;
+    }
     uint32_t layout_version = 0;
     uint64_t config_hash = 0;
     uint32_t block_count = 0;

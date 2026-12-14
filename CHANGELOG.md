@@ -55,6 +55,14 @@ share a region. Source changes are small: see the migration notes below.
 - The C API and Python tests left their regions in `/dev/shm` after every run. They
   now remove them, through the new `shm_pubsub_destroy()` C function and
   `shm_pubsub.destroy()` Python function.
+- `shmtop` showed the `leave` and `requeue` operations as `?` and printed `#16777215`
+  for operations without a block. `Snapshot::groups[i]` is group `i + 1`, which was
+  undocumented; `Snapshot::group(id)` now looks a group up by id.
+- Documentation: the README claimed 13 crash points (there are 36, including the
+  group-incarnation points), `lifecycle.md`
+  gave layout version 5 and a `live=no` column `shmtop` never prints, and described
+  when `collect_garbage()` runs `recover()` wrongly. The fault matrix now lists the
+  two duplicate-drop crash points.
 
 ### Changed
 

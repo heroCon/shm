@@ -1059,7 +1059,13 @@ class Topic {
     // Messages dropped because the incarnation they were queued for ended.
     uint64_t discarded;
   };
+  // slots[i] describes slot i (Publisher::slot(), Subscriber::slot()). groups
+  // holds groups 1..kMaxGroups, so groups[i] is group i + 1; group(id) looks
+  // one up by id.
   struct Snapshot {
+    const GroupInfo* group(uint32_t id) const {
+      return id >= 1 && id <= groups.size() ? &groups[id - 1] : nullptr;
+    }
     uint32_t layout_version = 0;
     uint64_t config_hash = 0;
     uint32_t block_count = 0;

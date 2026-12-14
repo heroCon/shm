@@ -132,6 +132,17 @@ static void check_groups(Topic& topic) {
   const Status s2 = w2.take(y);
   CHECK((s1 == Status::kOk) != (s2 == Status::kOk));
   CHECK(observer.take(z) == Status::kOk && z.size() == 4);
+
+  const auto snap = topic.snapshot();
+  CHECK(snap.slots.size() == Topic::kSlots && snap.groups.size() == Topic::kMaxGroups);
+  for (uint32_t i = 0; i < snap.slots.size(); ++i) CHECK(snap.slots[i].index == i);
+  CHECK(snap.slots[w1.slot()].group == 1 && snap.slots[observer.slot()].group == 0);
+  CHECK(!snap.group(0) && !snap.group(Topic::kMaxGroups + 1));
+  for (uint32_t g = 1; g <= Topic::kMaxGroups; ++g) CHECK(snap.group(g) && snap.group(g)->id == g);
+  CHECK(snap.group(1)->members == 2 && snap.group(1)->queue_depth == 0);
+  for (uint32_t op = shm_pubsub::detail::kOpIdle; op <= shm_pubsub::detail::kOpRequeue; ++op) {
+    CHECK(std::strcmp(shm_pubsub::detail::op_name(op), "?") != 0);
+  }
 }
 
 static void check_overflow(Topic& topic) {

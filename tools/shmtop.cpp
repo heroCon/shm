@@ -27,11 +27,6 @@ static const char* state_name(uint32_t state) {
   return "?";
 }
 
-static const char* op_name(uint32_t op) {
-  static const char* names[] = {"-", "loan", "publish", "take", "release", "reclaim"};
-  return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
-}
-
 static void print(const std::string& name, const Topic::Snapshot& snap) {
   std::printf("%s  layout=%u hash=%016llx  blocks free %u/%u (%u bytes each)%s\n", name.c_str(),
               snap.layout_version, static_cast<unsigned long long>(snap.config_hash),
@@ -47,8 +42,10 @@ static void print(const std::string& name, const Topic::Snapshot& snap) {
   for (const auto& s : snap.slots) {
     if (s.state == 0 && !s.live) continue;
     char op[32];
-    if (s.op) {
-      std::snprintf(op, sizeof(op), "%s#%u", op_name(s.op), s.op_block);
+    if (s.op && s.op_block != shm_pubsub::detail::kNoBlock) {
+      std::snprintf(op, sizeof(op), "%s#%u", shm_pubsub::detail::op_name(s.op), s.op_block);
+    } else if (s.op) {
+      std::snprintf(op, sizeof(op), "%s", shm_pubsub::detail::op_name(s.op));
     } else {
       std::snprintf(op, sizeof(op), "-");
     }

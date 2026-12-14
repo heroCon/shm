@@ -141,6 +141,22 @@ later `recover()` to find nothing left to repair.
 | `redeliver.after_convert` | Same window, immediately before the holder bit is dropped | next reclaim | 1 2 3 5 + gc |
 | `recount.before_cas` | A recounted word was not yet installed | next recount or `recover()` | 1 2 3 5 + gc |
 | `group.drain_after_release` | A drained cell was released, its reference not dropped | recompute | 1 2 3 5 + gc |
+| `group.after_recheck` | Cell reserved after the incarnation recheck, not yet committed | tombstone fill, recompute | 1 2 3 5 + gc |
+
+The generic victim cannot reach two more crash points, so dedicated cases in the same
+test cover them:
+
+| Fault point | State left by the crash | Repaired by | Test |
+|---|---|---|---|
+| `take.duplicate_marked` | A redelivered copy of a block the taker holds is claimed and the block named, the queue reference not yet dropped | slot reclaim recounts the named block | `duplicate_drop_crash` |
+| `take.duplicate_dropped` | The copy's queue reference is dropped, the cell not yet released | slot reclaim recounts the named block | `duplicate_drop_crash` |
+
+`duplicate_drop_vs_reclaim` stops a live taker at `take.duplicate_dropped` instead of
+killing it, and uses the hook-only point `repair.waiting_for_writers` to resume it while
+a reclaimer waits for its take to end. `group_epoch_test` kills at the incarnation
+points the generic victim does not reach: `queue.before_reserve`, `group.after_close`,
+`group.before_reopen`, `drop_oldest.before_claim`, `drop_oldest.after_confirm`,
+`take.stale_marked` and `take.stale_released`.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep

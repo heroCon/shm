@@ -168,6 +168,17 @@ last member left lands in the queue behind the leave.
   full queue or an empty pool run `collect_garbage()` itself. See
   [crash consistency](crash-consistency.md).
 
+## Inspection
+
+`topic.snapshot()` and `Topic::inspect(name, snap)` (read-only, without registering)
+fill a `Snapshot` with pool counters and two vectors. `slots[i]` describes slot `i`,
+the value `Publisher::slot()` and `Subscriber::slot()` return. `groups` holds groups
+`1..kMaxGroups` only, so `groups[i]` is group `i + 1`; `snap.group(id)` looks one up by
+id and returns `nullptr` outside that range. `SlotInfo::op` is the operation in flight
+(`kOpIdle` when none) and `op_block` its block, or `0xffffff` when it has none. The
+values are read without stopping the topic, so counters from different slots may be
+from slightly different moments.
+
 ## WaitSet
 
 `WaitSet` waits on up to 128 subscribers, which may belong to topics with different
