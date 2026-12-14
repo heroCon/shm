@@ -1,5 +1,5 @@
-// Kills random endpoints while the others keep publishing and taking.
-// args: seconds [all|pubs] [wait|poll] [none|gc|recover]
+// Restarts randomly selected test processes while their peers keep working.
+// args: seconds [all|pubs] [wait|poll] [none|gc|recover] [seed]
 // With no args, runs the two modes the stall bound is claimed for.
 // SHM_PUBSUB_CHAOS_SECONDS overrides the duration.
 #include <signal.h>
@@ -63,11 +63,11 @@ bool valid(const char* p, size_t size) {
   return true;
 }
 
-[[noreturn]] void worker(int role, const shm_pubsub::Options& o) {
+[[noreturn]] void worker(int role, const shm_pubsub::Options& o, unsigned seed) {
   prctl(PR_SET_PDEATHSIG, SIGKILL);
   try {
     Topic topic(o);
-    std::mt19937 rng(static_cast<unsigned>(getpid()));
+    std::mt19937 rng(seed);
     if (role < kPubs) {
       Topic::Publisher pub(topic);
       for (uint64_t seq = 0;; ++seq) {
@@ -114,64 +114,97 @@ bool valid(const char* p, size_t size) {
   _exit(0);
 }
 
-bool run_mode(int seconds, bool pubs_only, bool poll, const char* maintenance) {
+bool run_mode(int seconds, bool pubs_only, bool poll, const char* maintenance, unsigned seed) {
+  std::fprintf(stderr, "Replay: chaos_test %d %s %s %s %u\n", seconds, pubs_only ? "pubs" : "all",
+               poll ? "poll" : "wait", maintenance, seed);
   g_poll = poll;
   void* mem =
       mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   g = new (mem) Shared();
-  ScopedName name("chaos");
+  // Separate runs can share /dev/shm even when their PID namespaces differ.
+  const auto tag = "chaos_" + std::to_string(Clock::now().time_since_epoch().count());
+  ScopedName name(tag.c_str());
   shm_pubsub::Options o;
   o.name = name.name;
   Topic topic(o);
-  pid_t pid[kRoles];
+  pid_t pid[kRoles] = {};
+  unsigned generation[kRoles] = {};
   auto spawn = [&](int role) {
+    const unsigned stream = seed + role + kRoles * generation[role]++;
     const pid_t c = fork();
-    if (c == 0) worker(role, o);
+    if (c == 0) worker(role, o, stream);
+    if (c < 0) {
+      std::perror("fork");
+      return false;
+    }
     pid[role] = c;
+    return true;
   };
-  for (int r = 0; r < kRoles; ++r) spawn(r);
+  bool running = true;
+  for (int r = 0; r < kRoles && running; ++r) running = spawn(r);
 
-  std::mt19937 rng(12345);
-  long kills = 0;
+  std::mt19937 rng(seed);
+  long restarts[kRoles] = {};
   uint64_t last[kRoles] = {};
   Clock::time_point last_progress[kRoles];
   double max_stall_ms[kRoles] = {};
   const auto start = Clock::now();
   for (int r = 0; r < kRoles; ++r) last_progress[r] = start;
-  auto next_kill = start + std::chrono::milliseconds(30);
-  while (Clock::now() < start + std::chrono::seconds(seconds)) {
+  auto next_restart = start + std::chrono::milliseconds(30);
+  while (running && Clock::now() < start + std::chrono::seconds(seconds)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     const auto now = Clock::now();
     for (int r = 0; r < kRoles; ++r) {
       int st = 0;
-      if (waitpid(pid[r], &st, WNOHANG) == pid[r]) spawn(r);
+      if (waitpid(pid[r], &st, WNOHANG) == pid[r]) {
+        std::fprintf(stderr, "Unexpected exit: %s status=%d\n", kRoleName[r], st);
+        pid[r] = 0;
+        running = false;
+        break;
+      }
       const uint64_t v = g->progress[r].load();
       if (v != last[r]) {
         last[r] = v;
         last_progress[r] = now;
       }
-      // A role counts as stalled only while its current process is alive.
-      // Time spent dead, between the kill and the replacement's first
-      // message, is not a stall of a live reader.
+      // Include restart time so a persistently blocked queue stays visible.
       const double stall =
           std::chrono::duration<double, std::milli>(now - last_progress[r]).count();
       if (stall > max_stall_ms[r]) max_stall_ms[r] = stall;
     }
-    if (now >= next_kill) {
-      const int victim = static_cast<int>(rng() % (pubs_only ? kPubs : kRoles));
-      kill(pid[victim], SIGKILL);
-      waitpid(pid[victim], nullptr, 0);
-      ++kills;
+    if (running && now >= next_restart) {
+      const int role = static_cast<int>(rng() % (pubs_only ? kPubs : kRoles));
+      int st = 0;
+      if (kill(pid[role], SIGKILL) != 0 || waitpid(pid[role], &st, 0) != pid[role]) {
+        running = false;
+        break;
+      }
+      pid[role] = 0;
+      if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) {
+        running = false;
+        break;
+      }
+      ++restarts[role];
       if (std::string(maintenance) != "none") topic.collect_garbage();
       if (std::string(maintenance) == "recover") topic.recover();
-      spawn(victim);
-      // The stall clock is not reset: a replacement that cannot read either
-      // keeps the stall growing, which is the stuck-queue case.
-      next_kill = now + std::chrono::milliseconds(5 + static_cast<int>(rng() % 20));
+      running = spawn(role);
+      next_restart = now + std::chrono::milliseconds(5 + static_cast<int>(rng() % 20));
     }
   }
-  for (int r = 0; r < kRoles; ++r) kill(pid[r], SIGKILL);
-  for (int r = 0; r < kRoles; ++r) waitpid(pid[r], nullptr, 0);
+  for (pid_t child : pid) {
+    if (child > 0) kill(child, SIGKILL);
+  }
+  for (pid_t child : pid) {
+    if (child > 0) waitpid(child, nullptr, 0);
+  }
+  CHECK(running);
+  long total = 0;
+  for (int r = 0; r < kRoles; ++r) {
+    total += restarts[r];
+    std::printf("%s restarts=%ld\n", kRoleName[r], restarts[r]);
+    CHECK(g->progress[r].load() > 0);
+    if (!pubs_only || r < kPubs) CHECK(restarts[r] > 0);
+  }
 
   shm_pubsub::RecoveryReport rep;
   Status final_status = Status::kBusy;
@@ -201,9 +234,9 @@ bool run_mode(int seconds, bool pubs_only, bool poll, const char* maintenance) {
     if (max_stall_ms[r] > worst_reader) worst_reader = max_stall_ms[r];
   }
   std::printf(
-      "readers=%s maintenance=%s: %ds %ld kills corrupt=%lu held=%lu exceptions=%lu "
+      "readers=%s maintenance=%s: %ds %ld restarts corrupt=%lu held=%lu exceptions=%lu "
       "worst_reader_stall=%.0fms free=%u/%u recover=%s works=%d\n",
-      poll ? "poll" : "wait", maintenance, seconds, kills,
+      poll ? "poll" : "wait", maintenance, seconds, total,
       static_cast<unsigned long>(g->corrupt.load()),
       static_cast<unsigned long>(g->changed_while_held.load()),
       static_cast<unsigned long>(g->exceptions.load()), worst_reader, free_after,
@@ -232,14 +265,15 @@ int main(int argc, char** argv) {
     const bool pubs_only = std::string(argv[2]) == "pubs";
     const bool poll = argc > 3 && std::string(argv[3]) == "poll";
     const char* maintenance = argc > 4 ? argv[4] : "gc";
-    run_mode(seconds, pubs_only, poll, maintenance);
+    unsigned seed = 12345;
+    if (argc > 5) seed = static_cast<unsigned>(std::strtoul(argv[5], nullptr, 10));
+    run_mode(seconds, pubs_only, poll, maintenance, seed);
   } else {
     // Busy-poll readers with no supervisor, then blocking readers with
     // collect_garbage(). Both must keep every live reader moving.
-    // Publishers are the victims. Readers stay up, so a stuck queue shows up
-    // as a reader stall instead of being hidden by the reader's own death.
-    run_mode(seconds, true, true, "none");
-    run_mode(seconds, true, false, "gc");
+    // Readers stay up so their progress is observable across publisher restarts.
+    run_mode(seconds, true, true, "none", 12345);
+    run_mode(seconds, true, false, "gc", 12345);
   }
   return finish("chaos_test");
 }

@@ -43,6 +43,7 @@ constexpr const char* kFaultPoints[] = {
     "take.after_claim",         "take.after_convert",
     "release.before_push",      "reclaim.after_pin_wait",
     "reclaim.after_mark",       "reclaim.after_resolve",
+    "reclaim.before_free",      "reclaim.after_free",
     "endpoint.after_construct", "endpoint.before_destroy",
     "subscribe.after_join",     "unsubscribe.before_leave",
     "repair.before_tombstone",  "repair.before_cell_release",
@@ -2612,12 +2613,14 @@ class Topic {
     s.queue.init();
     s.stats.held_loans.store(0, std::memory_order_relaxed);
     end_activity(i, counter);
-    s.lifecycle.store(detail::make_lifecycle(detail::lifecycle_generation(lc), detail::kSlotFree),
-                      std::memory_order_release);
     if (may_leak) {
       region_->repair_pending.store(1, std::memory_order_relaxed);
       if (leak) *leak = true;
     }
+    SHM_PUBSUB_FAULT_POINT("reclaim.before_free");
+    s.lifecycle.store(detail::make_lifecycle(detail::lifecycle_generation(lc), detail::kSlotFree),
+                      std::memory_order_release);
+    SHM_PUBSUB_FAULT_POINT("reclaim.after_free");
     return true;
   }
 
