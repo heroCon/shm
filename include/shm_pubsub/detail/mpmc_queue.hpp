@@ -57,30 +57,37 @@ struct MpmcQueue {
   const Cell& cell(uint64_t pos) const { return cells[pos & kMask]; }
 
   bool try_enqueue(uint32_t value) {
-    uint64_t pos = enqueue_pos.load(std::memory_order_relaxed);
-    Cell* target;
-    for (;;) {
-      target = &cell(pos);
-      const uint64_t seq = target->sequence.load(std::memory_order_acquire);
-      const int64_t diff = static_cast<int64_t>(seq - pos);
-      if (diff == 0) {
-        if (enqueue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) break;
-      } else if (diff < 0) {
-        return false;
-      } else {
-        pos = enqueue_pos.load(std::memory_order_relaxed);
-      }
-    }
+    uint64_t pos;
+    if (!reserve(pos, std::memory_order_relaxed)) return false;
     SHM_PUBSUB_FAULT_POINT("queue.after_reserve");
-    target->value.store(value, std::memory_order_relaxed);
-    target->sequence.store(pos + 1, std::memory_order_release);
+    commit(pos, value);
+    return true;
+  }
+
+  // As try_enqueue(), with a seq_cst reservation and keep() called between
+  // reserving and committing the cell. When keep() returns false the cell is
+  // committed as a tombstone. Returns false only when the queue is full.
+  template <class Keep>
+  bool try_enqueue_if(uint32_t value, Keep&& keep) {
+    uint64_t pos;
+    if (!reserve(pos, std::memory_order_seq_cst)) return false;
+    SHM_PUBSUB_FAULT_POINT("queue.after_reserve");
+    const bool kept = keep();
+    SHM_PUBSUB_FAULT_POINT("group.after_recheck");
+    commit(pos, kept ? value : kTombstone);
     return true;
   }
 
   // On success the caller owns position pos and must call release(pos).
   bool try_claim(uint64_t& pos_out, uint32_t& value) {
+    return try_claim_before(UINT64_MAX, pos_out, value);
+  }
+
+  // As try_claim(), but never claims a position at or after `limit`.
+  bool try_claim_before(uint64_t limit, uint64_t& pos_out, uint32_t& value) {
     uint64_t pos = dequeue_pos.load(std::memory_order_relaxed);
     for (;;) {
+      if (pos >= limit) return false;
       Cell& c = cell(pos);
       const uint64_t seq = c.sequence.load(std::memory_order_acquire);
       const int64_t diff = static_cast<int64_t>(seq - (pos + 1));
@@ -118,6 +125,30 @@ struct MpmcQueue {
     const uint64_t d = dequeue_pos.load(std::memory_order_acquire);
     const uint64_t e = enqueue_pos.load(std::memory_order_acquire);
     return e > d ? e - d : 0;
+  }
+
+ private:
+  bool reserve(uint64_t& pos_out, std::memory_order order) {
+    uint64_t pos = enqueue_pos.load(std::memory_order_relaxed);
+    for (;;) {
+      const uint64_t seq = cell(pos).sequence.load(std::memory_order_acquire);
+      const int64_t diff = static_cast<int64_t>(seq - pos);
+      if (diff == 0) {
+        if (enqueue_pos.compare_exchange_weak(pos, pos + 1, order, std::memory_order_relaxed)) {
+          pos_out = pos;
+          return true;
+        }
+      } else if (diff < 0) {
+        return false;
+      } else {
+        pos = enqueue_pos.load(std::memory_order_relaxed);
+      }
+    }
+  }
+
+  void commit(uint64_t pos, uint32_t value) {
+    cell(pos).value.store(value, std::memory_order_relaxed);
+    cell(pos).sequence.store(pos + 1, std::memory_order_release);
   }
 };
 

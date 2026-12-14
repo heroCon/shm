@@ -2,7 +2,7 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 6); 0.3 and 0.4 processes cannot
+This release changes the shared-memory layout (layout 7); 0.3 and 0.4 processes cannot
 share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
@@ -18,6 +18,13 @@ share a region. Source changes are small: see the migration notes below.
 - An idle reader busy-polling `take()` kept `recover()` from ever succeeding, because
   each empty poll wrote the activity journal. Empty polls now write nothing.
 - A group's overflow policy was whatever the most recently created member asked for.
+- A publish that raced with the last member leaving a group could land after the leave
+  drained the queue, so the next member received stale messages from the earlier
+  incarnation (20 of 20 rounds under a forced interleaving, for durable and
+  non-durable groups). Groups now carry an epoch: a publisher rechecks the
+  incarnation after reserving its cell and withdraws the message if it changed, and a
+  non-durable member skips cells queued before it joined. `GroupInfo` gains `epoch`
+  and `discarded`.
 
 ### Changed
 
@@ -68,7 +75,7 @@ share a region. Source changes are small: see the migration notes below.
 
 Stop every 0.3 process before starting 0.4 on the same name, then call
 `Topic<>::destroy(name)` or use a new name; a 0.4 process refuses to attach to a layout-5
-region.
+or layout-6 region.
 
 ## 0.3.0 - Unreleased
 

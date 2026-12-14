@@ -23,6 +23,7 @@ constexpr const char* kFaultPoints[] = {
     "repair.before_tombstone",  "repair.before_cell_release",
     "redeliver.after_enqueue",  "redeliver.after_convert",
     "recount.before_cas",       "group.drain_after_release",
+    "group.after_recheck",
 };
 constexpr size_t kFaultPointCount = sizeof(kFaultPoints) / sizeof(kFaultPoints[0]);
 

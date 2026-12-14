@@ -6,7 +6,7 @@
 
 `Config` 提供 `kBlockCount`、`kBlockSize`（含 64 字节块头）、`kQueueCapacity`、`kMaxPublishers`、`kMaxSubscribers`、`kMaxGroups`、每端点的贷款上限、`kTimestamps`，以及可选的第二块池 `kLargeBlockCount` / `kLargeBlockSize`（默认 0）。`loan()` 选择能装下的最小尺寸类。大于等于 `kBlockCount` 的 id 属于大块。`WriteLoan::capacity()` 返回这块的载荷上限。编译期的“不会耗尽”预算只覆盖小块；大块用完会返回 `kPoolExhausted`，除非 `kLargeBlockCount` 自己也满足同一预算。
 
-从 `DefaultConfig` 派生并改写要改的常量。区域头里存着配置哈希和布局版本（6）。配置或布局不同的进程附加时抛 `std::runtime_error`。
+从 `DefaultConfig` 派生并改写要改的常量。区域头里存着配置哈希和布局版本（7）。配置或布局不同的进程附加时抛 `std::runtime_error`。
 
 ## 发布
 
@@ -29,6 +29,11 @@
 `ReadLoan::delivery_count()` 首次为 1，再次投递后变大。`requeue()` 把组消息放回队列：`kQueueFull` 保留贷款，`kDeadLettered` 消费贷款并计入 `dead_lettered`。
 
 非 durable 的组在最后一个成员离开或被回收时丢弃积压。成员关系是位图，`GroupInfo::members` 就是置位个数。
+
+**组的化身。** 从有成员加入空组到最后一个成员离开，是组的一个化身，编号为 `GroupInfo::epoch`，最后一个成员每次离开时加一。发布者先记下它看到的化身，在组队列里预留一个格子，然后再检查一次；若这期间化身已结束或被替换，就撤回消息：格子变成会被跳过的墓碑，该组不计为目标，结果报告未投递。
+
+- **非 durable。** 成员只收到自己这个化身接受的消息。最后一个成员离开时，此前排队的一切都被丢弃（计入 `GroupInfo::discarded`），包括发布者已通过检查但尚未写入格子的消息；后来化身的成员遇到它们时直接跳过。等待 `kBlock` 的发布者在其化身结束时放弃。
+- **durable。** 任何化身接受的消息都留在积压里，跨任意多个化身，直到有成员取走；检查时发现组为空或已换代的消息被撤回。`delivered` 是精确的：消息在积压里当且仅当发布计入了该组。最后一个成员离开前刚被接受的发布可能在 `unsubscribe()` 返回后才落入队列，它同样属于积压。
 
 `take` 在队列空时不写活动字。`wait_take` 在 futex 上等待。`Options::self_heal`（默认开）让端点在队列卡住、队列满或池空时自己调用 `collect_garbage()`，每个进程每个 `self_heal_interval`（默认 10 ms）最多一次，而且只在没有别的线程正在回收时进行。
 
