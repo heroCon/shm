@@ -89,9 +89,9 @@ void leak_one_loan(const shm_pubsub::Options& o) {
   CHECK(pub.loan(8, loan) == Status::kOk);
 }
 
-// A reclaimer can die after recording that a dead slot may have leaked a
-// block. The next collector must finish the RECLAIMING slot and run repair.
-void reclaim_interrupted_after_pending() {
+// After FREE there is no dead slot to alert the next collector. It must
+// still find the orphan via repair_pending, before any explicit recover().
+void interrupted_reclaim(const char* point, size_t remaining_slots) {
   ScopedName name("local_reclaim_resume");
   shm_pubsub::Options o;
   o.name = name.name;
@@ -99,16 +99,64 @@ void reclaim_interrupted_after_pending() {
   Topic topic(o);
   CHECK(killed_at("loan.after_pop:1", leak_one_loan, o));
   CHECK(free_blocks(topic) == Topic::kBlockCount - 1);
-  CHECK(killed_at("reclaim.before_free:1", collect_some, o));
+  CHECK(killed_at(point, collect_some, o));
   CHECK(free_blocks(topic) == Topic::kBlockCount - 1);
   shm_pubsub::RecoveryReport report;
-  CHECK(topic.collect_garbage(&report) == 1);
+  CHECK(topic.collect_garbage(&report) == remaining_slots);
+  CHECK(report.full_repair && report.full_repair_status == Status::kOk);
+  CHECK(report.orphans_freed == 1u && report.inconsistencies == 0u);
   CHECK(free_blocks(topic) == Topic::kBlockCount);
+  CHECK(topic.collect_garbage(&report) == 0);
+  CHECK(!report.full_repair);
   CHECK(topic.recover(&report) == Status::kOk);
   CHECK(report.orphans_freed == 0u);
   CHECK(report.inconsistencies == 0u);
-  std::printf("reclaim interrupted after pending: recovered=1 free=%u/%u\n",
-              free_blocks(topic), Topic::kBlockCount);
+  std::printf("%s free=%u/%u\n", point, free_blocks(topic), Topic::kBlockCount);
+}
+
+// Unlike the primary pool, the optional large class can have just one block.
+struct OneLargeBlock : SmallConfig {
+  static constexpr uint32_t kLargeBlockCount = 1;
+  static constexpr uint32_t kLargeBlockSize = 16384;
+};
+using LargeTopic = shm_pubsub::Topic<OneLargeBlock>;
+
+void leak_large_loan(const shm_pubsub::Options& o) {
+  LargeTopic topic(o);
+  LargeTopic::Publisher pub(topic);
+  LargeTopic::WriteLoan loan;
+  CHECK(pub.loan(LargeTopic::kMaxPayload + 1, loan) == Status::kOk);
+}
+
+void self_heal_exhausted_large_pool() {
+  ScopedName name("self_heal_large");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal_interval = std::chrono::microseconds(0);
+  LargeTopic topic(o);
+  // Create the survivor first so slot reuse cannot perform the repair.
+  LargeTopic::Publisher pub(topic);
+  CHECK(topic.snapshot().large_free_blocks == 1);
+  CHECK(killed_at("loan.after_pop:1", leak_large_loan, o));
+  CHECK(topic.snapshot().large_free_blocks == 0);
+  CHECK(free_blocks(topic) == LargeTopic::kBlockCount);
+
+  const size_t size = LargeTopic::kMaxPayload + 1;
+  LargeTopic::WriteLoan held, next;
+  CHECK(pub.loan(size, held) == Status::kOk);
+  if (!held) return;
+  CHECK(held.capacity() == LargeTopic::kMaxLargePayload);
+  held.data()[size - 1] = 'L';
+  CHECK(pub.loan(size, next) == Status::kPoolExhausted);
+  CHECK(!next && held.data()[size - 1] == 'L');
+  CHECK(topic.snapshot().large_free_blocks == 0);
+  held.reset();
+  CHECK(pub.loan(size, next) == Status::kOk);
+  next.reset();
+  CHECK(topic.snapshot().large_free_blocks == 1);
+  CHECK(free_blocks(topic) == LargeTopic::kBlockCount);
+  shm_pubsub::RecoveryReport report;
+  CHECK(topic.collect_garbage(&report) == 0 && !report.full_repair);
 }
 
 // After the victim died: collect_garbage(), then a healthy publisher must
@@ -301,23 +349,17 @@ void self_heal_under_queue_pressure() {
   o.name = name.name;
   Topic topic(o);
   Topic::Subscriber sub(topic);
-  CHECK(killed_at("loan.after_pop:1", publish_some, o));
-  CHECK(free_blocks(topic) == Topic::kBlockCount - 1);
-  std::this_thread::sleep_for(std::chrono::milliseconds(15));
-  // Loans pile up in the queue (as a slow reader would) while pressure is
-  // applied; self-heal must still reclaim the leaked block before draining.
   Topic::Publisher pub(topic);
-  uint32_t sent = 0;
-  for (uint32_t i = 0; i < Topic::kBlockCount + 4; ++i) {
-    Topic::WriteLoan loan;
-    if (pub.loan(8, loan) != Status::kOk) break;
-    pub.publish(std::move(loan));
-    ++sent;
+  CHECK(killed_at("loan.after_pop:1", leak_one_loan, o));
+  for (uint32_t i = 0; i < Topic::kQueueCapacity; ++i) {
+    CHECK(pub.publish_copy("x", 1).delivered == 1);
   }
+  CHECK(free_blocks(topic) == Topic::kBlockCount - Topic::kQueueCapacity - 1);
+  CHECK(pub.publish_copy("y", 1).status == Status::kQueueFull);
+  CHECK(free_blocks(topic) == Topic::kBlockCount - Topic::kQueueCapacity);
   Topic::ReadLoan r;
   while (sub.take(r) == Status::kOk) r.reset();
   CHECK(free_blocks(topic) == Topic::kBlockCount);
-  std::printf("self-heal, queue pressure  published=%u\n", sent);
 }
 
 }  // namespace
@@ -331,6 +373,8 @@ int main() {
   self_heal_stalled_reader(false);
   self_heal_stalled_reader(true);
   self_heal_under_queue_pressure();
-  reclaim_interrupted_after_pending();
+  interrupted_reclaim("reclaim.before_free:1", 1);
+  interrupted_reclaim("reclaim.after_free:1", 0);
+  self_heal_exhausted_large_pool();
   return finish("local_repair_test");
 }
