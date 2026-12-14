@@ -134,12 +134,39 @@ later `recover()` to find nothing left to repair.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep
-running and checks that `collect_garbage()` alone unblocks the readers.
-`chaos_test` kills publishers for several seconds under busy-polling readers with no
-supervisor, and under blocking readers with `collect_garbage()`, and bounds every
-reader's stall. Separately, `crash_leak_test` kills a writer holding two loans, a
+running and checks that `collect_garbage()` alone unblocks the readers. It also
+interrupts a collector on both sides of the transition to `FREE`. Even with zero
+slots left to reclaim, the next collection must return the orphan and a second
+pass must require no full repair. A separate test exhausts a one-block large
+pool and checks that a new loan recovers an orphan but respects a live loan.
+
+`chaos_test` restarts publishers under busy-polling readers with no supervisor,
+and under blocking readers with `collect_garbage()`. The two `chaos_mixed_*`
+CTest cases also restart readers. Each mixed run checks progress and restart
+coverage for both publishers, both private readers and the group reader.
+Separately, `crash_leak_test` simulates the exit of a writer holding two loans, a
 reader holding a loan, and a reader holding a loan with a backlog, 40 times each, and
 checks that `collect_garbage()` returns the pool to full after every kill.
+
+### Repeating a mixed run
+
+Run these commands from the repository root after configuring a test build.
+The short cases run in CI. The optional soak target runs both modes for
+600 seconds each by default.
+
+```sh
+ctest --test-dir build -R '^chaos_mixed_' --output-on-failure
+cmake --build build --target chaos_soak
+build/chaos_test 120 all poll gc 20261214
+build/chaos_test 120 all wait gc 20261214
+```
+
+Set `SHM_PUBSUB_SOAK_SECONDS` and `SHM_PUBSUB_SOAK_SEED` at CMake configure
+time to change the soak duration and seed. Each run prints the command
+arguments before starting workers. Save that line, the commit SHA and the
+per-role counters on failure. The seed reproduces the sequence of role choices,
+requested delays and per-worker random inputs. OS scheduling and the number
+of restarts within a time limit may vary.
 
 ## Remaining windows
 

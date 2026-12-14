@@ -65,6 +65,17 @@ if(SHM_PUBSUB_BUILD_TESTS)
   # Counts context switches, so CPU contention from parallel tests skews it.
   set_tests_properties(wakeup_test PROPERTIES RUN_SERIAL TRUE)
   set_tests_properties(chaos_test PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE LABELS "chaos")
+  foreach(mode poll wait)
+    add_test(NAME chaos_mixed_${mode} COMMAND chaos_test 3 all ${mode} gc 20261214)
+    set_tests_properties(chaos_mixed_${mode} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS "chaos")
+  endforeach()
+  # Opt in to longer runs without extending the normal CTest suite.
+  set(SHM_PUBSUB_SOAK_SECONDS 600 CACHE STRING "Seconds per mixed restart mode")
+  set(SHM_PUBSUB_SOAK_SEED 20261214 CACHE STRING "Seed for the mixed restart sequence")
+  add_custom_target(chaos_soak
+    COMMAND chaos_test ${SHM_PUBSUB_SOAK_SECONDS} all poll gc ${SHM_PUBSUB_SOAK_SEED}
+    COMMAND chaos_test ${SHM_PUBSUB_SOAK_SECONDS} all wait gc ${SHM_PUBSUB_SOAK_SEED}
+    DEPENDS chaos_test USES_TERMINAL VERBATIM)
 endif()
 
 if(SHM_PUBSUB_BUILD_BENCHMARKS)
