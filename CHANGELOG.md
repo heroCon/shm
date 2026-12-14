@@ -41,6 +41,8 @@ share a region. Source changes are small: see the migration notes below.
   tombstone that takes a cell until it reaches the head. A `kDropOldest` publish whose
   freed cell another publisher takes retries and, in the same incarnation, may evict a
   second message; after a close, a durable one returns `kQueueFull` instead.
+- `Subscriber::take(ReadLoan*, n)` dereferenced a null array when `n > 0` and crashed
+  the process; it now returns 0.
 
 ### Changed
 

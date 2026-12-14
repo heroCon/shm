@@ -174,6 +174,9 @@ static void check_batch(Topic& topic) {
   CHECK(r.status == Status::kOk && r.targets == 4 && r.delivered == 4);
   CHECK(!loans[0] && !loans[1]);
   Topic::ReadLoan got[3];
+  // Invalid batches take nothing and leave the queue as it was.
+  CHECK(a.take(static_cast<Topic::ReadLoan*>(nullptr), 3) == 0);
+  CHECK(a.take(got, 0) == 0);
   CHECK(a.take(got, 3) == 2);
   CHECK(got[0].data()[0] == 'a' && got[1].data()[0] == 'b');
   CHECK(got[1].sequence() == got[0].sequence() + 1);

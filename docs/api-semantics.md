@@ -147,7 +147,7 @@ last member left lands in the queue behind the leave.
 | `take(read)` | `kOk` with a read-only view; `kWouldBlock` if the queue is empty; `kNotSubscribed`; `kLoanLimit` at `kMaxLoansPerSubscriber` held loans; `kInvalidArgument` for a non-empty `read`; `kCorrupted` if a queued block id or size fails validation (the entry is skipped). |
 | `wait_take(read, timeout)` | Blocks on the queue's futex word. `kTimedOut` at the deadline, `kStopped` after `stop()`. A zero timeout makes one attempt; negative timeouts are invalid. |
 | `receive(buf, size)` / `wait_receive(...)` | Copy variants returning `ReceiveResult{status, size}`. `kBufferTooSmall` reports the size; the message is consumed and not copied. |
-| `take(reads, n)` | Takes up to `n` messages into empty loans (stops at the loan limit or an empty queue) and returns how many. |
+| `take(reads, n)` | Takes up to `n` messages into empty loans (stops at the loan limit, an empty queue or a non-empty loan) and returns how many. A null `reads` or `n == 0` takes nothing and returns 0. |
 | `drain(fn, max)` | Takes up to `max` messages one at a time, calls `fn(const ReadLoan&)` and releases each before the next; returns how many. |
 | `stop()` | Any thread may call it. Current and future blocking calls return `kStopped`. A stopping group member passes a pending wake-up on to another member. |
 

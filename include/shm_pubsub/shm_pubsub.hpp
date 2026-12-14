@@ -849,8 +849,9 @@ class Topic {
     }
 
     // Takes up to `count` messages (bounded by the loan limit) into empty
-    // loans and returns how many were taken.
+    // loans and returns how many were taken; 0 for a null `out`.
     size_t take(ReadLoan* out, size_t count) {
+      if (!out) return 0;
       size_t n = 0;
       while (n < count && take(out[n]) == Status::kOk) ++n;
       return n;
