@@ -31,7 +31,17 @@ process death, so locking the byte proves the owner is gone (see
 `fetch_or` / `fetch_and`, so a member killed at any point leaves the bitmap either with
 or without its bit, never half updated; reclamation clears the bit and `recover()`
 clears bits of dead slots. (0.3 used a member flag plus a counter; a crash between the
-two left the counter permanently wrong.)
+two left the counter permanently wrong.) The bitmap shares a word with the group's
+epoch and a `closing` flag. The last leaver clears its bit, advances the epoch and sets
+`closing` in one CAS, then raises the group's `open_pos` (the queue position where the
+next incarnation starts) and clears `closing`. If it dies in between, the next joiner,
+reclaimer or `recover()` finishes the close, so a group is never left stuck closing and
+a later member never inherits the dead incarnation's messages. A non-durable member
+that is killed while discarding a stale cell is repaired like any other claimed cell.
+A `kDropOldest` publisher killed while it holds an eviction mark on a group's head
+leaves the cell committed (or claimed, once it claimed it) again: reclaiming its slot
+restores the marks it owns, and `recover()` treats any mark as a dead publisher's.
+
 
 **Activity word.** Each slot has a word `{counter:32, op:8, block:24}` that the owner
 writes before and after every multi-step operation (loan, publish, take, release,

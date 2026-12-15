@@ -17,7 +17,7 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
               "shm_pubsub requires always-lock-free 32- and 64-bit atomics");
 
 constexpr uint64_t kMagic = 0x53484d5055425355ULL;
-constexpr uint32_t kLayoutVersion = 6;
+constexpr uint32_t kLayoutVersion = 7;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -157,26 +157,47 @@ inline uint32_t make_policy(uint32_t overflow, bool durable, uint32_t delivery,
          ((max_deliveries & 0xff) << 8);
 }
 
-// Membership is a bitmap (one bit per subscriber slot) so that joining and
-// leaving are single idempotent steps that a crash cannot leave half done.
+// Group membership word: a bitmap with one bit per subscriber slot (bits 0
+// to kMaxSubscribers - 1), so that joining and leaving are single idempotent
+// steps that a crash cannot leave half done; above it the group's epoch,
+// which advances whenever the last member leaves and so names the current
+// incarnation of the group; and kGroupClosing while the leave that ended an
+// incarnation has not yet recorded where the next one starts (open_pos).
+constexpr uint64_t kGroupClosing = 1ULL << 63;
+inline uint64_t group_members(uint64_t word, uint32_t subscribers) {
+  return word & ((1ULL << subscribers) - 1);
+}
+inline uint64_t group_epoch(uint64_t word, uint32_t subscribers) {
+  return (word & ~kGroupClosing) >> subscribers;
+}
+inline uint64_t group_next_epoch(uint64_t word, uint32_t subscribers) {
+  return ((group_epoch(word, subscribers) + 1) << subscribers) & ~kGroupClosing;
+}
+
 template <uint32_t kQueueCapacity>
 struct alignas(64) GroupRecord {
-  std::atomic<uint64_t> member_mask;
+  std::atomic<uint64_t> membership;
   std::atomic<uint32_t> policy;
+  // Queue position where the current incarnation starts. Every cell before
+  // it was queued for an earlier incarnation; it only grows.
+  std::atomic<uint64_t> open_pos;
   std::atomic<uint64_t> dropped_newest;
   std::atomic<uint64_t> dropped_oldest;
   std::atomic<uint64_t> redelivered;
   std::atomic<uint64_t> dead_lettered;
-  WakeWord space;  // kBlock publishers waiting for a free cell
+  std::atomic<uint64_t> discarded;  // messages dropped because their incarnation ended
+  WakeWord space;                   // kBlock publishers waiting for a free cell
   MpmcQueue<kQueueCapacity> queue;
 
   void init() {
-    member_mask.store(0, std::memory_order_relaxed);
+    membership.store(0, std::memory_order_relaxed);
     policy.store(0, std::memory_order_relaxed);
+    open_pos.store(0, std::memory_order_relaxed);
     dropped_newest.store(0, std::memory_order_relaxed);
     dropped_oldest.store(0, std::memory_order_relaxed);
     redelivered.store(0, std::memory_order_relaxed);
     dead_lettered.store(0, std::memory_order_relaxed);
+    discarded.store(0, std::memory_order_relaxed);
     space.init();
     queue.init();
   }

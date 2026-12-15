@@ -2,7 +2,7 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 6); 0.3 and 0.4 processes cannot
+This release changes the shared-memory layout (layout 7); 0.3 and 0.4 processes cannot
 share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
@@ -18,6 +18,23 @@ share a region. Source changes are small: see the migration notes below.
 - An idle reader busy-polling `take()` kept `recover()` from ever succeeding, because
   each empty poll wrote the activity journal. Empty polls now write nothing.
 - A group's overflow policy was whatever the most recently created member asked for.
+- A publish that raced with the last member leaving a group could land after the leave
+  drained the queue, so the next member received stale messages from the earlier
+  incarnation (20 of 20 rounds under a forced interleaving, for durable and
+  non-durable groups). Groups now carry an epoch: a publisher rechecks the
+  incarnation after reserving its cell and withdraws the message if it changed, and a
+  non-durable member skips cells queued before it joined. `GroupInfo` gains `epoch`
+  and `discarded`. A `kDropOldest` publisher of an ended incarnation no longer evicts
+  the next incarnation's messages, a withdrawal wakes waiting readers, and the last
+  member leaving wakes blocked `kBlock` publishers, which then return
+  `kNoSubscribers` instead of waiting out their timeout as `kTimedOut`. A withdrawn
+  publish never evicts a durable group's backlog (the head is marked before the epoch
+  is confirmed), a publisher that already sees its incarnation over leaves no tombstone
+  taking queue capacity, and evicting a tombstone no longer counts as `dropped_oldest`.
+  A close after a publisher's pre-check and before its recheck can still leave a
+  tombstone that takes a cell until it reaches the head. A `kDropOldest` publish whose
+  freed cell another publisher takes retries and, in the same incarnation, may evict a
+  second message; after a close, a durable one returns `kQueueFull` instead.
 
 ### Changed
 
@@ -68,7 +85,7 @@ share a region. Source changes are small: see the migration notes below.
 
 Stop every 0.3 process before starting 0.4 on the same name, then call
 `Topic<>::destroy(name)` or use a new name; a 0.4 process refuses to attach to a layout-5
-region.
+or layout-6 region.
 
 ## 0.3.0 - Unreleased
 

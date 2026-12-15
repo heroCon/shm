@@ -52,7 +52,7 @@ if(SHM_PUBSUB_BUILD_TESTS)
                        fairness_test wakeup_test crash_leak_test crash_matrix_test stress_test
                        wait_set_test header_collision_test membership_test
                        slot_contention_test local_repair_test work_queue_test
-                       chaos_test typed_test io_uring_test)
+                       chaos_test typed_test io_uring_test group_epoch_test)
   foreach(test ${SHM_PUBSUB_TESTS})
     add_executable(${test} tests/${test}.cpp)
     shm_pubsub_internal_target(${test})
@@ -62,8 +62,10 @@ if(SHM_PUBSUB_BUILD_TESTS)
   target_compile_definitions(crash_matrix_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(local_repair_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(work_queue_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  target_compile_definitions(group_epoch_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   # Counts context switches, so CPU contention from parallel tests skews it.
   set_tests_properties(wakeup_test PROPERTIES RUN_SERIAL TRUE)
+  set_tests_properties(group_epoch_test PROPERTIES TIMEOUT 120)
   set_tests_properties(chaos_test PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE LABELS "chaos")
   foreach(mode poll wait)
     add_test(NAME chaos_mixed_${mode} COMMAND chaos_test 3 all ${mode} gc 20261214)
