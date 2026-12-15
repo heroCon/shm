@@ -569,14 +569,61 @@ long ms_since(std::chrono::steady_clock::time_point t) {
           .count());
 }
 
-// A kDropOldest publisher stopped at `point` while the last member leaves,
-// rejoins and the queue fills with the new incarnation's A, B, C, D. On
-// resumption it must withdraw its message without evicting anything of the
-// new incarnation. At drop_oldest.before_claim the publisher has already
-// confirmed its epoch against a full queue of the earlier incarnation.
-bool stale_drop_oldest(const char* point, bool durable) {
-  const bool before_claim = std::strcmp(point, "drop_oldest.before_claim") == 0;
-  int lost = 0, wrong_result = 0, failed = 0;
+// kDropOldest scenarios of a publisher stopped at a point while the last
+// member leaves and rejoins. Nothing is taken before the stopped publisher
+// resumes, so a durable backlog that it wrongly evicts shows up as missing.
+enum class DropScenario {
+  // Durable or not: the queue holds A, B, C, D of the earlier incarnation and
+  // the publisher stopped after marking A, before confirming its epoch.
+  kBacklogMarked,
+  // The publisher confirmed its epoch before the leave: its eviction of A
+  // took effect while the earlier incarnation was open.
+  kBacklogConfirmed,
+  // Stopped before its group delivery; the new incarnation gets A, B, C (and
+  // D once the publisher has resumed), or A, B, C, D after it resumed.
+  kNewThenResume,
+  kResumeThenNew,
+  // A cell reserved before the leave and withdrawn after it leaves a
+  // tombstone at the head; A, B, C, D follow.
+  kTombstoneAtHead,
+};
+
+const char* scenario_name(DropScenario s) {
+  switch (s) {
+    case DropScenario::kBacklogMarked:
+      return "backlog, stopped after mark";
+    case DropScenario::kBacklogConfirmed:
+      return "backlog, stopped after confirm";
+    case DropScenario::kNewThenResume:
+      return "ABC, resume, D";
+    case DropScenario::kResumeThenNew:
+      return "resume, ABCD";
+    case DropScenario::kTombstoneAtHead:
+      return "tombstone at head, ABCD";
+  }
+  return "";
+}
+
+bool drop_oldest_scenario(DropScenario scenario, bool durable) {
+  const bool backlog =
+      scenario == DropScenario::kBacklogMarked || scenario == DropScenario::kBacklogConfirmed;
+  const char* point = scenario == DropScenario::kBacklogMarked      ? "drop_oldest.before_claim"
+                      : scenario == DropScenario::kBacklogConfirmed ? "drop_oldest.after_confirm"
+                      : scenario == DropScenario::kTombstoneAtHead  ? kAfterReserve
+                                                                    : kBeforeReserve;
+  // The new member's expected view, and whether the stopped publish ends
+  // delivered and with A evicted.
+  std::string expected = "ABCD";
+  bool late_delivered = false;
+  uint32_t late_evicted = 0;
+  if (scenario == DropScenario::kBacklogConfirmed) {
+    late_evicted = 1;
+    late_delivered = durable;
+    expected = durable ? "BCDlate" : "";
+  } else if (backlog && !durable) {
+    expected = "";  // the earlier incarnation's messages are discarded
+  }
+  int wrong_view = 0, wrong_result = 0, wrong_stats = 0, failed = 0;
   for (int i = 0; i < kRounds; ++i) {
     ScopedName name("group_epoch_drop");
     shm_pubsub::Options o;
@@ -587,11 +634,15 @@ bool stale_drop_oldest(const char* point, bool durable) {
     so.overflow = shm_pubsub::Overflow::kDropOldest;
     Topic::Subscriber member(topic, so);
     Topic::Publisher pub(topic);
-    if (before_claim) {
-      for (char c = 'w'; c < 'w' + static_cast<int>(Topic::kQueueCapacity); ++c) {
-        if (pub.publish_copy(&c, 1).delivered != 1) ++failed;
+    uint32_t dropped_by_new = 0;
+    auto publish = [&](const char* text) {
+      for (; *text; ++text) {
+        const shm_pubsub::PublishResult r = pub.publish_copy(text, 1);
+        if (r.delivered != 1) ++failed;
+        dropped_by_new += r.dropped_oldest;
       }
-    }
+    };
+    if (backlog) publish("ABCD");
     LatePublisher late;
     if (!start_late(o, point, late)) {
       ++failed;
@@ -599,22 +650,77 @@ bool stale_drop_oldest(const char* point, bool durable) {
     }
     member.unsubscribe();
     member.subscribe();
-    // A durable backlog is the new member's to take; it makes room for ABCD.
-    if (before_claim && durable && take_text(member).size() != Topic::kQueueCapacity) ++failed;
-    uint32_t accepted = 0;
-    for (char c = 'A'; c < 'A' + static_cast<int>(Topic::kQueueCapacity); ++c) {
-      accepted += pub.publish_copy(&c, 1).delivered;
+    if (scenario == DropScenario::kNewThenResume) publish("ABC");
+    if (!finish_late(late)) ++failed;
+    if (scenario == DropScenario::kNewThenResume) publish("D");
+    if (scenario == DropScenario::kResumeThenNew || scenario == DropScenario::kTombstoneAtHead) {
+      publish("ABCD");
     }
-    if (accepted != Topic::kQueueCapacity || !finish_late(late)) ++failed;
-    if (take_text(member) != std::string("ABCD").substr(0, Topic::kQueueCapacity)) ++lost;
-    if (late.status != Status::kNoSubscribers || late.delivered != 0 || late.targets != 0 ||
-        late.dropped_oldest != 0) {
+    const uint64_t group_dropped = group_info(topic.snapshot()).dropped_oldest;
+    if (take_text(member) != expected) ++wrong_view;
+    if (late.delivered != (late_delivered ? 1u : 0u) ||
+        late.targets != (late_delivered ? 1u : 0u) || late.dropped_oldest != late_evicted ||
+        late.status != (late_delivered ? Status::kOk : Status::kNoSubscribers)) {
       ++wrong_result;
     }
+    if (dropped_by_new != 0 || group_dropped != late_evicted) ++wrong_stats;
+    if (free_blocks(topic) != Topic::kBlockCount) ++failed;
   }
-  std::printf("stale drop-oldest at %-26s %-11s lost=%d/%d wrong_result=%d failed=%d\n", point,
-              durable ? "durable" : "non-durable", lost, kRounds, wrong_result, failed);
-  return lost == 0 && wrong_result == 0 && failed == 0;
+  std::printf("drop-oldest %-31s %-11s wrong_view=%d/%d wrong_result=%d wrong_stats=%d failed=%d\n",
+              scenario_name(scenario), durable ? "durable" : "non-durable", wrong_view, kRounds,
+              wrong_result, wrong_stats, failed);
+  return wrong_view == 0 && wrong_result == 0 && wrong_stats == 0 && failed == 0;
+}
+
+// The publisher of the earlier incarnation stopped after marking the head
+// dies there: readers stall behind the mark until collect_garbage() or
+// recover() restores the cell, and the durable backlog is intact.
+bool dead_evictor(const char* point, bool durable, bool via_recover) {
+  ScopedName name("group_epoch_dead_evictor");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal = false;
+  Topic topic(o);
+  SubscriberOptions so = member_options(durable);
+  so.overflow = shm_pubsub::Overflow::kDropOldest;
+  Topic::Subscriber member(topic, so);
+  {
+    Topic::Publisher pub(topic);
+    for (const char* t = "ABCD"; *t; ++t) pub.publish_copy(t, 1);
+  }
+  LatePublisher late;
+  if (!start_late(o, point, late)) return false;
+  member.unsubscribe();
+  member.subscribe();
+  // After the claim the eviction has happened: A is gone, the rest flows.
+  const bool claimed = std::strcmp(point, "drop_oldest.after_claim") == 0;
+  bool stalled = true;
+  if (!claimed) {
+    Topic::ReadLoan loan;
+    stalled = member.take(loan) == Status::kWouldBlock;
+  }
+  kill(late.pid, SIGKILL);
+  waitpid(late.pid, nullptr, 0);
+  close(late.result);
+  shm_pubsub::RecoveryReport report;
+  bool recovered = true;
+  uint32_t reclaimed = 1;
+  if (via_recover) {
+    recovered = settle(topic, report);
+  } else {
+    reclaimed = topic.collect_garbage();
+  }
+  const std::string got = take_text(member);
+  recovered &= settle(topic, report);
+  const std::string expected = !durable ? "" : claimed ? "BCD" : "ABCD";
+  const bool ok = stalled && reclaimed == 1 && got == expected && recovered &&
+                  report.inconsistencies == 0 && free_blocks(topic) == Topic::kBlockCount;
+  std::printf(
+      "dead evictor at %-26s %-11s via %-15s stalled=%d reclaimed=%u got=%s recovered=%d "
+      "free=%u/%u\n",
+      point, durable ? "durable" : "non-durable", via_recover ? "recover" : "collect_garbage",
+      stalled, reclaimed, got.c_str(), recovered, free_blocks(topic), Topic::kBlockCount);
+  return ok;
 }
 
 constexpr long kPromptMs = 150;
@@ -741,10 +847,20 @@ bool wake_blocked_on_close(bool durable, Leave leave) {
 
 int main() {
   int failures = 0;
-  const char* const drop_points[] = {kBeforeReserve, "drop_oldest.before_claim"};
-  for (const char* point : drop_points) {
-    if (!stale_drop_oldest(point, false)) ++failures;
-    if (!stale_drop_oldest(point, true)) ++failures;
+  const DropScenario scenarios[] = {DropScenario::kBacklogMarked, DropScenario::kBacklogConfirmed,
+                                    DropScenario::kNewThenResume, DropScenario::kResumeThenNew,
+                                    DropScenario::kTombstoneAtHead};
+  for (DropScenario scenario : scenarios) {
+    if (!drop_oldest_scenario(scenario, false)) ++failures;
+    if (!drop_oldest_scenario(scenario, true)) ++failures;
+  }
+  const char* const evict_points[] = {"drop_oldest.before_claim", "drop_oldest.after_confirm",
+                                      "drop_oldest.after_claim"};
+  for (const char* point : evict_points) {
+    for (int via_recover = 0; via_recover < 2; ++via_recover) {
+      if (!dead_evictor(point, false, via_recover == 1)) ++failures;
+      if (!dead_evictor(point, true, via_recover == 1)) ++failures;
+    }
   }
   for (int durable = 0; durable < 2; ++durable) {
     if (!wake_after_withdrawal(durable == 1)) ++failures;

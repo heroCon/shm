@@ -11,6 +11,21 @@ namespace detail {
 
 constexpr uint32_t kTombstone = 0xffffffffu;
 
+// A committed cell that a kDropOldest publisher is deciding whether to
+// evict: bit 63, the publisher's slot in bits 57..62, and the low 57 bits of
+// the committed sequence. No reader, enqueuer or other evictor takes a
+// marked cell; the marker either claims it or restores the sequence.
+constexpr uint64_t kCellMark = 1ULL << 63;
+constexpr uint64_t kCellMarkSeqMask = (1ULL << 57) - 1;
+inline uint64_t cell_mark(uint64_t pos, uint32_t owner) {
+  return kCellMark | (static_cast<uint64_t>(owner & 0x3f) << 57) | ((pos + 1) & kCellMarkSeqMask);
+}
+inline bool cell_marked(uint64_t seq) { return (seq & kCellMark) != 0; }
+inline bool cell_marked_at(uint64_t seq, uint64_t pos) {
+  return cell_marked(seq) && (seq & kCellMarkSeqMask) == ((pos + 1) & kCellMarkSeqMask);
+}
+inline uint32_t cell_mark_owner(uint64_t seq) { return static_cast<uint32_t>(seq >> 57) & 0x3f; }
+
 // Futex generation plus the number of armed waiters. Publishers touch the
 // generation only when waiters is nonzero.
 struct alignas(64) WakeWord {
@@ -97,12 +112,37 @@ struct MpmcQueue {
           pos_out = pos;
           return true;
         }
-      } else if (diff < 0) {
+      } else if (diff < 0 || cell_marked(seq)) {
         return false;
       } else {
         pos = dequeue_pos.load(std::memory_order_relaxed);
       }
     }
+  }
+
+  // Marks the committed cell at pos for `owner`. Fails if it is not
+  // committed or already marked. The cell may have been claimed by a reader
+  // that read it before the mark; claim_marked() then fails.
+  bool try_mark(uint64_t pos, uint32_t owner) {
+    uint64_t expected = pos + 1;
+    return cell(pos).sequence.compare_exchange_strong(expected, cell_mark(pos, owner),
+                                                      std::memory_order_seq_cst);
+  }
+
+  // Claims the marked head at pos. The caller then calls release(pos).
+  bool claim_marked(uint64_t pos, uint32_t& value) {
+    uint64_t expected = pos;
+    if (!dequeue_pos.compare_exchange_strong(expected, pos + 1, std::memory_order_seq_cst)) {
+      return false;
+    }
+    value = cell(pos).value.load(std::memory_order_relaxed);
+    return true;
+  }
+
+  // Restores a mark of `owner` at pos to the committed sequence.
+  bool unmark(uint64_t pos, uint32_t owner) {
+    uint64_t expected = cell_mark(pos, owner);
+    return cell(pos).sequence.compare_exchange_strong(expected, pos + 1, std::memory_order_acq_rel);
   }
 
   void release(uint64_t pos) {
@@ -138,7 +178,7 @@ struct MpmcQueue {
           pos_out = pos;
           return true;
         }
-      } else if (diff < 0) {
+      } else if (diff < 0 || cell_marked(seq)) {
         return false;
       } else {
         pos = enqueue_pos.load(std::memory_order_relaxed);

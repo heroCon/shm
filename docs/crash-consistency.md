@@ -38,6 +38,9 @@ next incarnation starts) and clears `closing`. If it dies in between, the next j
 reclaimer or `recover()` finishes the close, so a group is never left stuck closing and
 a later member never inherits the dead incarnation's messages. A non-durable member
 that is killed while discarding a stale cell is repaired like any other claimed cell.
+A `kDropOldest` publisher killed while it holds an eviction mark on a group's head
+leaves the cell committed (or claimed, once it claimed it) again: reclaiming its slot
+restores the marks it owns, and `recover()` treats any mark as a dead publisher's.
 
 
 **Activity word.** Each slot has a word `{counter:32, op:8, block:24}` that the owner

@@ -27,7 +27,10 @@ share a region. Source changes are small: see the migration notes below.
   and `discarded`. A `kDropOldest` publisher of an ended incarnation no longer evicts
   the next incarnation's messages, a withdrawal wakes waiting readers, and the last
   member leaving wakes blocked `kBlock` publishers, which then return
-  `kNoSubscribers` instead of waiting out their timeout as `kTimedOut`.
+  `kNoSubscribers` instead of waiting out their timeout as `kTimedOut`. A withdrawn
+  publish never evicts a durable group's backlog (the head is marked before the epoch
+  is confirmed), a publisher that already sees its incarnation over leaves no tombstone
+  taking queue capacity, and evicting a tombstone no longer counts as `dropped_oldest`.
 
 ### Changed
 

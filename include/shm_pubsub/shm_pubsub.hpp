@@ -597,9 +597,14 @@ class Topic {
       detail::BlockHeader& h = topic_->header(id);
       h.state.fetch_add(detail::kQueueUnit, std::memory_order_relaxed);
       SHM_PUBSUB_FAULT_POINT("publish.after_ref");
+      // Set once this publish evicted from a durable group: the eviction took
+      // effect while the incarnation was open, so the message belongs to the
+      // backlog from then on and is never withdrawn.
+      bool bound = false;
       for (int attempt = 0;; ++attempt) {
-        const GroupEnqueue queued = group ? topic_->enqueue_in_incarnation(*group, id, seen)
-                                          : (queue.try_enqueue(id) ? kGroupQueued : kGroupFull);
+        const GroupEnqueue queued = group && !bound
+                                        ? topic_->enqueue_in_incarnation(*group, id, seen)
+                                        : (queue.try_enqueue(id) ? kGroupQueued : kGroupFull);
         if (queued == kGroupQueued) {
           SHM_PUBSUB_FAULT_POINT("publish.after_enqueue");
           return kQueued;
@@ -618,10 +623,12 @@ class Topic {
         if (attempt == 0) topic_->mark_dropping(slot_);
         uint64_t pos = 0;
         uint32_t old = 0;
-        const GroupEvict evict = group ? topic_->claim_oldest_in_incarnation(*group, seen, pos, old)
-                                 : queue.try_claim(pos, old) ? kGroupEvicted
-                                                             : kGroupNothingToEvict;
+        const GroupEvict evict =
+            group ? topic_->claim_oldest_in_incarnation(*group, seen, slot_, pos, old)
+            : queue.try_claim(pos, old) ? kGroupEvicted
+                                        : kGroupNothingToEvict;
         if (evict == kGroupEvictEnded) {
+          if (bound) break;
           h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
           return kWithdrawn;
         }
@@ -632,9 +639,18 @@ class Topic {
           // subscriber treats an unreleased claimed cell as still referenced.
           queue.release(pos);
           SHM_PUBSUB_FAULT_POINT("drop_oldest.after_release_cell");
-          if (old < kBlockIds) topic_->release_bits(old, detail::kQueueUnit);
-          dropped_oldest.fetch_add(1, std::memory_order_relaxed);
-          ++r.dropped_oldest;
+          if (group) {
+            bound = detail::policy_durable(group->policy.load(std::memory_order_relaxed));
+            // Readers may have slept on the marked head.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            wake(queue.wake, INT_MAX);
+          }
+          // A tombstone is no message: evicting it drops nothing.
+          if (old < kBlockIds) {
+            topic_->release_bits(old, detail::kQueueUnit);
+            dropped_oldest.fetch_add(1, std::memory_order_relaxed);
+            ++r.dropped_oldest;
+          }
         }
       }
       h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
@@ -1553,10 +1569,16 @@ class Topic {
   // tombstone in its place when that incarnation is over by the time the
   // cell is reserved.
   GroupEnqueue enqueue_in_incarnation(GroupRecord& rec, uint32_t cell, uint64_t seen) {
+    // An incarnation already seen to be over is left without reserving: a
+    // tombstone would take a cell of the queue's capacity until it reaches
+    // the head. Only a close between the reservation and the recheck below
+    // leaves one.
+    if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
+      return kGroupWithdrawn;
+    }
     bool kept = false;
     if (!rec.queue.try_enqueue_if(cell, [&] {
-          const uint64_t now = rec.membership.load(std::memory_order_seq_cst);
-          kept = members_of(now) && epoch_of(now) == epoch_of(seen);
+          kept = same_incarnation(rec.membership.load(std::memory_order_seq_cst), seen);
           return kept;
         })) {
       return kGroupFull;
@@ -1571,19 +1593,60 @@ class Topic {
 
   enum GroupEvict { kGroupNothingToEvict, kGroupEvicted, kGroupEvictEnded };
 
-  // Claims the oldest cell for a kDropOldest publisher targeting the
-  // incarnation `seen` names, but only a cell reserved before that
-  // incarnation ended: the limit is sampled before the epoch is confirmed,
-  // both seq_cst, so every cell below it was reserved while `seen` or an
-  // earlier incarnation was open. Cells of a later incarnation are never
-  // evicted. kGroupEvictEnded means the publisher's message is withdrawn.
-  GroupEvict claim_oldest_in_incarnation(GroupRecord& rec, uint64_t seen, uint64_t& pos,
-                                         uint32_t& value) {
-    const uint64_t limit = rec.queue.enqueue_pos.load(std::memory_order_seq_cst);
-    const uint64_t now = rec.membership.load(std::memory_order_seq_cst);
-    if (!members_of(now) || epoch_of(now) != epoch_of(seen)) return kGroupEvictEnded;
+  static bool same_incarnation(uint64_t now, uint64_t seen) {
+    return members_of(now) && epoch_of(now) == epoch_of(seen);
+  }
+
+  // Claims the oldest cell for a kDropOldest publisher (slot `owner`)
+  // targeting the incarnation `seen` names. The head is marked before the
+  // incarnation is confirmed, so from the mark on no member can take it: an
+  // eviction that is confirmed takes effect at the confirmation, while the
+  // incarnation is open, and the cell was committed before it. An eviction
+  // that is not confirmed restores the cell, and the publisher withdraws
+  // its message (kGroupEvictEnded). A withdrawn publish never evicts.
+  GroupEvict claim_oldest_in_incarnation(GroupRecord& rec, uint64_t seen, uint32_t owner,
+                                         uint64_t& pos, uint32_t& value) {
+    auto& q = rec.queue;
+    if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
+      return kGroupEvictEnded;
+    }
+    const uint64_t head = q.dequeue_pos.load(std::memory_order_seq_cst);
+    if (!q.try_mark(head, owner)) return kGroupNothingToEvict;
     SHM_PUBSUB_FAULT_POINT("drop_oldest.before_claim");
-    return rec.queue.try_claim_before(limit, pos, value) ? kGroupEvicted : kGroupNothingToEvict;
+    if (!same_incarnation(rec.membership.load(std::memory_order_seq_cst), seen)) {
+      unmark_and_wake(q, head, owner);
+      return kGroupEvictEnded;
+    }
+    SHM_PUBSUB_FAULT_POINT("drop_oldest.after_confirm");
+    if (q.claim_marked(head, value)) {
+      pos = head;
+      return kGroupEvicted;
+    }
+    // A member claimed the head after reading it committed, before the mark.
+    unmark_and_wake(q, head, owner);
+    return kGroupNothingToEvict;
+  }
+
+  static void unmark_and_wake(Queue& q, uint64_t pos, uint32_t owner) {
+    q.unmark(pos, owner);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    Publisher::wake(q.wake, INT_MAX);
+  }
+
+  // Restores the marks a dead kDropOldest publisher left on group heads; the
+  // cells are committed (or, if it had claimed them, claimed) again.
+  void restore_marks(uint32_t owner) {
+    for (uint32_t g = 1; g <= kMaxGroups; ++g) {
+      Queue& q = group(g).queue;
+      const uint64_t d = q.dequeue_pos.load(std::memory_order_acquire);
+      for (uint64_t pos = d >= kQueueCapacity ? d - kQueueCapacity : 0; pos < d + kQueueCapacity;
+           ++pos) {
+        const uint64_t seq = q.cell(pos).sequence.load(std::memory_order_acquire);
+        if (detail::cell_marked_at(seq, pos) && detail::cell_mark_owner(seq) == owner) {
+          unmark_and_wake(q, pos, owner);
+        }
+      }
+    }
   }
 
   // Returns the queue position where the incarnation this member joined
@@ -1769,6 +1832,7 @@ class Topic {
     if (is_publisher_slot(i)) {
       if (s.pinned.exchange(0, std::memory_order_acq_rel) && report) ++report->pins_cleared;
       if (!graceful) {
+        restore_marks(i);
         Queue* queues[kMaxSubscribers + kMaxGroups];
         size_t n = 0;
         for (uint32_t j = kMaxPublishers; j < kSlots; ++j) {
@@ -2103,7 +2167,7 @@ class Topic {
       if (pos == skip) continue;
       const auto& c = q.cell(pos);
       const uint64_t seq = c.sequence.load(std::memory_order_acquire);
-      if ((seq == pos + 1 || seq == pos) &&
+      if ((seq == pos + 1 || seq == pos || detail::cell_marked_at(seq, pos)) &&
           detail::cell_block(c.value.load(std::memory_order_relaxed)) == id) {
         return true;
       }
@@ -2120,7 +2184,8 @@ class Topic {
     if (e < d || e - d > kQueueCapacity) return false;
     for (uint64_t pos = d >= kQueueCapacity ? d - kQueueCapacity : 0; pos < d; ++pos) {
       const auto& c = q.cell(pos);
-      if (c.sequence.load(std::memory_order_acquire) == pos + 1 &&
+      const uint64_t seq = c.sequence.load(std::memory_order_acquire);
+      if ((seq == pos + 1 || detail::cell_marked_at(seq, pos)) &&
           detail::cell_block(c.value.load(std::memory_order_relaxed)) == id) {
         return false;
       }
@@ -2128,7 +2193,7 @@ class Topic {
     for (uint64_t pos = d; pos < e; ++pos) {
       const auto& c = q.cell(pos);
       const uint64_t seq = c.sequence.load(std::memory_order_acquire);
-      if (seq == pos) return false;
+      if (seq == pos || detail::cell_marked_at(seq, pos)) return false;
       if (detail::cell_block(c.value.load(std::memory_order_relaxed)) != id) continue;
       if (seq == pos + 1) {
         ++refs;
@@ -2222,6 +2287,7 @@ class Topic {
     Queue* queue;
     uint64_t pos;
     bool hole;
+    uint64_t mark;  // a dead publisher's eviction mark to undo, or 0
   };
 
   void scan_queue(Queue& q, std::vector<uint32_t>& refs, std::vector<CellFix>& fixes,
@@ -2232,15 +2298,23 @@ class Topic {
       ++rep.inconsistencies;
       return;
     }
+    // Every live endpoint is idle, so a mark is a dead publisher's: before
+    // the head it marks a claimed cell, at or after it a committed one.
     for (uint64_t pos = d >= kQueueCapacity ? d - kQueueCapacity : 0; pos < d; ++pos) {
-      if (q.cell(pos).sequence.load(std::memory_order_acquire) == pos + 1) {
-        CellFix fix = {&q, pos, false};
+      const uint64_t seq = q.cell(pos).sequence.load(std::memory_order_acquire);
+      if (seq == pos + 1 || detail::cell_marked_at(seq, pos)) {
+        CellFix fix = {&q, pos, false, detail::cell_marked(seq) ? seq : 0};
         fixes.push_back(fix);
       }
     }
     for (uint64_t pos = d; pos < e; ++pos) {
       const uint64_t seq = q.cell(pos).sequence.load(std::memory_order_acquire);
-      if (seq == pos + 1) {
+      const bool marked = detail::cell_marked_at(seq, pos);
+      if (marked) {
+        CellFix fix = {&q, pos, false, seq};
+        fixes.push_back(fix);
+      }
+      if (seq == pos + 1 || marked) {
         const uint32_t raw = q.cell(pos).value.load(std::memory_order_relaxed);
         const uint32_t id = raw == detail::kTombstone ? raw : detail::cell_block(raw);
         if (id < kBlockIds) {
@@ -2249,7 +2323,7 @@ class Topic {
           ++rep.inconsistencies;
         }
       } else if (seq == pos) {
-        CellFix fix = {&q, pos, true};
+        CellFix fix = {&q, pos, true, 0};
         fixes.push_back(fix);
       }
     }
@@ -2301,6 +2375,18 @@ class Topic {
     // live endpoints resume meanwhile; reference words are fixed by CAS.
     for (size_t k = 0; k < fixes.size(); ++k) {
       auto& c = fixes[k].queue->cell(fixes[k].pos);
+      if (fixes[k].mark) {
+        const uint64_t d = fixes[k].queue->dequeue_pos.load(std::memory_order_acquire);
+        uint64_t expected = fixes[k].mark;
+        // A marked cell at or after the head is committed again; a claimed
+        // one is released like any claimed cell, its reference uncounted.
+        const uint64_t next = fixes[k].pos < d ? fixes[k].pos + kQueueCapacity : fixes[k].pos + 1;
+        if (c.sequence.compare_exchange_strong(expected, next, std::memory_order_acq_rel) &&
+            fixes[k].pos < d) {
+          ++rep.cells_released;
+        }
+        continue;
+      }
       uint64_t expected = fixes[k].hole ? fixes[k].pos : fixes[k].pos + 1;
       if (fixes[k].hole) c.value.store(detail::kTombstone, std::memory_order_relaxed);
       const uint64_t next = fixes[k].hole ? fixes[k].pos + 1 : fixes[k].pos + kQueueCapacity;
