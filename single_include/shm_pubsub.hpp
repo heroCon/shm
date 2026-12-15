@@ -1638,8 +1638,8 @@ class Topic {
         }
         if (overflow != Overflow::kDropOldest || attempt == 2) break;
         if (attempt == 0) topic_->mark_dropping(slot_);
-        uint64_t pos;
-        uint32_t old;
+        uint64_t pos = 0;
+        uint32_t old = 0;
         const GroupEvict evict = group ? topic_->claim_oldest_in_incarnation(*group, seen, pos, old)
                                  : queue.try_claim(pos, old) ? kGroupEvicted
                                                              : kGroupNothingToEvict;
