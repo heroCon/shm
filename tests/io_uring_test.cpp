@@ -4,19 +4,20 @@
 // With UAPI headers older than 6.7 only the arm/disarm bookkeeping runs.
 #include "shm_pubsub/io_uring.hpp"
 
+#include "test_util.hpp"
+
+// These headers exist only with the io_uring UAPI. When the futex opcode is
+// compiled out, the arm/disarm checks above the ring setup must still build.
+#if SHM_PUBSUB_HAS_IO_URING_FUTEX
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 
-#include "test_util.hpp"
-
-#if SHM_PUBSUB_HAS_IO_URING_FUTEX
 #ifndef SYS_io_uring_setup
 #define SYS_io_uring_setup 425
 #endif
@@ -24,9 +25,10 @@
 #define SYS_io_uring_enter 426
 #endif
 
+// A skip after a failed CHECK must not report success.
 static int skip(const char* why) {
   std::printf("io_uring_test skipped: %s\n", why);
-  return 0;
+  return finish("io_uring_test");
 }
 #endif
 
