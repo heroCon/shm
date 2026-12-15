@@ -360,6 +360,7 @@ struct MpmcQueue {
   template <class Keep>
   bool try_enqueue_if(uint32_t value, Keep&& keep) {
     uint64_t pos;
+    SHM_PUBSUB_FAULT_POINT("queue.before_reserve");
     if (!reserve(pos, std::memory_order_seq_cst)) return false;
     SHM_PUBSUB_FAULT_POINT("queue.after_reserve");
     const bool kept = keep();
@@ -2633,7 +2634,7 @@ class Topic {
   GroupEnqueue enqueue_in_incarnation(GroupRecord& rec, uint32_t cell, uint64_t seen) {
     // An incarnation already seen to be over is left without reserving: a
     // tombstone would take a cell of the queue's capacity until it reaches
-    // the head. Only a close between the reservation and the recheck below
+    // the head. A close after this check and before the recheck below still
     // leaves one.
     if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
       return kGroupWithdrawn;

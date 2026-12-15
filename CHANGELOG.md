@@ -31,6 +31,10 @@ share a region. Source changes are small: see the migration notes below.
   publish never evicts a durable group's backlog (the head is marked before the epoch
   is confirmed), a publisher that already sees its incarnation over leaves no tombstone
   taking queue capacity, and evicting a tombstone no longer counts as `dropped_oldest`.
+  A close after a publisher's pre-check and before its recheck can still leave a
+  tombstone that takes a cell until it reaches the head. A `kDropOldest` publish whose
+  freed cell another publisher takes retries and, in the same incarnation, may evict a
+  second message; after a close, a durable one returns `kQueueFull` instead.
 
 ### Changed
 

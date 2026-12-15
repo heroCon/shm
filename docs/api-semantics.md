@@ -119,20 +119,28 @@ last member left lands in the queue behind the leave.
   finds the group queue full marks the oldest cell, so that no member can take it, and
   only then confirms its incarnation: if the incarnation is over it restores the cell and
   withdraws its message; otherwise the eviction takes effect at that confirmation, while
-  the incarnation is open. In a durable group the message is then part of the backlog
-  even if the last member leaves before it is written; if another publisher fills the
-  freed cell first, it is dropped as newest, never withdrawn. Members wait behind a
-  marked cell while its publisher decides, as they wait behind a reserved one; a dead
-  publisher's mark is undone by `collect_garbage()` or `recover()`. A `kBlock` publisher
+  the incarnation is open. If another publisher fills the freed cell first, the publisher
+  retries: while its incarnation is still open it evicts again, so one publish may evict
+  more than one message (at most two) and the queue keeps the newest entries. In a
+  durable group, once the publish has evicted, its message is part of the backlog even
+  if the last member leaves before it is written: if the incarnation has ended by the
+  retry, it is dropped as newest (`kQueueFull`, counted in `dropped_newest`), never
+  withdrawn; a non-durable group withdraws it. Members wait behind a marked cell while
+  its publisher decides, as they wait behind a reserved one; a dead publisher's mark is
+  undone by `collect_garbage()` or `recover()`. While a member is in the middle of an
+  operation, such as a take that met a marked head, `recover()` and the full-repair
+  fallback of `collect_garbage()` may return `kBusy`; retry them. A `kBlock` publisher
   waiting for room is woken when its incarnation ends and returns at once with the
   message withdrawn (`kNoSubscribers` if no other target took it), not `kTimedOut`. A
   withdrawal wakes readers waiting behind the withdrawn cell.
 - **Capacity.** A publisher that already sees its incarnation over withdraws without
-  reserving a cell. Only a close that falls between a publisher's reservation and its
-  recheck leaves a tombstone, which occupies one cell of the queue's capacity until it
-  reaches the head: cells of the ring are freed in order, so a tombstone cannot be
-  reclaimed from the middle. Evicting a tombstone drops no message and is not counted in
-  `dropped_oldest`.
+  reserving a cell. A close that falls after its pre-check passed and before its recheck
+  after reserving leaves a tombstone, which occupies one cell of the queue's capacity
+  until it reaches the head: cells of the ring are freed in order, so a tombstone cannot
+  be reclaimed from the middle. For example, with capacity 4, if the old publisher
+  passed its pre-check before the last member left and reserves after the next
+  incarnation wrote A, B, C, its tombstone sits behind C and a fourth message D evicts
+  A. Evicting a tombstone drops no message and is not counted in `dropped_oldest`.
 
 | Call | Result |
 |---|---|

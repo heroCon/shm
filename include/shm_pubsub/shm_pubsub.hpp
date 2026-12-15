@@ -1571,7 +1571,7 @@ class Topic {
   GroupEnqueue enqueue_in_incarnation(GroupRecord& rec, uint32_t cell, uint64_t seen) {
     // An incarnation already seen to be over is left without reserving: a
     // tombstone would take a cell of the queue's capacity until it reaches
-    // the head. Only a close between the reservation and the recheck below
+    // the head. A close after this check and before the recheck below still
     // leaves one.
     if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
       return kGroupWithdrawn;

@@ -85,6 +85,7 @@ struct MpmcQueue {
   template <class Keep>
   bool try_enqueue_if(uint32_t value, Keep&& keep) {
     uint64_t pos;
+    SHM_PUBSUB_FAULT_POINT("queue.before_reserve");
     if (!reserve(pos, std::memory_order_seq_cst)) return false;
     SHM_PUBSUB_FAULT_POINT("queue.after_reserve");
     const bool kept = keep();
