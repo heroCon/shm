@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +59,8 @@ struct LatePublisher {
   bool reached = false;
   Status status = Status::kInvalidArgument;
   uint32_t delivered = 0;
+  uint32_t targets = 0;
+  uint32_t dropped_oldest = 0;
 };
 
 bool start_late(const shm_pubsub::Options& o, const char* point, LatePublisher& late) {
@@ -66,7 +70,7 @@ bool start_late(const shm_pubsub::Options& o, const char* point, LatePublisher& 
   if (late.pid == 0) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     close(result[0]);
-    int32_t out[2] = {-1, 0};
+    int32_t out[4] = {-1, 0, 0, 0};
     {
       Topic t(o);
       Topic::Publisher pub(t);
@@ -76,6 +80,8 @@ bool start_late(const shm_pubsub::Options& o, const char* point, LatePublisher& 
       shm_pubsub::detail::fault_hook() = nullptr;
       out[0] = static_cast<int32_t>(r.status);
       out[1] = static_cast<int32_t>(r.delivered);
+      out[2] = static_cast<int32_t>(r.targets);
+      out[3] = static_cast<int32_t>(r.dropped_oldest);
     }
     if (write(result[1], out, sizeof(out)) != sizeof(out)) _exit(2);
     _exit(0);
@@ -94,7 +100,7 @@ bool start_late(const shm_pubsub::Options& o, const char* point, LatePublisher& 
 
 bool finish_late(LatePublisher& late) {
   kill(late.pid, SIGCONT);
-  int32_t out[2] = {-1, 0};
+  int32_t out[4] = {-1, 0, 0, 0};
   const bool got = read(late.result, out, sizeof(out)) == sizeof(out);
   close(late.result);
   int status = 0;
@@ -102,6 +108,8 @@ bool finish_late(LatePublisher& late) {
       waitpid(late.pid, &status, 0) == late.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
   late.status = static_cast<Status>(out[0]);
   late.delivered = static_cast<uint32_t>(out[1]);
+  late.targets = static_cast<uint32_t>(out[2]);
+  late.dropped_oldest = static_cast<uint32_t>(out[3]);
   late.pid = 0;
   return got && exited;
 }
@@ -546,10 +554,203 @@ bool toggle_stress(bool durable) {
   return stale == 0 && duplicate == 0 && mismatched == 0;
 }
 
+std::string take_text(Topic::Subscriber& sub) {
+  std::string got;
+  for (;;) {
+    Topic::ReadLoan loan;
+    if (sub.take(loan) != Status::kOk) return got;
+    got.append(loan.data(), loan.size());
+  }
+}
+
+long ms_since(std::chrono::steady_clock::time_point t) {
+  return static_cast<long>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t)
+          .count());
+}
+
+// A kDropOldest publisher stopped at `point` while the last member leaves,
+// rejoins and the queue fills with the new incarnation's A, B, C, D. On
+// resumption it must withdraw its message without evicting anything of the
+// new incarnation. At drop_oldest.before_claim the publisher has already
+// confirmed its epoch against a full queue of the earlier incarnation.
+bool stale_drop_oldest(const char* point, bool durable) {
+  const bool before_claim = std::strcmp(point, "drop_oldest.before_claim") == 0;
+  int lost = 0, wrong_result = 0, failed = 0;
+  for (int i = 0; i < kRounds; ++i) {
+    ScopedName name("group_epoch_drop");
+    shm_pubsub::Options o;
+    o.name = name.name;
+    o.self_heal = i % 2 == 1;
+    Topic topic(o);
+    SubscriberOptions so = member_options(durable);
+    so.overflow = shm_pubsub::Overflow::kDropOldest;
+    Topic::Subscriber member(topic, so);
+    Topic::Publisher pub(topic);
+    if (before_claim) {
+      for (char c = 'w'; c < 'w' + static_cast<int>(Topic::kQueueCapacity); ++c) {
+        if (pub.publish_copy(&c, 1).delivered != 1) ++failed;
+      }
+    }
+    LatePublisher late;
+    if (!start_late(o, point, late)) {
+      ++failed;
+      continue;
+    }
+    member.unsubscribe();
+    member.subscribe();
+    // A durable backlog is the new member's to take; it makes room for ABCD.
+    if (before_claim && durable && take_text(member).size() != Topic::kQueueCapacity) ++failed;
+    uint32_t accepted = 0;
+    for (char c = 'A'; c < 'A' + static_cast<int>(Topic::kQueueCapacity); ++c) {
+      accepted += pub.publish_copy(&c, 1).delivered;
+    }
+    if (accepted != Topic::kQueueCapacity || !finish_late(late)) ++failed;
+    if (take_text(member) != std::string("ABCD").substr(0, Topic::kQueueCapacity)) ++lost;
+    if (late.status != Status::kNoSubscribers || late.delivered != 0 || late.targets != 0 ||
+        late.dropped_oldest != 0) {
+      ++wrong_result;
+    }
+  }
+  std::printf("stale drop-oldest at %-26s %-11s lost=%d/%d wrong_result=%d failed=%d\n", point,
+              durable ? "durable" : "non-durable", lost, kRounds, wrong_result, failed);
+  return lost == 0 && wrong_result == 0 && failed == 0;
+}
+
+constexpr long kPromptMs = 150;
+constexpr auto kLongWait = std::chrono::milliseconds(350);
+
+// A reader waits behind a cell whose publisher was stopped after reserving
+// it; the new incarnation's A is committed after that cell. When the
+// publisher resumes and withdraws, the reader must be woken for A, without
+// self-heal polling to rescue it.
+bool wake_after_withdrawal(bool durable) {
+  int slow = 0, failed = 0;
+  long worst = 0;
+  for (int i = 0; i < 10; ++i) {
+    ScopedName name("group_epoch_wake_reader");
+    shm_pubsub::Options o;
+    o.name = name.name;
+    o.self_heal = false;
+    Topic topic(o);
+    Topic::Subscriber member(topic, member_options(durable));
+    LatePublisher late;
+    if (!start_late(o, kAfterReserve, late)) {
+      ++failed;
+      continue;
+    }
+    member.unsubscribe();
+    member.subscribe();
+    Topic::Publisher pub(topic);
+    if (pub.publish_copy("A", 1).delivered != 1) ++failed;
+    std::atomic<bool> waiting{false};
+    std::string got;
+    std::thread reader([&] {
+      Topic::ReadLoan loan;
+      waiting.store(true);
+      if (member.wait_take(loan, kLongWait) == Status::kOk) got.assign(loan.data(), loan.size());
+    });
+    while (!waiting.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto resumed = std::chrono::steady_clock::now();
+    if (!finish_late(late)) ++failed;
+    reader.join();
+    const long ms = ms_since(resumed);
+    worst = std::max(worst, ms);
+    if (got != "A" || ms >= kPromptMs) ++slow;
+    if (late.status != Status::kNoSubscribers) ++failed;
+  }
+  std::printf("reader wake after withdrawal %-11s slow=%d/10 worst_ms=%ld failed=%d\n",
+              durable ? "durable" : "non-durable", slow, worst, failed);
+  return slow == 0 && failed == 0;
+}
+
+// A kBlock publisher waits for room in a full group; the last member then
+// leaves (or dies and is reclaimed). The publisher must return at once, with
+// the message withdrawn rather than timed out.
+bool wake_blocked_on_close(bool durable, Leave leave) {
+  int slow = 0, wrong_result = 0, failed = 0;
+  long worst = 0;
+  for (int i = 0; i < 10; ++i) {
+    ScopedName name("group_epoch_wake_blocked");
+    shm_pubsub::Options o;
+    o.name = name.name;
+    o.self_heal = false;
+    o.block_timeout = kLongWait;
+    Topic topic(o);
+    SubscriberOptions so = member_options(durable);
+    so.overflow = shm_pubsub::Overflow::kBlock;
+    std::unique_ptr<Topic::Subscriber> member;
+    pid_t remote = 0;
+    if (leave == Leave::kUnsubscribe) {
+      member.reset(new Topic::Subscriber(topic, so));
+    } else {
+      int ready[2];
+      if (pipe(ready) != 0) return false;
+      remote = fork();
+      if (remote == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        Topic t(o);
+        Topic::Subscriber s(t, so);
+        char x = 1;
+        if (write(ready[1], &x, 1) != 1) _exit(2);
+        pause();
+        _exit(0);
+      }
+      char x = 0;
+      if (read(ready[0], &x, 1) != 1) ++failed;
+      close(ready[0]);
+      close(ready[1]);
+    }
+    Topic::Publisher filler(topic);
+    for (uint32_t k = 0; k < Topic::kQueueCapacity; ++k) {
+      if (filler.publish_copy("f", 1).delivered != 1) ++failed;
+    }
+    std::atomic<bool> started{false};
+    shm_pubsub::PublishResult r = {Status::kInvalidArgument, 0, 0, 0};
+    std::thread blocked([&] {
+      Topic::Publisher pub(topic);
+      started.store(true);
+      r = pub.publish_copy("X", 1);
+    });
+    while (!started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto left = std::chrono::steady_clock::now();
+    if (member) {
+      member->unsubscribe();
+    } else {
+      kill(remote, SIGKILL);
+      waitpid(remote, nullptr, 0);
+      if (topic.collect_garbage() != 1) ++failed;
+    }
+    blocked.join();
+    const long ms = ms_since(left);
+    worst = std::max(worst, ms);
+    if (ms >= kPromptMs) ++slow;
+    if (r.status != Status::kNoSubscribers || r.targets != 0 || r.delivered != 0) ++wrong_result;
+  }
+  std::printf(
+      "blocked publisher wake on close %-11s %-11s slow=%d/10 worst_ms=%ld "
+      "wrong_result=%d failed=%d\n",
+      durable ? "durable" : "non-durable", leave == Leave::kUnsubscribe ? "unsubscribe" : "killed",
+      slow, worst, wrong_result, failed);
+  return slow == 0 && wrong_result == 0 && failed == 0;
+}
+
 }  // namespace
 
 int main() {
   int failures = 0;
+  const char* const drop_points[] = {kBeforeReserve, "drop_oldest.before_claim"};
+  for (const char* point : drop_points) {
+    if (!stale_drop_oldest(point, false)) ++failures;
+    if (!stale_drop_oldest(point, true)) ++failures;
+  }
+  for (int durable = 0; durable < 2; ++durable) {
+    if (!wake_after_withdrawal(durable == 1)) ++failures;
+    if (!wake_blocked_on_close(durable == 1, Leave::kUnsubscribe)) ++failures;
+    if (!wake_blocked_on_close(durable == 1, Leave::kKilled)) ++failures;
+  }
   if (!toggle_stress(false)) ++failures;
   if (!toggle_stress(true)) ++failures;
   const char* const close_points[] = {"group.after_close", "group.before_reopen"};

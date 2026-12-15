@@ -485,19 +485,29 @@ class Topic {
       const uint64_t deadline =
           detail::monotonic_ns() + static_cast<uint64_t>(timeout.count()) * 1000000ULL;
       bool all = true;
-      bool gave_up[kMaxGroups + 1] = {};
+      Blocking state[kMaxGroups + 1];
+      for (uint32_t g = 0; g <= kMaxGroups; ++g) state[g] = kBlockDelivered;
       size_t first = count;
       for (uint32_t g = 1; g <= kMaxGroups; ++g) first = std::min(first, blocked_from[g]);
       for (size_t k = first; k < count; ++k) {
         const uint32_t id = ids[k];
         for (uint32_t g = 1; g <= kMaxGroups; ++g) {
           if (blocked_from[g] > k) continue;
+          // The group's incarnation ended: like a withdrawn message, the
+          // rest are not offered to anyone and the group is no target.
+          if (state[g] == kBlockEnded) continue;
           auto& group = topic_->group(g);
+          if (state[g] == kBlockDelivered) {
+            state[g] = deliver_blocking(group, id, blocked_seen[g], deadline);
+          }
+          if (state[g] == kBlockEnded) {
+            if (blocked_from[g] == k) --r.targets;
+            continue;
+          }
           if (blocked_from[g] < k) ++r.targets;
-          if (!gave_up[g] && deliver_blocking(group, id, blocked_seen[g], deadline)) {
+          if (state[g] == kBlockDelivered) {
             ++r.delivered;
           } else {
-            gave_up[g] = true;
             all = false;
             group.dropped_newest.fetch_add(1, std::memory_order_relaxed);
           }
@@ -509,10 +519,12 @@ class Topic {
       return all;
     }
 
+    enum Blocking { kBlockDelivered, kBlockTimedOut, kBlockEnded };
+
     // Gives up once the incarnation `seen` names has ended: the message was
-    // published to that incarnation only.
-    bool deliver_blocking(detail::GroupRecord<kQueueCapacity>& group, uint32_t id, uint64_t seen,
-                          uint64_t deadline) {
+    // published to that incarnation only. The close wakes this wait.
+    Blocking deliver_blocking(detail::GroupRecord<kQueueCapacity>& group, uint32_t id,
+                              uint64_t seen, uint64_t deadline) {
       detail::WakeWord& w = group.space;
       PublishResult ignored = {Status::kOk, 0, 0, 0};
       for (;;) {
@@ -522,19 +534,22 @@ class Topic {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const uint32_t generation = w.generation.load(std::memory_order_acquire);
         begin(detail::kOpPublish, id);
-        const bool ok = deliver(group.queue, id, Overflow::kBlock, group.dropped_newest,
-                                group.dropped_oldest, ignored, &group, seen) == kQueued;
+        const Outcome outcome = deliver(group.queue, id, Overflow::kBlock, group.dropped_newest,
+                                        group.dropped_oldest, ignored, &group, seen);
         end();
+        const bool ok = outcome == kQueued;
         const uint64_t now = detail::monotonic_ns();
-        const uint64_t current = group.membership.load(std::memory_order_acquire);
-        const bool ended = !members_of(current) || epoch_of(current) != epoch_of(seen);
+        const uint64_t current = group.membership.load(std::memory_order_seq_cst);
+        const bool ended =
+            outcome == kWithdrawn || !members_of(current) || epoch_of(current) != epoch_of(seen);
         if (ok || now >= deadline || ended) {
           w.waiters.fetch_sub(1, std::memory_order_release);
           if (ok) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             wake(group.queue.wake, 1);
+            return kBlockDelivered;
           }
-          return ok;
+          return ended ? kBlockEnded : kBlockTimedOut;
         }
         uint64_t sleep_ns = deadline - now;
         if (topic_->options_.self_heal) sleep_ns = std::min(sleep_ns, topic_->heal_interval_ns());
@@ -603,7 +618,14 @@ class Topic {
         if (attempt == 0) topic_->mark_dropping(slot_);
         uint64_t pos;
         uint32_t old;
-        if (queue.try_claim(pos, old)) {
+        const GroupEvict evict = group ? topic_->claim_oldest_in_incarnation(*group, seen, pos, old)
+                                 : queue.try_claim(pos, old) ? kGroupEvicted
+                                                             : kGroupNothingToEvict;
+        if (evict == kGroupEvictEnded) {
+          h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
+          return kWithdrawn;
+        }
+        if (evict == kGroupEvicted) {
           old = old == detail::kTombstone ? old : detail::cell_block(old);
           SHM_PUBSUB_FAULT_POINT("drop_oldest.after_claim");
           // Release the cell before the reference: reclamation of a dead
@@ -1539,7 +1561,29 @@ class Topic {
         })) {
       return kGroupFull;
     }
-    return kept ? kGroupQueued : kGroupWithdrawn;
+    if (kept) return kGroupQueued;
+    // Readers that found this cell reserved but uncommitted went to sleep
+    // even if committed cells follow it; nobody else will wake them for those.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    Publisher::wake(rec.queue.wake, INT_MAX);
+    return kGroupWithdrawn;
+  }
+
+  enum GroupEvict { kGroupNothingToEvict, kGroupEvicted, kGroupEvictEnded };
+
+  // Claims the oldest cell for a kDropOldest publisher targeting the
+  // incarnation `seen` names, but only a cell reserved before that
+  // incarnation ended: the limit is sampled before the epoch is confirmed,
+  // both seq_cst, so every cell below it was reserved while `seen` or an
+  // earlier incarnation was open. Cells of a later incarnation are never
+  // evicted. kGroupEvictEnded means the publisher's message is withdrawn.
+  GroupEvict claim_oldest_in_incarnation(GroupRecord& rec, uint64_t seen, uint64_t& pos,
+                                         uint32_t& value) {
+    const uint64_t limit = rec.queue.enqueue_pos.load(std::memory_order_seq_cst);
+    const uint64_t now = rec.membership.load(std::memory_order_seq_cst);
+    if (!members_of(now) || epoch_of(now) != epoch_of(seen)) return kGroupEvictEnded;
+    SHM_PUBSUB_FAULT_POINT("drop_oldest.before_claim");
+    return rec.queue.try_claim_before(limit, pos, value) ? kGroupEvicted : kGroupNothingToEvict;
   }
 
   // Returns the queue position where the incarnation this member joined
@@ -1612,6 +1656,9 @@ class Topic {
     expected = closing;
     rec.membership.compare_exchange_strong(expected, closing & ~detail::kGroupClosing,
                                            std::memory_order_seq_cst);
+    // A kBlock publisher waiting for room in the ended incarnation gives up.
+    // Pairs with the fence in deliver_blocking().
+    wake_space(rec);
   }
 
   // Consumes what earlier incarnations left in a non-durable group's queue.
@@ -1633,8 +1680,9 @@ class Topic {
     }
   }
 
-  void wake_space(uint32_t g) {
-    detail::WakeWord& w = group(g).space;
+  void wake_space(uint32_t g) { wake_space(group(g)); }
+  void wake_space(GroupRecord& rec) {
+    detail::WakeWord& w = rec.space;
     // Pairs with the fence in deliver_blocking().
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (w.waiters.load(std::memory_order_relaxed) == 0) return;

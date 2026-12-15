@@ -108,14 +108,19 @@ last member left lands in the queue behind the leave.
   When the last member leaves, everything queued before that point is discarded
   (counted in `GroupInfo::discarded`), including messages whose publisher had passed
   the check but had not yet written its cell; a member of a later incarnation skips
-  those when it reaches them. A blocked `kBlock` publisher gives up when the
-  incarnation it was waiting for ends.
+  those when it reaches them.
 - **Durable.** A message accepted by any incarnation stays in the backlog until a member
   takes it, across any number of incarnations; a message whose publisher's check found
   the group empty or replaced is withdrawn instead. `delivered` is exact: the message
   is in the backlog if and only if the publish counted the group. A publish accepted
   just before the last member left can still land after `unsubscribe()` returns; it
   belongs to the backlog like the rest.
+- **Both.** A `kDropOldest` publisher evicts only cells reserved before its incarnation
+  ended, never a message of a later incarnation; if its incarnation is over, it withdraws
+  its own message instead of evicting. A `kBlock` publisher waiting for room is woken
+  when its incarnation ends and returns at once with the message withdrawn
+  (`kNoSubscribers` if no other target took it), not `kTimedOut`. A withdrawal wakes
+  readers waiting behind the withdrawn cell.
 
 | Call | Result |
 |---|---|

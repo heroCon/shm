@@ -24,7 +24,10 @@ share a region. Source changes are small: see the migration notes below.
   non-durable groups). Groups now carry an epoch: a publisher rechecks the
   incarnation after reserving its cell and withdraws the message if it changed, and a
   non-durable member skips cells queued before it joined. `GroupInfo` gains `epoch`
-  and `discarded`.
+  and `discarded`. A `kDropOldest` publisher of an ended incarnation no longer evicts
+  the next incarnation's messages, a withdrawal wakes waiting readers, and the last
+  member leaving wakes blocked `kBlock` publishers, which then return
+  `kNoSubscribers` instead of waiting out their timeout as `kTimedOut`.
 
 ### Changed
 
