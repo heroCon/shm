@@ -7,6 +7,11 @@ share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- Resolving a claimed cell treated any dead holder of the block as proof that
+  this claim had been converted. A sibling group holding the same block made
+  the other group's copy disappear: the cell was released, the queue reference
+  was left for `recover()` to drop, and that group never saw the message.
+  Only a dead member of the same group counts as that claim's conversion.
 - Reclaiming a claimed at-least-once cell tried to queue a second copy before
   releasing the cell. On a full queue that copy became `dropped_newest` and
   the original reference was then dropped, so both `collect_garbage()` and

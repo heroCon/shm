@@ -203,6 +203,106 @@ void held_full_gc_repair() {
   }
 }
 
+// One process, two groups, one block. `holder_is_second` makes group 2 finish
+// its take and group 1 die at the claim; otherwise group 1 dies at the first
+// claim. `second_slot_first` acquires the group 2 endpoint before group 1 so
+// reclamation walks the slots in the other order.
+void two_groups(bool holder_is_second, bool second_slot_first, const char* tag) {
+  ScopedName name(tag);
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Topic topic(o);
+  SubscriberOptions w1 = group_options();
+  SubscriberOptions w2 = group_options();
+  w2.group = 2;
+  Topic::Subscriber a(topic, w1);
+  Topic::Subscriber b(topic, w2);
+  Topic::Publisher pub(topic);
+  send(pub, 'A');
+  const pid_t child = fork();
+  require_exit(child >= 0);
+  if (child == 0) {
+    setenv("SHM_PUBSUB_CRASH_AT", holder_is_second ? "take.after_claim:2" : "take.after_claim:1",
+           1);
+    Topic other(o);
+    Topic::ReadLoan l1, l2;
+    if (!second_slot_first) {
+      Topic::Subscriber first(other, w1);
+      Topic::Subscriber second(other, w2);
+      if (holder_is_second && second.take(l2) != Status::kOk) _exit(2);
+      first.take(l1);
+    } else {
+      Topic::Subscriber second(other, w2);
+      Topic::Subscriber first(other, w1);
+      if (holder_is_second && second.take(l2) != Status::kOk) _exit(2);
+      first.take(l1);
+    }
+    _exit(3);
+  }
+  wait_kill(child);
+  topic.collect_garbage();
+  CHECK(topic.recover() == Status::kOk);
+  const std::string x = read_all(a);
+  const std::string y = read_all(b);
+  CHECK(x == "A");
+  CHECK(y == "A");
+  CHECK(topic.snapshot().free_blocks == Topic::kBlockCount);
+  if (x != "A" || y != "A") {
+    std::fprintf(stderr, "two_groups hold_second=%d slot_swap=%d g1=%s g2=%s free=%u\n",
+                 holder_is_second, second_slot_first, x.c_str(), y.c_str(),
+                 topic.snapshot().free_blocks);
+  }
+}
+
+// Group 1 finishes the take and group 2 dies at the claim: the opposite
+// crash order from holder_is_second.
+void two_groups_swapped_exit(bool second_slot_first, const char* tag) {
+  ScopedName name(tag);
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Topic topic(o);
+  SubscriberOptions w1 = group_options();
+  SubscriberOptions w2 = group_options();
+  w2.group = 2;
+  Topic::Subscriber a(topic, w1);
+  Topic::Subscriber b(topic, w2);
+  Topic::Publisher pub(topic);
+  send(pub, 'A');
+  const pid_t child = fork();
+  require_exit(child >= 0);
+  if (child == 0) {
+    setenv("SHM_PUBSUB_CRASH_AT", "take.after_claim:2", 1);
+    Topic other(o);
+    Topic::ReadLoan l1, l2;
+    if (!second_slot_first) {
+      Topic::Subscriber first(other, w1);
+      Topic::Subscriber second(other, w2);
+      if (first.take(l1) != Status::kOk) _exit(2);
+      second.take(l2);
+    } else {
+      Topic::Subscriber second(other, w2);
+      Topic::Subscriber first(other, w1);
+      if (first.take(l1) != Status::kOk) _exit(2);
+      second.take(l2);
+    }
+    _exit(3);
+  }
+  wait_kill(child);
+  topic.collect_garbage();
+  CHECK(topic.recover() == Status::kOk);
+  const std::string x = read_all(a);
+  const std::string y = read_all(b);
+  CHECK(x == "A");
+  CHECK(y == "A");
+  CHECK(topic.snapshot().free_blocks == Topic::kBlockCount);
+  if (x != "A" || y != "A") {
+    std::fprintf(stderr, "two_groups swapped slot_swap=%d g1=%s g2=%s free=%u\n", second_slot_first,
+                 x.c_str(), y.c_str(), topic.snapshot().free_blocks);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -216,5 +316,10 @@ int main() {
   held_queue(true, false, "held_gc_full");
   held_queue(true, true, "held_recover_full");
   held_full_gc_repair();
+  two_groups(false, false, "two_groups_claim");
+  two_groups(true, false, "two_groups_sibling");
+  two_groups(true, true, "two_groups_sibling_slots");
+  two_groups_swapped_exit(false, "two_groups_swap_exit");
+  two_groups_swapped_exit(true, "two_groups_swap_both");
   return finish("delivery_regression_test");
 }

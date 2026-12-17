@@ -3256,7 +3256,12 @@ class Topic {
       const uint64_t untrusted = id < kBlockIds ? header(id).state.load(std::memory_order_acquire) &
                                                       detail::kHolderMask & ~trusted
                                                 : 0;
-      const bool keep = untrusted != 0;
+      // Only a dead member of this group can have converted this cell. A
+      // sibling group's loan of the same block is a separate delivery; treating
+      // it as this claim would skip the redelivery and then let repair drop
+      // the queue reference.
+      const bool keep =
+          stuck[k].group ? (untrusted & dead_members(stuck[k].group, live)) != 0 : untrusted != 0;
       // The queue reference now lives on the reclaiming member's holder bit.
       // Releasing the cell must not drop it a second time.
       bool transferred = false;
