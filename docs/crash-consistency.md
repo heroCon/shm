@@ -69,7 +69,11 @@ queue cells they left behind. It does not need a quiescent topic. It waits, boun
 - the block a dead publisher was delivering is recounted from the queues and its word
   is installed by CAS (`blocks_recounted`);
 - a dead member of an at-least-once group has each held block put back on the group
-  queue before its holder bit is cleared.
+  queue before its holder bit is cleared. A cell that member claimed but did not
+  convert is parked onto its holder bit before the cell is released
+  (`repair.after_park`), so the message can be queued into the cell it was
+  occupying. That is not a `dropped_newest`. A death after the park and before
+  the release retries: the holder bit is already there.
 
 If a wait times out the slot stays `RECLAIMING` and the next pass resumes it. Where a
 dead owner may have leaked a block that this pass cannot attribute, it sets a shared
@@ -158,7 +162,9 @@ killing it, and uses the hook-only point `repair.waiting_for_writers` to resume 
 a reclaimer waits for its take to end. `group_epoch_test` kills at the incarnation
 points the generic victim does not reach: `queue.before_reserve`, `group.after_close`,
 `group.before_reopen`, `drop_oldest.before_claim`, `drop_oldest.after_confirm`,
-`take.stale_marked` and `take.stale_released`.
+`take.stale_marked` and `take.stale_released`. `delivery_regression_test` reaches
+`repair.after_park`, which sits between parking a claimed at-least-once reference
+on the dead member and releasing that cell.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep

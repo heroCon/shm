@@ -7,6 +7,12 @@ share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- Reclaiming a claimed at-least-once cell tried to queue a second copy before
+  releasing the cell. On a full queue that copy became `dropped_newest` and
+  the original reference was then dropped, so both `collect_garbage()` and
+  `recover()` lost the message. The reference is parked on the dead member
+  first, the cell is released, and the message is queued into the freed cell.
+  A full ring is not counted as `dropped_newest`.
 - `recover()` dropped a message a dead at-least-once member was still holding when
   the group queue was full: the full repair keeps only live slots' holder bits, so
   the block was freed and the message never came back (`dropped_newest` stayed 0).

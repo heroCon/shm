@@ -2084,6 +2084,61 @@ class Topic {
     }
   }
 
+  // Moves a claimed cell's queue reference onto slot i's holder bit and loan
+  // table so the cell can be released before the message is queued again.
+  // Releasing first and enqueueing later would lose the message if the
+  // process died in between; enqueueing first fails when this cell is what
+  // fills the queue. Idempotent once this slot holds the block. Returns false
+  // when the queue reference is already gone and this slot does not hold it.
+  bool park_claimed(uint32_t i, uint32_t cell) {
+    const uint32_t id = detail::cell_block(cell);
+    if (id >= kBlockIds) return false;
+    auto& s = slot(i);
+    bool recorded = false;
+    for (uint32_t k = 0; k < kLoanEntries; ++k) {
+      const uint32_t entry = s.held[k].load(std::memory_order_relaxed);
+      if (entry != detail::kNoEntry && detail::cell_block(entry) == id) {
+        recorded = true;
+        break;
+      }
+    }
+    if (!recorded) {
+      record_loan(i, cell);
+      for (uint32_t k = 0; k < kLoanEntries; ++k) {
+        const uint32_t entry = s.held[k].load(std::memory_order_relaxed);
+        if (entry != detail::kNoEntry && detail::cell_block(entry) == id) {
+          recorded = true;
+          break;
+        }
+      }
+    }
+    if (!recorded) return false;
+    uint64_t state = header(id).state.load(std::memory_order_acquire);
+    const uint64_t bit = 1ULL << i;
+    while (!(state & bit)) {
+      if (detail::queue_refs(state) == 0) return false;
+      if (header(id).state.compare_exchange_weak(state, state + bit - detail::kQueueUnit,
+                                                 std::memory_order_acq_rel)) {
+        return true;
+      }
+    }
+    return true;
+  }
+
+  // True when an at-least-once claimed cell must not be queued again: it
+  // belongs to an ended non-durable incarnation, or it has reached
+  // max_deliveries. Accounting happens in redeliver_claimed().
+  bool claim_retired(uint32_t g, uint64_t pos, uint32_t delivered) {
+    auto& rec = group(g);
+    const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
+    if (!detail::policy_durable(policy)) {
+      const uint64_t seen = rec.membership.load(std::memory_order_acquire);
+      if (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen)) return true;
+    }
+    const uint32_t max = detail::policy_max_deliveries(policy);
+    return max && delivered >= max;
+  }
+
   // Observes stuck cells first and live writers second. Whoever reserved or
   // claimed an observed cell did so inside an operation that the second
   // observation sees (enqueue_pos and dequeue_pos are advanced after the
@@ -2092,7 +2147,9 @@ class Topic {
   // tombstones. A claimed cell is released, and its queue reference is
   // dropped unless an untrusted holder bit on the block leaves open whether
   // the claimer already converted it; that case leaks rather than risking a
-  // double release.
+  // double release. An at-least-once cell that was not converted is parked
+  // on the reclaiming member before the release, so a full queue does not
+  // turn the message into dropped_newest.
   bool resolve_queues(Queue* const* queues, size_t n, uint64_t wait_ns, uint64_t self,
                       RecoveryReport* report, bool& leak) {
     std::vector<StuckCell> stuck;
@@ -2130,11 +2187,29 @@ class Topic {
                                                       detail::kHolderMask & ~trusted
                                                 : 0;
       const bool keep = untrusted != 0;
+      // The queue reference now lives on the reclaiming member's holder bit.
+      // Releasing the cell must not drop it a second time.
+      bool transferred = false;
       if (!keep && id < kBlockIds && stuck[k].group && at_least_once(stuck[k].group)) {
-        // The claimer died before converting: deliver the message again.
-        // A crash before the release below redelivers it once more, which
-        // at-least-once allows.
-        redeliver_claimed(stuck[k].group, pos, id, detail::cell_attempt(cell) + 1);
+        const uint32_t delivered = detail::cell_attempt(cell) + 1;
+        const uint32_t owner = self ? static_cast<uint32_t>(__builtin_ctzll(self)) : kSlots;
+        const bool owner_member =
+            owner < kSlots && !is_publisher_slot(owner) &&
+            slot(owner).group.load(std::memory_order_relaxed) == stuck[k].group;
+        if (owner_member && !claim_retired(stuck[k].group, pos, delivered)) {
+          const bool parked = park_claimed(owner, cell);
+          const bool refs_left =
+              detail::queue_refs(header(id).state.load(std::memory_order_acquire)) != 0;
+          if (!parked && refs_left) continue;
+          transferred = true;
+          // A death here leaves the holder bit and the loan. The next pass
+          // sees the bit, releases the cell and does not drop the reference.
+          SHM_PUBSUB_FAULT_POINT("repair.after_park");
+        } else if (redeliver_claimed(stuck[k].group, pos, id, delivered) == kClaimNoRoom) {
+          // The ring has no free cell and this is not the member that can
+          // park the reference. Leave the claim for that member's reclamation.
+          continue;
+        }
       }
       SHM_PUBSUB_FAULT_POINT("repair.before_cell_release");
       if (!c.sequence.compare_exchange_strong(expected, pos + kQueueCapacity,
@@ -2142,7 +2217,7 @@ class Topic {
         continue;
       }
       if (report) ++report->cells_released;
-      if (id >= kBlockIds) continue;
+      if (id >= kBlockIds || transferred) continue;
       if (keep) {
         // Exact when only dead members of this group hold the block and it
         // occurs nowhere else in the queue: such a bit can only come from
@@ -2158,24 +2233,28 @@ class Topic {
     return true;
   }
 
+  enum ClaimRedelivery { kClaimRetired, kClaimQueued, kClaimNoRoom };
+
   // Adds a reference for a second copy of a claimed cell's message; the
   // caller then drops the claimed cell's own reference. A non-durable group
   // only redelivers within the incarnation the claimed cell was queued for:
   // a cell before open_pos, such as one a drain or a discarding member died
-  // holding, is stale.
-  void redeliver_claimed(uint32_t g, uint64_t pos, uint32_t id, uint32_t delivered) {
+  // holding, is stale. kClaimNoRoom means the ring had no free cell: nothing
+  // was counted and the caller must leave the claimed cell in place. A full
+  // queue is not dropped_newest while the claimed cell itself is the occupancy.
+  ClaimRedelivery redeliver_claimed(uint32_t g, uint64_t pos, uint32_t id, uint32_t delivered) {
     auto& rec = group(g);
     const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
     const bool durable = detail::policy_durable(policy);
     const uint64_t seen = rec.membership.load(std::memory_order_acquire);
     if (!durable && (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen))) {
       rec.discarded.fetch_add(1, std::memory_order_relaxed);
-      return;
+      return kClaimRetired;
     }
     const uint32_t max = detail::policy_max_deliveries(policy);
     if (max && delivered >= max) {
       rec.dead_lettered.fetch_add(1, std::memory_order_relaxed);
-      return;
+      return kClaimRetired;
     }
     header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
     const uint32_t cell = detail::make_cell(id, delivered);
@@ -2183,13 +2262,14 @@ class Topic {
                                         : enqueue_in_incarnation(rec, cell, seen);
     if (queued == kGroupQueued) {
       rec.redelivered.fetch_add(1, std::memory_order_relaxed);
-    } else if (queued == kGroupWithdrawn) {
-      header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
-      rec.discarded.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
-      rec.dropped_newest.fetch_add(1, std::memory_order_relaxed);
+      return kClaimQueued;
     }
+    header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
+    if (queued == kGroupWithdrawn) {
+      rec.discarded.fetch_add(1, std::memory_order_relaxed);
+      return kClaimRetired;
+    }
+    return kClaimNoRoom;
   }
 
   uint64_t dead_members(uint32_t g, uint64_t live) const {

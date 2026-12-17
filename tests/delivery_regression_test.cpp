@@ -49,6 +49,55 @@ bool same_messages(const std::string& got, const std::string& expected) {
          expected.find_first_not_of(got) == std::string::npos;
 }
 
+// The consumer dies at take.after_claim, before the queue reference becomes
+// a holder bit. Both recovery entries must return the claimed message and
+// must not count it as dropped_newest, including when the queue is full.
+void claimed_queue(bool full, bool direct, const char* tag) {
+  ScopedName name(tag);
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Topic topic(o);
+  Topic::Subscriber survivor(topic, group_options());
+  Topic::Publisher pub(topic);
+  for (char c : std::string(full ? "ABCD" : "AB")) send(pub, c);
+  const pid_t child = fork();
+  require_exit(child >= 0);
+  if (child == 0) {
+    setenv("SHM_PUBSUB_CRASH_AT", "take.after_claim:1", 1);
+    Topic other(o);
+    Topic::Subscriber victim(other, group_options());
+    Topic::ReadLoan loan;
+    victim.take(loan);
+    _exit(3);
+  }
+  wait_kill(child);
+  if (direct) {
+    topic.recover();
+  } else {
+    topic.collect_garbage();
+  }
+  std::string got = read_all(survivor);
+  for (int i = 0; i < 2; ++i) {
+    topic.collect_garbage();
+    CHECK(topic.recover() == Status::kOk);
+    got += read_all(survivor);
+  }
+  const std::string expected = full ? "ABCD" : "AB";
+  const auto snap = topic.snapshot();
+  const auto* g = snap.group(1);
+  CHECK(g != nullptr);
+  CHECK(same_messages(got, expected));
+  CHECK(g->dropped_newest == 0);
+  CHECK(g->dead_lettered == 0);
+  CHECK(snap.free_blocks == Topic::kBlockCount);
+  if (!same_messages(got, expected) || (g && g->dropped_newest != 0)) {
+    std::fprintf(stderr, "claimed full=%d direct=%d got=%s dropped_newest=%llu free=%u\n", full,
+                 direct, got.c_str(), static_cast<unsigned long long>(g ? g->dropped_newest : 0),
+                 snap.free_blocks);
+  }
+}
+
 // `direct` calls recover() while the queue is still full. The hold must
 // survive that call; draining and retrying then returns the message.
 void held_queue(bool full, bool direct, const char* tag) {
@@ -158,6 +207,10 @@ void held_full_gc_repair() {
 
 int main() {
   unsetenv("SHM_PUBSUB_CRASH_AT");
+  claimed_queue(false, false, "claimed_gc_room");
+  claimed_queue(false, true, "claimed_recover_room");
+  claimed_queue(true, false, "claimed_gc_full");
+  claimed_queue(true, true, "claimed_recover_full");
   held_queue(false, false, "held_gc_room");
   held_queue(false, true, "held_recover_room");
   held_queue(true, false, "held_gc_full");

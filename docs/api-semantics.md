@@ -167,6 +167,8 @@ does the same. A `kBlock` publisher
 - Delivery is at most once per private subscriber. A group is at most once unless its
   policy says `kAtLeastOnce`, in which case a message a member was holding or had
   claimed when it died is delivered again, and `requeue()` asks for that explicitly.
+  A claimed cell is parked on that member before it is released, so a full queue
+  redelivers it into the freed cell instead of counting `dropped_newest`.
   Reconnecting creates a new slot generation and does not replay a non-durable group's
   history.
 - `Options::self_heal` (default on) lets an endpoint that observes a stalled queue, a
