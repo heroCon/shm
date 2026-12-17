@@ -1116,7 +1116,10 @@ class Topic {
   // Full consistency check and repair. Reclaims dead slots, then rebuilds
   // every block's reference word from the queues and the live holders, frees
   // orphaned blocks, fills queue holes left by dead producers and releases
-  // cells claimed by dead consumers. The repair needs a window in which no
+  // cells claimed by dead consumers. Returns kBusy, without rebuilding
+  // reference words, when a dead at-least-once member still holds a message
+  // and its group queue has no free cell: the hold stays until a later call,
+  // after a consumer has drained room. The repair needs a window in which no
   // live endpoint is mid-operation; returns kBusy when it sees none.
   Status recover(RecoveryReport* report = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1373,17 +1376,28 @@ class Topic {
     if (detail::ofd_lock(fd_, detail::kMaintenanceByte, F_WRLCK) != 0) return Status::kBusy;
     bool locked[kSlots];
     uint64_t live = 0;
+    // A dead at-least-once member can still hold a message the group queue
+    // has no room for. repair() keeps holder bits of live slots only, so
+    // running it would free that block. Leave the hold and ask for a retry
+    // after a consumer has drained a cell.
+    bool requeue_pending = false;
     for (uint32_t i = 0; i < kSlots; ++i) {
       locked[i] = detail::ofd_lock(fd_, i, F_WRLCK) == 0;
       if (!locked[i]) {
         live |= 1ULL << i;
-      } else if (detail::lifecycle_state(slot(i).lifecycle.load(std::memory_order_acquire)) !=
-                     detail::kSlotFree &&
-                 reclaim_slot(i, &rep, wait_ns, false, nullptr)) {
+        continue;
+      }
+      if (detail::lifecycle_state(slot(i).lifecycle.load(std::memory_order_acquire)) ==
+          detail::kSlotFree) {
+        continue;
+      }
+      if (reclaim_slot(i, &rep, wait_ns, false, nullptr)) {
         ++rep.slots_reclaimed;
+      } else {
+        requeue_pending = true;
       }
     }
-    const Status status = repair(live, rep);
+    const Status status = requeue_pending ? Status::kBusy : repair(live, rep);
     if (status == Status::kOk) region_->repair_pending.store(0, std::memory_order_relaxed);
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (locked[i]) detail::ofd_lock(fd_, i, F_UNLCK);

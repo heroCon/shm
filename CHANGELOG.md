@@ -7,6 +7,12 @@ share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- `recover()` dropped a message a dead at-least-once member was still holding when
+  the group queue was full: the full repair keeps only live slots' holder bits, so
+  the block was freed and the message never came back (`dropped_newest` stayed 0).
+  `recover()` now returns `kBusy` and leaves the hold until a later call has room,
+  including when `collect_garbage()` runs that repair because a reclamation may
+  have leaked a block.
 - `single_include/shm_pubsub.hpp` and `shm_pubsub/io_uring.hpp` failed to compile with
   UAPI headers older than Linux 6.7, such as Ubuntu 22.04's, which lack
   `IORING_OP_FUTEX_WAIT`, `FUTEX2_SIZE_U32` and the SQE's `futex_flags` and `addr3`.

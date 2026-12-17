@@ -83,7 +83,9 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 `recover()` is unchanged in shape:
 
 1. takes the maintenance lock byte, then locks every slot byte it can; those slots are
-   dead and are reclaimed;
+   dead and are reclaimed. If a reclamation cannot finish because an at-least-once
+   hold has nowhere to go in a full group queue, `recover()` returns `kBusy` here
+   and does not rebuild block words, so that hold survives for a retry;
 2. reads the activity words of the live slots, scans the free list, every block word and
    every queue, then reads the activity words again; any non-idle or changed word
    returns `kBusy`;

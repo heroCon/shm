@@ -127,9 +127,14 @@ last member left lands in the queue behind the leave.
   retry, it is dropped as newest (`kQueueFull`, counted in `dropped_newest`), never
   withdrawn; a non-durable group withdraws it. Members wait behind a marked cell while
   its publisher decides, as they wait behind a reserved one; a dead publisher's mark is
-  undone by `collect_garbage()` or `recover()`. While a member is in the middle of an
-  operation, such as a take that met a marked head, `recover()` and the full-repair
-  fallback of `collect_garbage()` may return `kBusy`; retry them. A `kBlock` publisher
+undone by `collect_garbage()` or `recover()`. While a member is in the middle of an
+operation, such as a take that met a marked head, `recover()` and the full-repair
+fallback of `collect_garbage()` may return `kBusy`; retry them. The same `kBusy`
+is returned when a dead at-least-once member still holds a message and the group
+queue has no free cell: the hold is left in place (it is not freed and not
+counted in `dropped_newest`), so a later call after a consumer drains a cell
+can put the message back. `collect_garbage()` that falls through to `recover()`
+does the same. A `kBlock` publisher
   waiting for room is woken when its incarnation ends and returns at once with the
   message withdrawn (`kNoSubscribers` if no other target took it), not `kTimedOut`. A
   withdrawal wakes readers waiting behind the withdrawn cell.
