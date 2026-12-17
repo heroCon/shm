@@ -2,11 +2,18 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 8); 0.3 and 0.4 processes cannot
+This release changes the shared-memory layout (layout 9); 0.3 and 0.4 processes cannot
 share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- A group whose subscriber slots leave only 8 bits of epoch tag (55 subscribers)
+  treated 256 leave/rejoin cycles as the original incarnation, so a publish that
+  had already sampled that incarnation was delivered to the new one. The
+  incarnation number is now a 64-bit counter (layout 9); the membership word keeps
+  the low bits as a tag and the counter is caught up before the group reopens.
+  The default 16-subscriber configuration was not affected. Layout 8 regions are
+  rejected.
 - Creating a subscriber on a topic that still mapped a region, after another
   topic had unlinked that name and a new region had been created with it,
   locked the new region. The old mapping then reported the slot `live=0` and
@@ -15,9 +22,9 @@ share a region. Source changes are small: see the migration notes below.
 - A non-durable group's last member could hand its loan to the next incarnation,
   either by `requeue()` after `unsubscribe()` or by dying so that
   `collect_garbage()` redelivered it. The loan did not remember which
-  incarnation took it. Each loan now stores that epoch (layout 8); an old
+  incarnation took it. Each loan now stores that epoch; an old
   non-durable loan is discarded and counted, and a durable loan is still
-  delivered. Layout 7 regions are rejected.
+  delivered. The stored value is the 64-bit incarnation counter.
 - Resolving a claimed cell treated any dead holder of the block as proof that
   this claim had been converted. A sibling group holding the same block made
   the other group's copy disappear: the cell was released, the queue reference
@@ -140,8 +147,8 @@ share a region. Source changes are small: see the migration notes below.
 | Custom `Config` deriving from `DefaultConfig` | Unchanged; it inherits `kTimestamps = true` |
 
 Stop every 0.3 process before starting 0.4 on the same name, then call
-`Topic<>::destroy(name)` or use a new name; a 0.4 process refuses to attach to a layout-5
-or layout-6 region.
+`Topic<>::destroy(name)` or use a new name; a 0.4 process refuses to attach to a region
+from an earlier layout (through layout 8).
 
 ## 0.3.0 - Unreleased
 

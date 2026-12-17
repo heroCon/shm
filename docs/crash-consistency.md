@@ -31,10 +31,14 @@ process death, so locking the byte proves the owner is gone (see
 `fetch_or` / `fetch_and`, so a member killed at any point leaves the bitmap either with
 or without its bit, never half updated; reclamation clears the bit and `recover()`
 clears bits of dead slots. (0.3 used a member flag plus a counter; a crash between the
-two left the counter permanently wrong.) The bitmap shares a word with the group's
-epoch and a `closing` flag. The last leaver clears its bit, advances the epoch and sets
-`closing` in one CAS, then raises the group's `open_pos` (the queue position where the
-next incarnation starts) and clears `closing`. If it dies in between, the next joiner,
+two left the counter permanently wrong.) The bitmap shares a word with a tag of the group's
+epoch and a `closing` flag. The incarnation number itself is a separate 64-bit counter
+(`GroupInfo::epoch`). The last leaver clears its bit, advances the tag and sets
+`closing` in one CAS. Before `closing` is cleared, that counter is caught up to the tag,
+then the group's `open_pos` (the queue position where the next incarnation starts) is
+raised and `closing` is cleared. A tag only 8 bits wide, which is what 55 subscriber
+slots leave, does not alias after 256 leave/rejoin cycles; the default 16 subscriber
+slots leave a 47-bit tag and are not that case. If the leaver dies in between, the next joiner,
 reclaimer or `recover()` finishes the close, so a group is never left stuck closing and
 a later member never inherits the dead incarnation's messages. A non-durable member
 that is killed while discarding a stale cell is repaired like any other claimed cell.

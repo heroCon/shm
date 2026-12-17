@@ -6,7 +6,7 @@ The process that wins `shm_open(O_CREAT | O_EXCL)` sizes the object, applies
 `Options::mode` with `fchmod` (the umask would otherwise narrow it), constructs the
 region and publishes `READY` with a release store. Other processes wait up to
 `Options::initialization_timeout` for the expected size and for `READY`, then compare
-the magic, layout version (8), size and `Config` hash. A mismatch throws; nothing in the
+the magic, layout version (9), size and `Config` hash. A mismatch throws; nothing in the
 region is modified.
 
 If the creator dies before `READY`, attachers time out. Remove the name with

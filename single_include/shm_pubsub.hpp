@@ -486,7 +486,9 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
               "shm_pubsub requires always-lock-free 32- and 64-bit atomics");
 
 constexpr uint64_t kMagic = 0x53484d5055425355ULL;
-constexpr uint32_t kLayoutVersion = 8;
+// 9 adds GroupRecord::epoch. 8 kept the incarnation only as the tag packed
+// into the membership word, which is 8 bits when a topic has 55 subscriber slots.
+constexpr uint32_t kLayoutVersion = 9;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -647,10 +649,14 @@ inline uint32_t make_policy(uint32_t overflow, bool durable, uint32_t delivery,
 
 // Group membership word: a bitmap with one bit per subscriber slot (bits 0
 // to kMaxSubscribers - 1), so that joining and leaving are single idempotent
-// steps that a crash cannot leave half done; above it the group's epoch,
-// which advances whenever the last member leaves and so names the current
-// incarnation of the group; and kGroupClosing while the leave that ended an
+// steps that a crash cannot leave half done; above it a tag of the group's
+// epoch (the low bits that fit below kGroupClosing), which advances whenever
+// the last member leaves; and kGroupClosing while the leave that ended an
 // incarnation has not yet recorded where the next one starts (open_pos).
+// GroupRecord::epoch is the incarnation counter. The last leave publishes the
+// new tag in this word, and finish_close catches the counter up before
+// clearing kGroupClosing. A tag only 8 bits wide (55 subscriber slots) therefore
+// does not make 256 leave/rejoin cycles look like the original incarnation.
 constexpr uint64_t kGroupClosing = 1ULL << 63;
 inline uint64_t group_members(uint64_t word, uint32_t subscribers) {
   return word & ((1ULL << subscribers) - 1);
@@ -661,10 +667,20 @@ inline uint64_t group_epoch(uint64_t word, uint32_t subscribers) {
 inline uint64_t group_next_epoch(uint64_t word, uint32_t subscribers) {
   return ((group_epoch(word, subscribers) + 1) << subscribers) & ~kGroupClosing;
 }
+// Width of the tag group_epoch() reads. Zero when the bitmap and the closing
+// flag already fill the word.
+inline uint64_t group_epoch_mask(uint32_t subscribers) {
+  if (subscribers >= 63) return 0;
+  return (1ULL << (63 - subscribers)) - 1;
+}
 
 template <uint32_t kQueueCapacity>
 struct alignas(64) GroupRecord {
   std::atomic<uint64_t> membership;
+  // Incarnation counter. Publishers and loans compare this, not only the tag
+  // in membership. finish_close advances it to match that tag before the
+  // group reopens. Starts at 0.
+  std::atomic<uint64_t> epoch;
   std::atomic<uint32_t> policy;
   // Queue position where the current incarnation starts. Every cell before
   // it was queued for an earlier incarnation; it only grows.
@@ -679,6 +695,7 @@ struct alignas(64) GroupRecord {
 
   void init() {
     membership.store(0, std::memory_order_relaxed);
+    epoch.store(0, std::memory_order_relaxed);
     policy.store(0, std::memory_order_relaxed);
     open_pos.store(0, std::memory_order_relaxed);
     dropped_newest.store(0, std::memory_order_relaxed);
@@ -1485,7 +1502,7 @@ class Topic {
       // Per kBlock group, the first message that found its queue full; it
       // and every later message wait for room after this pass, in order.
       size_t blocked_from[kMaxGroups + 1];
-      // The membership word each group was targeted with; later messages of
+      // The incarnation counter each group was targeted with; later messages of
       // a blocked group stay bound to the incarnation the first one saw.
       uint64_t blocked_seen[kMaxGroups + 1] = {};
       for (uint32_t g = 0; g <= kMaxGroups; ++g) blocked_from[g] = count;
@@ -1508,12 +1525,12 @@ class Topic {
         for (uint32_t g = 1; g <= kMaxGroups; ++g) {
           auto& group = topic_->group(g);
           if (blocked_from[g] < k) continue;
-          const uint64_t seen = group.membership.load(std::memory_order_acquire);
-          if (!members_of(seen)) continue;
+          const Incarnation seen = topic_->load_incarnation(group);
+          if (!members_of(seen.membership)) continue;
           const Overflow overflow = static_cast<Overflow>(
               detail::policy_overflow(group.policy.load(std::memory_order_relaxed)));
           const Outcome outcome = deliver(group.queue, id, overflow, group.dropped_newest,
-                                          group.dropped_oldest, r, &group, seen);
+                                          group.dropped_oldest, r, &group, seen.epoch);
           // A withdrawn message found the group's incarnation over: it had no
           // members to offer the message to.
           if (outcome == kWithdrawn) continue;
@@ -1523,7 +1540,7 @@ class Topic {
             ++group_wakes[g];
           } else if (overflow == Overflow::kBlock) {
             blocked_from[g] = k;
-            blocked_seen[g] = seen;
+            blocked_seen[g] = seen.epoch;
             any_blocked = true;
           }
         }
@@ -1626,9 +1643,7 @@ class Topic {
         end();
         const bool ok = outcome == kQueued;
         const uint64_t now = detail::monotonic_ns();
-        const uint64_t current = group.membership.load(std::memory_order_seq_cst);
-        const bool ended =
-            outcome == kWithdrawn || !members_of(current) || epoch_of(current) != epoch_of(seen);
+        const bool ended = outcome == kWithdrawn || !topic_->same_incarnation(group, seen);
         if (ok || now >= deadline || ended) {
           w.waiters.fetch_sub(1, std::memory_order_release);
           if (ok) {
@@ -1674,8 +1689,8 @@ class Topic {
 
     enum Outcome { kQueued, kNotQueued, kWithdrawn };
 
-    // `group` is set for a group queue, with the membership word the
-    // publisher saw when it chose the group as a target.
+    // `group` is set for a group queue. `seen` is the incarnation counter the
+    // publisher sampled when it chose the group as a target.
     template <class Queue>
     Outcome deliver(Queue& queue, uint32_t id, Overflow overflow,
                     std::atomic<uint64_t>& dropped_newest, std::atomic<uint64_t>& dropped_oldest,
@@ -1913,7 +1928,7 @@ class Topic {
         // bit, so a crash leaves exactly one of the two.
         uint64_t epoch = 0;
         if (group_) {
-          epoch = Topic::epoch_of(topic_->group(group_).membership.load(std::memory_order_acquire));
+          epoch = topic_->group(group_).epoch.load(std::memory_order_acquire);
         }
         topic_->record_loan(slot_, cell, epoch);
         topic_->header(id).state.fetch_add((1ULL << slot_) - detail::kQueueUnit,
@@ -2155,7 +2170,7 @@ class Topic {
     uint64_t dropped_oldest;
     uint64_t redelivered;
     uint64_t dead_lettered;
-    // Advances each time the last member leaves; names the incarnation.
+    // 64-bit incarnation counter. Advances each time the last member leaves.
     uint64_t epoch;
     // Messages dropped because the incarnation they were queued for ended.
     uint64_t discarded;
@@ -2724,30 +2739,96 @@ class Topic {
   }
 
   // Incarnations. A group's incarnation starts when a member joins a
-  // memberless group and ends when its last member leaves, which advances the
-  // epoch in the membership word. A message belongs to the incarnation that
-  // the publisher saw both before reserving its cell and after: the recheck
-  // in enqueue_in_incarnation() and the enqueue_pos sample in finish_close()
-  // are ordered by seq_cst, so a cell kept for an incarnation lies before
-  // the open_pos of every later one, and a cell after it was kept for that
-  // later incarnation. Non-durable members discard cells before open_pos.
+  // memberless group and ends when its last member leaves. The membership
+  // word carries a tag of that epoch (however many bits fit above the member
+  // bitmap); GroupRecord::epoch is the counter publishers and loans compare.
+  // finish_close catches the counter up before the group reopens, so a tag
+  // that wraps (8 bits at 55 subscriber slots, after 256 cycles) still names
+  // a different incarnation. A message belongs to the incarnation that the
+  // publisher saw both before reserving its cell and after: the recheck in
+  // enqueue_in_incarnation() and the enqueue_pos sample in finish_close() are
+  // ordered by seq_cst, so a cell kept for an incarnation lies before the
+  // open_pos of every later one, and a cell after it was kept for that later
+  // incarnation. Non-durable members discard cells before open_pos.
+
+  struct Incarnation {
+    uint64_t membership;
+    uint64_t epoch;
+  };
+
+  // A consistent (membership, counter) pair. Retries while finish_close is
+  // catching the counter up to the tag. Gives up as "no members" rather than
+  // return a torn pair a later incarnation could alias.
+  Incarnation load_incarnation(GroupRecord& rec) {
+    const uint64_t mask = detail::group_epoch_mask(kMaxSubscribers);
+    for (int i = 0; i < 64; ++i) {
+      const uint64_t epoch = rec.epoch.load(std::memory_order_acquire);
+      const uint64_t membership = rec.membership.load(std::memory_order_acquire);
+      const uint64_t again = rec.epoch.load(std::memory_order_acquire);
+      if (epoch == again && (epoch & mask) == epoch_of(membership)) {
+        return Incarnation{membership, epoch};
+      }
+    }
+    return Incarnation{0, 0};
+  }
+
+  // The incarnation `seen_epoch` names is still the open one. A tag that does
+  // not yet match the counter (finish_close has not caught up) is not that
+  // incarnation: withdrawing is safe, delivering would alias a wrapped tag.
+  bool same_incarnation(GroupRecord& rec, uint64_t seen_epoch) {
+    const uint64_t membership = rec.membership.load(std::memory_order_seq_cst);
+    const uint64_t epoch = rec.epoch.load(std::memory_order_seq_cst);
+    if (!members_of(membership)) return false;
+    if ((epoch & detail::group_epoch_mask(kMaxSubscribers)) != epoch_of(membership)) return false;
+    return epoch == seen_epoch;
+  }
+
+  // A non-durable loan is current only when the counter still names the
+  // incarnation stored on the loan. A mismatched tag means the last leave has
+  // already published the next incarnation and the counter has not caught up;
+  // that loan is stale.
+  bool loan_is_current(GroupRecord& rec, uint64_t loan_epoch) {
+    const uint64_t membership = rec.membership.load(std::memory_order_acquire);
+    const uint64_t epoch = rec.epoch.load(std::memory_order_acquire);
+    if ((epoch & detail::group_epoch_mask(kMaxSubscribers)) != epoch_of(membership)) return false;
+    return epoch == loan_epoch;
+  }
+
+  // The last leave publishes the new tag in the membership word and then
+  // calls finish_close, which runs this before the group can be joined again.
+  // The counter therefore lags that tag by at most one. A second close cannot
+  // start until this one reopens the group.
+  void reconcile_epoch(GroupRecord& rec, uint64_t word) {
+    const uint64_t low = epoch_of(word);
+    const uint64_t mask = detail::group_epoch_mask(kMaxSubscribers);
+    uint64_t wide = rec.epoch.load(std::memory_order_relaxed);
+    for (;;) {
+      if ((wide & mask) == low) return;
+      const uint64_t next = wide + 1;
+      if ((next & mask) != low) return;
+      if (rec.epoch.compare_exchange_weak(wide, next, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
 
   enum GroupEnqueue { kGroupFull, kGroupQueued, kGroupWithdrawn };
 
   // Queues `cell` for the incarnation that `seen` names, or commits a
   // tombstone in its place when that incarnation is over by the time the
-  // cell is reserved.
+  // cell is reserved. `seen` is GroupRecord::epoch, not the membership word.
   GroupEnqueue enqueue_in_incarnation(GroupRecord& rec, uint32_t cell, uint64_t seen) {
     // An incarnation already seen to be over is left without reserving: a
     // tombstone would take a cell of the queue's capacity until it reaches
     // the head. A close after this check and before the recheck below still
     // leaves one.
-    if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
+    if (!same_incarnation(rec, seen)) {
       return kGroupWithdrawn;
     }
     bool kept = false;
     if (!rec.queue.try_enqueue_if(cell, [&] {
-          kept = same_incarnation(rec.membership.load(std::memory_order_seq_cst), seen);
+          kept = same_incarnation(rec, seen);
           return kept;
         })) {
       return kGroupFull;
@@ -2762,10 +2843,6 @@ class Topic {
 
   enum GroupEvict { kGroupNothingToEvict, kGroupEvicted, kGroupEvictEnded };
 
-  static bool same_incarnation(uint64_t now, uint64_t seen) {
-    return members_of(now) && epoch_of(now) == epoch_of(seen);
-  }
-
   // Claims the oldest cell for a kDropOldest publisher (slot `owner`)
   // targeting the incarnation `seen` names. The head is marked before the
   // incarnation is confirmed, so from the mark on no member can take it: an
@@ -2776,13 +2853,13 @@ class Topic {
   GroupEvict claim_oldest_in_incarnation(GroupRecord& rec, uint64_t seen, uint32_t owner,
                                          uint64_t& pos, uint32_t& value) {
     auto& q = rec.queue;
-    if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
+    if (!same_incarnation(rec, seen)) {
       return kGroupEvictEnded;
     }
     const uint64_t head = q.dequeue_pos.load(std::memory_order_seq_cst);
     if (!q.try_mark(head, owner)) return kGroupNothingToEvict;
     SHM_PUBSUB_FAULT_POINT("drop_oldest.before_claim");
-    if (!same_incarnation(rec.membership.load(std::memory_order_seq_cst), seen)) {
+    if (!same_incarnation(rec, seen)) {
       unmark_and_wake(q, head, owner);
       return kGroupEvictEnded;
     }
@@ -2878,6 +2955,9 @@ class Topic {
     if (!rec.membership.compare_exchange_strong(expected, closing, std::memory_order_seq_cst)) {
       return;
     }
+    // Before any joiner can see `closing` cleared. A publisher whose recheck
+    // observes the reopened group also observes this counter.
+    reconcile_epoch(rec, closing);
     const uint64_t pos = rec.queue.enqueue_pos.load(std::memory_order_seq_cst);
     if (rec.membership.load(std::memory_order_seq_cst) != closing) return;
     uint64_t open = rec.open_pos.load(std::memory_order_relaxed);
@@ -2935,8 +3015,8 @@ class Topic {
     auto& rec = group(g);
     const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
     const uint32_t max = detail::policy_max_deliveries(policy);
-    const bool stale_loan = check_epoch && !detail::policy_durable(policy) &&
-                            epoch_of(rec.membership.load(std::memory_order_acquire)) != loan_epoch;
+    const bool stale_loan =
+        check_epoch && !detail::policy_durable(policy) && !loan_is_current(rec, loan_epoch);
     Status status = Status::kDeadLettered;
     if (max && delivered >= max) {
       rec.dead_lettered.fetch_add(1, std::memory_order_relaxed);
@@ -3340,8 +3420,7 @@ class Topic {
             owner < kSlots && !is_publisher_slot(owner) &&
             slot(owner).group.load(std::memory_order_relaxed) == stuck[k].group;
         if (owner_member && !claim_retired(stuck[k].group, pos, delivered)) {
-          const uint64_t incarnation =
-              epoch_of(group(stuck[k].group).membership.load(std::memory_order_acquire));
+          const uint64_t incarnation = group(stuck[k].group).epoch.load(std::memory_order_acquire);
           const bool parked = park_claimed(owner, cell, incarnation);
           const bool refs_left =
               detail::queue_refs(header(id).state.load(std::memory_order_acquire)) != 0;
@@ -3391,8 +3470,9 @@ class Topic {
     auto& rec = group(g);
     const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
     const bool durable = detail::policy_durable(policy);
-    const uint64_t seen = rec.membership.load(std::memory_order_acquire);
-    if (!durable && (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen))) {
+    const Incarnation seen = load_incarnation(rec);
+    if (!durable &&
+        (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen.membership))) {
       rec.discarded.fetch_add(1, std::memory_order_relaxed);
       return kClaimRetired;
     }
@@ -3404,7 +3484,7 @@ class Topic {
     header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
     const uint32_t cell = detail::make_cell(id, delivered);
     const GroupEnqueue queued = durable ? (rec.queue.try_enqueue(cell) ? kGroupQueued : kGroupFull)
-                                        : enqueue_in_incarnation(rec, cell, seen);
+                                        : enqueue_in_incarnation(rec, cell, seen.epoch);
     if (queued == kGroupQueued) {
       rec.redelivered.fetch_add(1, std::memory_order_relaxed);
       return kClaimQueued;
@@ -3751,7 +3831,7 @@ class Topic {
       const uint64_t membership = rec.membership.load(std::memory_order_relaxed);
       info.member_mask = members_of(membership);
       info.members = static_cast<uint32_t>(__builtin_popcountll(info.member_mask));
-      info.epoch = epoch_of(membership);
+      info.epoch = rec.epoch.load(std::memory_order_relaxed);
       const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
       info.policy_set = (policy & detail::kPolicySet) != 0;
       info.overflow = static_cast<Overflow>(detail::policy_overflow(policy));

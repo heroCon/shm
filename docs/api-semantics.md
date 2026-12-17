@@ -29,7 +29,7 @@ bounded, the budget means the pool cannot run dry no matter how slowly subscribe
 `kPoolExhausted` therefore indicates leaked blocks, which `loan()` tries to recover
 before it reports the status.
 
-The region header stores a hash of the configuration and the layout version (8). An
+The region header stores a hash of the configuration and the layout version (9). An
 attach with a different `Config` or layout throws `std::runtime_error`.
 
 ## Publishing
@@ -101,7 +101,14 @@ so `GroupInfo::members` is always the number of member slots. `GroupInfo` also r
 
 **Group incarnations.** A group is *open* from the moment a member joins an empty group
 until its last member leaves; that span is one incarnation, numbered by
-`GroupInfo::epoch`, which advances each time the last member leaves. A publish targets
+`GroupInfo::epoch`, a 64-bit counter which advances each time the last member leaves.
+The membership word also stores the low bits of that counter (everything above the
+member bitmap and below the closing flag) so the last leave can publish the new tag in
+the same atomic step as clearing the member bit. The counter is caught up before the
+group reopens. A configuration that leaves only 8 tag bits (55 subscriber slots) therefore
+does not treat 256 leave/rejoin cycles as the original incarnation. The default 16
+subscriber slots leave a 47-bit tag; publishers compare the counter in every
+configuration. A publish targets
 the incarnation it observed, reserves a cell in the group queue, and then checks again.
 If the incarnation ended or was replaced in between, the publisher withdraws the
 message: the cell becomes a skipped tombstone, the group does not count as a target, and

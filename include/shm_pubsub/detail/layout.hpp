@@ -17,7 +17,9 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
               "shm_pubsub requires always-lock-free 32- and 64-bit atomics");
 
 constexpr uint64_t kMagic = 0x53484d5055425355ULL;
-constexpr uint32_t kLayoutVersion = 8;
+// 9 adds GroupRecord::epoch. 8 kept the incarnation only as the tag packed
+// into the membership word, which is 8 bits when a topic has 55 subscriber slots.
+constexpr uint32_t kLayoutVersion = 9;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -178,10 +180,14 @@ inline uint32_t make_policy(uint32_t overflow, bool durable, uint32_t delivery,
 
 // Group membership word: a bitmap with one bit per subscriber slot (bits 0
 // to kMaxSubscribers - 1), so that joining and leaving are single idempotent
-// steps that a crash cannot leave half done; above it the group's epoch,
-// which advances whenever the last member leaves and so names the current
-// incarnation of the group; and kGroupClosing while the leave that ended an
+// steps that a crash cannot leave half done; above it a tag of the group's
+// epoch (the low bits that fit below kGroupClosing), which advances whenever
+// the last member leaves; and kGroupClosing while the leave that ended an
 // incarnation has not yet recorded where the next one starts (open_pos).
+// GroupRecord::epoch is the incarnation counter. The last leave publishes the
+// new tag in this word, and finish_close catches the counter up before
+// clearing kGroupClosing. A tag only 8 bits wide (55 subscriber slots) therefore
+// does not make 256 leave/rejoin cycles look like the original incarnation.
 constexpr uint64_t kGroupClosing = 1ULL << 63;
 inline uint64_t group_members(uint64_t word, uint32_t subscribers) {
   return word & ((1ULL << subscribers) - 1);
@@ -192,10 +198,20 @@ inline uint64_t group_epoch(uint64_t word, uint32_t subscribers) {
 inline uint64_t group_next_epoch(uint64_t word, uint32_t subscribers) {
   return ((group_epoch(word, subscribers) + 1) << subscribers) & ~kGroupClosing;
 }
+// Width of the tag group_epoch() reads. Zero when the bitmap and the closing
+// flag already fill the word.
+inline uint64_t group_epoch_mask(uint32_t subscribers) {
+  if (subscribers >= 63) return 0;
+  return (1ULL << (63 - subscribers)) - 1;
+}
 
 template <uint32_t kQueueCapacity>
 struct alignas(64) GroupRecord {
   std::atomic<uint64_t> membership;
+  // Incarnation counter. Publishers and loans compare this, not only the tag
+  // in membership. finish_close advances it to match that tag before the
+  // group reopens. Starts at 0.
+  std::atomic<uint64_t> epoch;
   std::atomic<uint32_t> policy;
   // Queue position where the current incarnation starts. Every cell before
   // it was queued for an earlier incarnation; it only grows.
@@ -210,6 +226,7 @@ struct alignas(64) GroupRecord {
 
   void init() {
     membership.store(0, std::memory_order_relaxed);
+    epoch.store(0, std::memory_order_relaxed);
     policy.store(0, std::memory_order_relaxed);
     open_pos.store(0, std::memory_order_relaxed);
     dropped_newest.store(0, std::memory_order_relaxed);

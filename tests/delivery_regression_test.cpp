@@ -5,6 +5,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cstring>
 #include <string>
 
 #include "test_util.hpp"
@@ -389,6 +390,57 @@ void two_groups_swapped_exit(bool second_slot_first, const char* tag) {
   }
 }
 
+// 55 subscriber slots leave an 8-bit epoch tag. 256 leave/rejoin cycles wrap
+// that tag to 0; the incarnation counter must still withdraw the publish.
+struct WideConfig : shm_pubsub::DefaultConfig {
+  static constexpr uint32_t kQueueCapacity = 2;
+  static constexpr uint32_t kMaxSubscribers = 55;
+  static constexpr uint32_t kMaxPublishers = 1;
+  static constexpr uint32_t kMaxGroups = 1;
+};
+
+using Wide = shm_pubsub::Topic<WideConfig>;
+Wide::Subscriber* g_wrap_member = nullptr;
+int g_wrap_cycles = 0;
+
+void pause_for_rejoin(const char* point) {
+  if (std::strcmp(point, "queue.before_reserve") != 0) return;
+  shm_pubsub::detail::fault_hook() = nullptr;
+  for (int i = 0; i < g_wrap_cycles; ++i) {
+    g_wrap_member->unsubscribe();
+    g_wrap_member->subscribe();
+  }
+}
+
+void epoch_wrap(int count) {
+  const std::string tag = std::string("epoch_wrap_") + std::to_string(count);
+  ScopedName name(tag.c_str());
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Wide topic(o);
+  Wide::Subscriber sub(topic, group_options(false));
+  Wide::Publisher pub(topic);
+  g_wrap_member = &sub;
+  g_wrap_cycles = count;
+  shm_pubsub::detail::fault_hook() = &pause_for_rejoin;
+  const auto published = pub.publish_copy("A", 1);
+  shm_pubsub::detail::fault_hook() = nullptr;
+  Wide::ReadLoan loan;
+  const Status result = sub.take(loan);
+  const auto* info = topic.snapshot().group(1);
+  const uint64_t epoch = info ? info->epoch : 0;
+  CHECK(published.delivered == 0);
+  CHECK(result == Status::kWouldBlock);
+  CHECK(epoch == static_cast<uint64_t>(count));
+  if (published.delivered != 0 || result != Status::kWouldBlock ||
+      epoch != static_cast<uint64_t>(count)) {
+    std::fprintf(stderr, "epoch cycles=%d epoch=%llu delivered=%u take=%d\n", count,
+                 static_cast<unsigned long long>(epoch), published.delivered,
+                 static_cast<int>(result));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -413,5 +465,8 @@ int main() {
   stale_loan(true, true, "stale_gc_durable");
   broadcast_recreate(false, "broadcast_same");
   broadcast_recreate(true, "broadcast_recreate");
+  epoch_wrap(255);
+  epoch_wrap(256);
+  epoch_wrap(257);
   return finish("delivery_regression_test");
 }
