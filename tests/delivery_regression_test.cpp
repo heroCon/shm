@@ -279,7 +279,8 @@ void stale_loan(bool after_death, bool durable, const char* tag) {
     CHECK(got == "A");
   } else {
     CHECK(got.empty());
-    const auto* g = topic.snapshot().group(1);
+    const auto snap = topic.snapshot();
+    const auto* g = snap.group(1);
     CHECK(g != nullptr && g->discarded >= 1);
   }
   topic.collect_garbage();
@@ -428,7 +429,8 @@ void epoch_wrap(int count) {
   shm_pubsub::detail::fault_hook() = nullptr;
   Wide::ReadLoan loan;
   const Status result = sub.take(loan);
-  const auto* info = topic.snapshot().group(1);
+  const auto snap = topic.snapshot();
+  const auto* info = snap.group(1);
   const uint64_t epoch = info ? info->epoch : 0;
   CHECK(published.delivered == 0);
   CHECK(result == Status::kWouldBlock);
