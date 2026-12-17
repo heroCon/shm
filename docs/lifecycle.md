@@ -27,6 +27,11 @@ PID check is involved, so PID reuse cannot confuse it.
 - `SIGSTOP` keeps a slot alive. A stopped process in the middle of an operation also
   makes `recover()` report `kBusy` until it continues or dies.
 - Several endpoints in one process are independent; each has its own description.
+- An endpoint compares that descriptor with the topic's (`st_dev` and `st_ino`).
+  If the name was unlinked or now names a new region, the endpoint reopens the
+  object the topic already mapped (`/proc/self/fd/N`, a new description, not
+  `dup`). A subscriber created on the old mapping stays live there;
+  `collect_garbage()` on that mapping does not reclaim it.
 
 Slots carry a generation that changes on every reuse, and a per-slot activity word (see
 [crash consistency](crash-consistency.md)) whose counter never restarts.

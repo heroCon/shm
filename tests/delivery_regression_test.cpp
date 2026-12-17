@@ -203,6 +203,35 @@ void held_full_gc_repair() {
   }
 }
 
+// No loans. After the name is removed and created again, a subscriber on the
+// topic that still maps the old object must stay live, and garbage collection
+// on that mapping must not reclaim it.
+void broadcast_recreate(bool recreate, const char* tag) {
+  ScopedName name(tag);
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Topic attached(o);
+  if (recreate) {
+    shm_pubsub::Options cleanup = o;
+    cleanup.unlink_on_destroy = true;
+    Topic exiting(cleanup);
+  }
+  shm_pubsub::Options current_options = o;
+  current_options.unlink_on_destroy = true;
+  Topic current(current_options);
+  Topic::Subscriber sub(attached);
+  const bool live = attached.snapshot().slots.at(sub.slot()).live;
+  const size_t reclaimed = attached.collect_garbage();
+  CHECK(live);
+  CHECK(reclaimed == 0);
+  if (!live || reclaimed != 0) {
+    std::fprintf(stderr, "broadcast recreate=%d live=%d reclaimed=%zu\n", recreate, live,
+                 reclaimed);
+  }
+  (void)current;
+}
+
 // The only member of a group takes A and leaves. A new member of the next
 // incarnation must not see A unless the group is durable. `after_death`
 // unsubscribes and is then killed, so collect_garbage() is what returns the
@@ -382,5 +411,7 @@ int main() {
   stale_loan(false, true, "stale_requeue_durable");
   stale_loan(true, false, "stale_gc");
   stale_loan(true, true, "stale_gc_durable");
+  broadcast_recreate(false, "broadcast_same");
+  broadcast_recreate(true, "broadcast_recreate");
   return finish("delivery_regression_test");
 }

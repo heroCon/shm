@@ -15,6 +15,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -2519,10 +2520,31 @@ class Topic {
     }
   }
 
-  int open_endpoint_fd() const {
-    const int fd = shm_open(options_.name.c_str(), O_RDWR, 0);
-    if (fd < 0) throw_errno("shm_open");
+  static bool same_file(int a, int b) {
+    struct stat left {};
+    struct stat right {};
+    return fstat(a, &left) == 0 && fstat(b, &right) == 0 && left.st_dev == right.st_dev &&
+           left.st_ino == right.st_ino;
+  }
+
+  // A new open file description for the object this topic mapped. dup() would
+  // share the description, and with it the OFD locks.
+  int reopen_mapped() const {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd_);
+    const int fd = open(path, O_RDWR);
+    if (fd < 0) throw_errno("open");
     return fd;
+  }
+
+  // Locks must land on the object this topic mapped. shm_open by name follows
+  // a replaced name: the endpoint would lock the new region while liveness is
+  // checked on the old one, and collect_garbage() would reclaim a live slot.
+  int open_endpoint_fd() const {
+    const int named = shm_open(options_.name.c_str(), O_RDWR, 0);
+    if (named >= 0 && same_file(fd_, named)) return named;
+    if (named >= 0) close(named);
+    return reopen_mapped();
   }
 
   // Locks a free slot byte with the endpoint's own description, reclaiming

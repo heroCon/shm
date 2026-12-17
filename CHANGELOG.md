@@ -7,6 +7,11 @@ share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- Creating a subscriber on a topic that still mapped a region, after another
+  topic had unlinked that name and a new region had been created with it,
+  locked the new region. The old mapping then reported the slot `live=0` and
+  `collect_garbage()` reclaimed it. The endpoint now checks `st_dev`/`st_ino`
+  and, when the name was replaced, locks the object the topic already mapped.
 - A non-durable group's last member could hand its loan to the next incarnation,
   either by `requeue()` after `unsubscribe()` or by dying so that
   `collect_garbage()` redelivered it. The loan did not remember which
