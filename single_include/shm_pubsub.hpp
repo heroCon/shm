@@ -2547,7 +2547,10 @@ class Topic {
   int reopen_mapped() const {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd_);
-    const int fd = open(path, O_RDWR);
+    // shm_open sets close-on-exec. This path must too: an inherited description
+    // keeps the slot lock, so collect_garbage() treats the endpoint as live
+    // for as long as the program that inherited it runs.
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) throw_errno("open");
     return fd;
   }
@@ -2795,17 +2798,24 @@ class Topic {
   }
 
   // The last leave publishes the new tag in the membership word and then
-  // calls finish_close, which runs this before the group can be joined again.
-  // The counter therefore lags that tag by at most one. A second close cannot
-  // start until this one reopens the group.
+  // calls finish_close. The counter lags that tag by at most one while this
+  // close is still the installed word. A helper can pass the confirming CAS
+  // and pause; another helper finishes the close, and later closes can wrap
+  // the tag back to the same bits. Advancing from that stale word would skip
+  // a counter value the current members still occupy.
   void reconcile_epoch(GroupRecord& rec, uint64_t word) {
+    SHM_PUBSUB_FAULT_POINT("group.before_reconcile");
     const uint64_t low = epoch_of(word);
     const uint64_t mask = detail::group_epoch_mask(kMaxSubscribers);
     uint64_t wide = rec.epoch.load(std::memory_order_relaxed);
     for (;;) {
+      // Re-read immediately before the increment. Once the word has been
+      // replaced, `low` can alias a later incarnation and must not move it.
+      if (rec.membership.load(std::memory_order_seq_cst) != word) return;
       if ((wide & mask) == low) return;
       const uint64_t next = wide + 1;
       if ((next & mask) != low) return;
+      if (rec.membership.load(std::memory_order_seq_cst) != word) return;
       if (rec.epoch.compare_exchange_weak(wide, next, std::memory_order_release,
                                           std::memory_order_relaxed)) {
         return;

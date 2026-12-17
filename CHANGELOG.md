@@ -12,13 +12,17 @@ share a region. Source changes are small: see the migration notes below.
   had already sampled that incarnation was delivered to the new one. The
   incarnation number is now a 64-bit counter (layout 9); the membership word keeps
   the low bits as a tag and the counter is caught up before the group reopens.
-  The default 16-subscriber configuration was not affected. Layout 8 regions are
-  rejected.
+  A helper that passed the close and resumes after later leave/rejoin cycles
+  does not advance that counter: the tag can wrap back to the same bits, and
+  moving it then makes every publish withdraw. The default 16-subscriber
+  configuration was not affected. Layout 8 regions are rejected.
 - Creating a subscriber on a topic that still mapped a region, after another
   topic had unlinked that name and a new region had been created with it,
   locked the new region. The old mapping then reported the slot `live=0` and
   `collect_garbage()` reclaimed it. The endpoint now checks `st_dev`/`st_ino`
   and, when the name was replaced, locks the object the topic already mapped.
+  The descriptor opened for that object is close-on-exec, so a later `exec`
+  does not keep the slot lock.
 - A non-durable group's last member could hand its loan to the next incarnation,
   either by `requeue()` after `unsubscribe()` or by dying so that
   `collect_garbage()` redelivered it. The loan did not remember which

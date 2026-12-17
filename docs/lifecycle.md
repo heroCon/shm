@@ -30,8 +30,9 @@ PID check is involved, so PID reuse cannot confuse it.
 - An endpoint compares that descriptor with the topic's (`st_dev` and `st_ino`).
   If the name was unlinked or now names a new region, the endpoint reopens the
   object the topic already mapped (`/proc/self/fd/N`, a new description, not
-  `dup`). A subscriber created on the old mapping stays live there;
-  `collect_garbage()` on that mapping does not reclaim it.
+  `dup`). That descriptor is close-on-exec, as `shm_open` is, so a later
+  `exec` does not keep the slot lock. A subscriber created on the old mapping
+  stays live there; `collect_garbage()` on that mapping does not reclaim it.
 
 Slots carry a generation that changes on every reuse, and a per-slot activity word (see
 [crash consistency](crash-consistency.md)) whose counter never restarts.

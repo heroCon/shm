@@ -1,10 +1,12 @@
 // Delivery and recovery regressions: a full at-least-once queue must not drop a
 // message a dead member still holds, including when collect_garbage() falls
 // through to recover(). Built with SHM_PUBSUB_FAULT_INJECTION.
+#include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -233,6 +235,78 @@ void broadcast_recreate(bool recreate, const char* tag) {
   (void)current;
 }
 
+// The fallback descriptor is the one taken when the name no longer refers to
+// the mapped object. It must be close-on-exec: after exec the sleeper must
+// not still hold the slot lock.
+void broadcast_cloexec() {
+  ScopedName name("broadcast_cloexec");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Topic attached(o);
+  {
+    shm_pubsub::Options cleanup = o;
+    cleanup.unlink_on_destroy = true;
+    Topic exiting(cleanup);
+  }
+  shm_pubsub::Options current_options = o;
+  current_options.unlink_on_destroy = true;
+  Topic current(current_options);
+
+  int fds[2];
+  require_exit(pipe(fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    close(fds[0]);
+    try {
+      Topic::Subscriber sub(attached);
+      const char ready = 1;
+      if (write(fds[1], &ready, 1) == 1) {
+        execl("/bin/sleep", "sleep", "30", static_cast<char*>(nullptr));
+      }
+    } catch (...) {
+    }
+    _exit(127);
+  }
+  close(fds[1]);
+  pollfd pfd{};
+  pfd.fd = fds[0];
+  pfd.events = POLLIN;
+  char ready = 0;
+  if (poll(&pfd, 1, 2000) == 1) {
+    if (read(fds[0], &ready, 1) != 1) ready = 0;
+  }
+  close(fds[0]);
+  bool execed = false;
+  for (int i = 0; i < 2000 && ready; ++i) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/comm", static_cast<int>(pid));
+    FILE* f = std::fopen(path, "r");
+    if (!f) break;
+    char comm[32] = {};
+    if (std::fgets(comm, sizeof(comm), f) != nullptr && std::strncmp(comm, "sleep", 5) == 0) {
+      execed = true;
+      std::fclose(f);
+      break;
+    }
+    std::fclose(f);
+    usleep(1000);
+  }
+  const size_t reclaimed = execed ? attached.collect_garbage() : 0;
+  kill(pid, SIGKILL);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  CHECK(ready == 1);
+  CHECK(execed);
+  CHECK(reclaimed >= 1);
+  if (ready != 1 || !execed || reclaimed < 1) {
+    std::fprintf(stderr, "broadcast cloexec ready=%d execed=%d reclaimed=%zu\n", ready, execed,
+                 reclaimed);
+  }
+  (void)current;
+}
+
 // The only member of a group takes A and leaves. A new member of the next
 // incarnation must not see A unless the group is durable. `after_death`
 // unsubscribes and is then killed, so collect_garbage() is what returns the
@@ -413,6 +487,51 @@ void pause_for_rejoin(const char* point) {
   }
 }
 
+// A helper that has passed finish_close's confirming CAS, then runs 255
+// further leave/rejoin cycles before reconciliation, must not advance the
+// counter. 55 slots make the tag 8 bits, so those cycles wrap it onto the
+// stale close's bits.
+Wide::Subscriber* g_stale_member = nullptr;
+
+void resume_after_later_closes(const char* point) {
+  if (std::strcmp(point, "group.before_reconcile") != 0) return;
+  shm_pubsub::detail::fault_hook() = nullptr;
+  g_stale_member->subscribe();
+  for (int i = 0; i < 255; ++i) {
+    g_stale_member->unsubscribe();
+    g_stale_member->subscribe();
+  }
+}
+
+void stale_reconcile() {
+  ScopedName name("stale_reconcile");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Wide topic(o);
+  Wide::Subscriber sub(topic, group_options(false));
+  Wide::Publisher pub(topic);
+  g_stale_member = &sub;
+  shm_pubsub::detail::fault_hook() = &resume_after_later_closes;
+  sub.unsubscribe();
+  shm_pubsub::detail::fault_hook() = nullptr;
+  sub.subscribe();
+  const auto snap = topic.snapshot();
+  const auto* info = snap.group(1);
+  const uint64_t epoch = info ? info->epoch : 0;
+  const auto published = pub.publish_copy("A", 1);
+  Wide::ReadLoan loan;
+  const Status result = sub.take(loan);
+  CHECK(epoch == 256);
+  CHECK(published.delivered == 1);
+  CHECK(result == Status::kOk);
+  if (epoch != 256 || published.delivered != 1 || result != Status::kOk) {
+    std::fprintf(stderr, "stale reconcile epoch=%llu delivered=%u take=%d\n",
+                 static_cast<unsigned long long>(epoch), published.delivered,
+                 static_cast<int>(result));
+  }
+}
+
 void epoch_wrap(int count) {
   const std::string tag = std::string("epoch_wrap_") + std::to_string(count);
   ScopedName name(tag.c_str());
@@ -467,8 +586,10 @@ int main() {
   stale_loan(true, true, "stale_gc_durable");
   broadcast_recreate(false, "broadcast_same");
   broadcast_recreate(true, "broadcast_recreate");
+  broadcast_cloexec();
   epoch_wrap(255);
   epoch_wrap(256);
   epoch_wrap(257);
+  stale_reconcile();
   return finish("delivery_regression_test");
 }
