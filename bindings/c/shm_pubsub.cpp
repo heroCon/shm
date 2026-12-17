@@ -91,6 +91,11 @@ void shm_pubsub_topic_close(shm_pubsub_topic* topic) {
   if (topic) unref(topic);
 }
 
+int shm_pubsub_destroy(const char* name) {
+  if (!name || !Topic::destroy(name)) return SHM_PUBSUB_INVALID_ARGUMENT;
+  return SHM_PUBSUB_OK;
+}
+
 int shm_pubsub_collect_garbage(shm_pubsub_topic* topic) {
   if (!topic) return SHM_PUBSUB_INVALID_ARGUMENT;
   topic->impl.collect_garbage();

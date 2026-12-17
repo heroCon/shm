@@ -1,8 +1,8 @@
 # shm_pubsub
 
 A header-only **C++11** shared-memory publish/subscribe library for Linux that is
-**crash-verified**: a process can be `SIGKILL`ed at any of 13 named points inside
-the data path and the surviving processes get every block back and keep
+**crash-verified**: a process can be `SIGKILL`ed at any of 36 named points in the
+data path and in recovery, and the surviving processes get every block back and keep
 exchanging messages. There is no daemon, no background thread and no
 dependency beyond the C++ standard library and Linux.
 
@@ -12,7 +12,8 @@ dependency beyond the C++ standard library and Linux.
   private subscriber and exactly one member of each consumer group.
 - **Bounded by construction.** Capacities are compile-time parameters, and a
   `static_assert` guarantees that slow or stalled subscribers can never exhaust the
-  block pool. Each queue picks `kDropNewest` or `kDropOldest`.
+  block pool. Each queue picks `kDropNewest` or `kDropOldest`; a consumer group can
+  also make publishers wait for room (`kBlock`).
 - **Targeted wake-ups.** Each queue has its own futex word, so a group publish wakes
   one member and a private queue wakes only its owner. `WaitSet` waits on several
   subscribers, even across topics, with `futex_waitv`.

@@ -41,6 +41,28 @@ share a region. Source changes are small: see the migration notes below.
   tombstone that takes a cell until it reaches the head. A `kDropOldest` publish whose
   freed cell another publisher takes retries and, in the same incarnation, may evict a
   second message; after a close, a durable one returns `kQueueFull` instead.
+- `Subscriber::take(ReadLoan*, n)` dereferenced a null array when `n > 0` and crashed
+  the process; it now returns 0.
+- With `self_heal`, `loan()` reported `kPoolExhausted` for a recoverable leak when a
+  queue-pressure heal had run within `self_heal_interval`, when another thread was
+  already healing, or when its one `recover()` attempt found an endpoint
+  mid-operation. A pool heal now has its own rate limit, waits for a heal in progress
+  and retries a busy `recover()`.
+- Python `Publisher.publish()` and `publish_loan()` raised `Error` for
+  `NO_SUBSCRIBERS` and `PARTIAL`, which `PublishResult::ok()` counts as success. They
+  now return the status and raise only for the others; `publish_loan()` consumes the
+  loan either way.
+- The C API and Python tests left their regions in `/dev/shm` after every run. They
+  now remove them, through the new `shm_pubsub_destroy()` C function and
+  `shm_pubsub.destroy()` Python function.
+- `shmtop` showed the `leave` and `requeue` operations as `?` and printed `#16777215`
+  for operations without a block. `Snapshot::groups[i]` is group `i + 1`, which was
+  undocumented; `Snapshot::group(id)` now looks a group up by id.
+- Documentation: the README claimed 13 crash points (there are 36, including the
+  group-incarnation points), `lifecycle.md`
+  gave layout version 5 and a `live=no` column `shmtop` never prints, and described
+  when `collect_garbage()` runs `recover()` wrongly. The fault matrix now lists the
+  two duplicate-drop crash points.
 
 ### Changed
 

@@ -37,6 +37,9 @@ int shm_pubsub_topic_open(const char* name, shm_pubsub_topic** out);
 /* Drops the caller's handle. Endpoints keep the topic mapped until they are
    destroyed; loan pointers stay valid as long as their endpoint does. */
 void shm_pubsub_topic_close(shm_pubsub_topic* topic);
+/* Unlinks the named region, like Topic<>::destroy; mappings stay valid until closed.
+   SHM_PUBSUB_INVALID_ARGUMENT if name is NULL or nothing was removed. */
+int shm_pubsub_destroy(const char* name);
 int shm_pubsub_collect_garbage(shm_pubsub_topic* topic);
 int shm_pubsub_recover(shm_pubsub_topic* topic);
 unsigned shm_pubsub_free_blocks(shm_pubsub_topic* topic);

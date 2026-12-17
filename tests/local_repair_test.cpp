@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -157,6 +158,92 @@ void self_heal_exhausted_large_pool() {
   CHECK(free_blocks(topic) == LargeTopic::kBlockCount);
   shm_pubsub::RecoveryReport report;
   CHECK(topic.collect_garbage(&report) == 0 && !report.full_repair);
+}
+
+// A full queue just ran a light heal, which found nothing and used up the
+// interval. A loan that then finds the pool empty must still repair it.
+void self_heal_loan_after_light_heal() {
+  ScopedName name("self_heal_after_light");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal_interval = std::chrono::seconds(10);
+  LargeTopic topic(o);
+  LargeTopic::Subscriber sub(topic);
+  LargeTopic::Publisher pub(topic);
+  for (uint32_t i = 0; i < LargeTopic::kQueueCapacity; ++i) {
+    CHECK(pub.publish_copy("x", 1).delivered == 1);
+  }
+  CHECK(pub.publish_copy("y", 1).status == Status::kQueueFull);
+  CHECK(killed_at("loan.after_pop:1", leak_large_loan, o));
+  CHECK(topic.snapshot().large_free_blocks == 0);
+  LargeTopic::WriteLoan loan;
+  CHECK(pub.loan(LargeTopic::kMaxPayload + 1, loan) == Status::kOk);
+  loan.reset();
+  LargeTopic::ReadLoan r;
+  while (sub.take(r) == Status::kOk) r.reset();
+  CHECK(topic.snapshot().large_free_blocks == 1);
+  CHECK(free_blocks(topic) == LargeTopic::kBlockCount);
+}
+
+struct TwoLargeBlocks : SmallConfig {
+  static constexpr uint32_t kLargeBlockCount = 2;
+  static constexpr uint32_t kLargeBlockSize = 16384;
+};
+using TwoLargeTopic = shm_pubsub::Topic<TwoLargeBlocks>;
+
+// One loan recorded in the dead slot's table, one orphan.
+void leak_two_large_loans(const shm_pubsub::Options& o) {
+  TwoLargeTopic topic(o);
+  TwoLargeTopic::Publisher pub(topic);
+  TwoLargeTopic::WriteLoan a, b;
+  CHECK(pub.loan(TwoLargeTopic::kMaxPayload + 1, a) == Status::kOk);
+  CHECK(pub.loan(TwoLargeTopic::kMaxPayload + 1, b) == Status::kOk);
+}
+
+TwoLargeTopic::Publisher* g_second_loaner = nullptr;
+std::atomic<int> g_second_status{-1};
+std::atomic<bool> g_second_started{false};
+std::thread g_second_thread;
+
+// Runs on the healing thread before the dead slot's loans are released: a
+// second thread's loan meets the heal in progress.
+void loan_while_healing(const char* name) {
+  if (std::strcmp(name, "reclaim.after_resolve") != 0 || g_second_started.exchange(true)) return;
+  g_second_thread = std::thread([] {
+    TwoLargeTopic::WriteLoan loan;
+    g_second_status = static_cast<int>(g_second_loaner->loan(TwoLargeTopic::kMaxPayload + 1, loan));
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  while (g_second_status.load() < 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+void self_heal_loan_during_concurrent_heal() {
+  ScopedName name("self_heal_concurrent");
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal_interval = std::chrono::seconds(10);
+  TwoLargeTopic topic(o);
+  TwoLargeTopic::Publisher first(topic);
+  TwoLargeTopic::Publisher second(topic);
+  CHECK(killed_at("loan.after_pop:2", leak_two_large_loans, o));
+  CHECK(topic.snapshot().large_free_blocks == 0);
+  g_second_loaner = &second;
+  shm_pubsub::detail::fault_hook() = loan_while_healing;
+  Status status;
+  {
+    TwoLargeTopic::WriteLoan loan;
+    status = first.loan(TwoLargeTopic::kMaxPayload + 1, loan);
+  }
+  if (g_second_thread.joinable()) g_second_thread.join();
+  shm_pubsub::detail::fault_hook() = nullptr;
+  CHECK(g_second_started.load());
+  CHECK(status == Status::kOk);
+  CHECK(static_cast<Status>(g_second_status.load()) == Status::kOk);
+  CHECK(topic.snapshot().large_free_blocks == 2);
+  std::printf("self-heal, concurrent loans: first=%s second=%s\n", shm_pubsub::to_string(status),
+              shm_pubsub::to_string(static_cast<Status>(g_second_status.load())));
 }
 
 // After the victim died: collect_garbage(), then a healthy publisher must
@@ -376,5 +463,7 @@ int main() {
   interrupted_reclaim("reclaim.before_free:1", 1);
   interrupted_reclaim("reclaim.after_free:1", 0);
   self_heal_exhausted_large_pool();
+  self_heal_loan_after_light_heal();
+  self_heal_loan_during_concurrent_heal();
   return finish("local_repair_test");
 }

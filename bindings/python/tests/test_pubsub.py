@@ -1,10 +1,30 @@
 import gc
+import glob
 import multiprocessing as mp
 import os
 import subprocess
 import sys
 
+import pytest
+
 import shm_pubsub
+
+_NAMES = []
+
+
+def _name(tag):
+    name = "/shm_pubsub_py_%s_%d" % (tag, os.getpid())
+    shm_pubsub.destroy(name)
+    _NAMES.append(name)
+    return name
+
+
+@pytest.fixture(autouse=True)
+def _remove_regions():
+    yield
+    while _NAMES:
+        shm_pubsub.destroy(_NAMES.pop())
+    assert glob.glob("/dev/shm/shm_pubsub_py_*_%d" % os.getpid()) == []
 
 
 def _child(name, ready):
@@ -19,7 +39,7 @@ def _child(name, ready):
 
 
 def test_loan_and_copy():
-    name = "/shm_pubsub_py_%d" % os.getpid()
+    name = _name("basic")
     topic = shm_pubsub.Topic(name)
     pub = topic.publisher()
     sub = topic.subscriber()
@@ -37,7 +57,7 @@ def test_loan_and_copy():
 
 
 def test_loan_is_bounded_and_received_loans_are_read_only():
-    name = "/shm_pubsub_py_ro_%d" % os.getpid()
+    name = _name("ro")
     topic = shm_pubsub.Topic(name)
     pub = topic.publisher()
     first = topic.subscriber()
@@ -82,7 +102,7 @@ def _view_from_dropped_topic(name):
 
 
 def test_view_keeps_topic_mapped():
-    view = _view_from_dropped_topic("/shm_pubsub_py_keep_%d" % os.getpid())
+    view = _view_from_dropped_topic(_name("keep"))
     gc.collect()
     assert bytes(view) == b"keep"
 
@@ -115,7 +135,7 @@ print("ok")
 
 def test_explicit_close_keeps_native_topic_for_dependents():
     # In a child, so a use after unmap fails the test instead of the run.
-    name = "/shm_pubsub_py_close_%d" % os.getpid()
+    name = _name("close")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
     done = subprocess.run(
         [sys.executable, "-c", _CLOSE_WITH_LIVE_DEPENDENTS, name],
@@ -129,7 +149,7 @@ def test_explicit_close_keeps_native_topic_for_dependents():
 
 
 def test_published_and_released_loans_are_invalid():
-    name = "/shm_pubsub_py_inval_%d" % os.getpid()
+    name = _name("inval")
     topic = shm_pubsub.Topic(name)
     pub = topic.publisher()
     sub = topic.subscriber()
@@ -153,8 +173,41 @@ def test_published_and_released_loans_are_invalid():
     assert topic.free_blocks() == 256
 
 
+def test_publish_statuses_match_publish_result_ok():
+    name = _name("status")
+    topic = shm_pubsub.Topic(name)
+    pub = topic.publisher()
+    assert pub.publish(b"nobody") == shm_pubsub.NO_SUBSCRIBERS
+    view, ident = pub.loan(1)
+    view[:] = b"n"
+    assert pub.publish_loan(ident) == shm_pubsub.NO_SUBSCRIBERS
+    try:
+        bytes(view)
+        raise AssertionError("loan published to nobody still usable")
+    except ValueError:
+        pass
+    full = topic.subscriber()
+    for _ in range(8):  # DefaultConfig::kQueueCapacity
+        assert pub.publish(b"f") == shm_pubsub.OK
+    other = topic.subscriber()
+    assert pub.publish(b"p") == shm_pubsub.PARTIAL
+    view, ident = pub.loan(1)
+    view[:] = b"q"
+    assert pub.publish_loan(ident) == shm_pubsub.PARTIAL
+    assert other.receive() == b"p" and other.receive() == b"q"
+    other.close()
+    try:
+        pub.publish(b"x")
+        raise AssertionError("publish into a full queue did not raise")
+    except shm_pubsub.Error as e:
+        assert e.status == shm_pubsub.QUEUE_FULL
+    while full.receive() is not None:
+        pass
+    assert topic.free_blocks() == 256
+
+
 def test_multiprocess():
-    name = "/shm_pubsub_py_mp_%d" % os.getpid()
+    name = _name("mp")
     topic = shm_pubsub.Topic(name)
     ready = mp.Event()
     child = mp.Process(target=_child, args=(name, ready))

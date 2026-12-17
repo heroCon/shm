@@ -59,6 +59,13 @@ enum Op : uint32_t {
   kOpLeave,
   kOpRequeue,
 };
+// Diagnostic names for SlotInfo::op, indexed by Op.
+inline const char* op_name(uint32_t op) {
+  static const char* const names[] = {"-",       "loan",    "publish", "take",
+                                      "release", "reclaim", "leave",   "requeue"};
+  static_assert(sizeof(names) / sizeof(names[0]) == kOpRequeue + 1, "one name per Op");
+  return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
+}
 constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
 

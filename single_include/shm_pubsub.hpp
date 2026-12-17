@@ -527,6 +527,13 @@ enum Op : uint32_t {
   kOpLeave,
   kOpRequeue,
 };
+// Diagnostic names for SlotInfo::op, indexed by Op.
+inline const char* op_name(uint32_t op) {
+  static const char* const names[] = {"-",       "loan",    "publish", "take",
+                                      "release", "reclaim", "leave",   "requeue"};
+  static_assert(sizeof(names) / sizeof(names[0]) == kOpRequeue + 1, "one name per Op");
+  return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
+}
 constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
 
@@ -1330,7 +1337,8 @@ class Topic {
       uint32_t id;
       if (!try_loan(size, id)) {
         if (topic_->options_.self_heal) {
-          if (!topic_->heal(true) || !try_loan(size, id)) return Status::kPoolExhausted;
+          topic_->heal_pool();
+          if (!try_loan(size, id)) return Status::kPoolExhausted;
         } else {
           topic_->collect_garbage();
           if (!try_loan(size, id)) {
@@ -1912,8 +1920,9 @@ class Topic {
     }
 
     // Takes up to `count` messages (bounded by the loan limit) into empty
-    // loans and returns how many were taken.
+    // loans and returns how many were taken; 0 for a null `out`.
     size_t take(ReadLoan* out, size_t count) {
+      if (!out) return 0;
       size_t n = 0;
       while (n < count && take(out[n]) == Status::kOk) ++n;
       return n;
@@ -2120,7 +2129,13 @@ class Topic {
     // Messages dropped because the incarnation they were queued for ended.
     uint64_t discarded;
   };
+  // slots[i] describes slot i (Publisher::slot(), Subscriber::slot()). groups
+  // holds groups 1..kMaxGroups, so groups[i] is group i + 1; group(id) looks
+  // one up by id.
   struct Snapshot {
+    const GroupInfo* group(uint32_t id) const {
+      return id >= 1 && id <= groups.size() ? &groups[id - 1] : nullptr;
+    }
     uint32_t layout_version = 0;
     uint64_t config_hash = 0;
     uint32_t block_count = 0;
@@ -2350,6 +2365,7 @@ class Topic {
   static constexpr uint64_t kReclaimWaitNs = 100000000;
   // Data-path healing must not hold up the caller for long.
   static constexpr uint64_t kHealWaitNs = 1000000;
+  static constexpr uint32_t kPoolHealAttempts = 3;
 
   uint64_t heal_interval_ns() const {
     const auto us = options_.self_heal_interval.count();
@@ -2373,6 +2389,26 @@ class Topic {
     collect_locked(kHealWaitNs, &report);
     if (full && !report.full_repair) recover_locked(nullptr, kHealWaitNs);
     return true;
+  }
+
+  // An empty pool is a stronger symptom than a full or stalled queue, so a
+  // loan's heal has its own rate limit that light heals cannot use up, waits
+  // for a heal running on another thread of this process instead of skipping
+  // it, and retries a full repair that found an endpoint mid-operation.
+  void heal_pool() {
+    const uint64_t now = detail::monotonic_ns();
+    uint64_t next = next_pool_heal_ns_.load(std::memory_order_relaxed);
+    const bool due = now >= next && next_pool_heal_ns_.compare_exchange_strong(
+                                        next, now + heal_interval_ns(), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!due) return;
+    RecoveryReport report;
+    collect_locked(kHealWaitNs, &report);
+    Status status =
+        report.full_repair ? report.full_repair_status : recover_locked(nullptr, kHealWaitNs);
+    for (uint32_t k = 1; status == Status::kBusy && k < kPoolHealAttempts; ++k) {
+      status = recover_locked(nullptr, kHealWaitNs);
+    }
   }
 
   size_t collect_locked(uint64_t wait_ns, RecoveryReport* report) {
@@ -3566,6 +3602,7 @@ class Topic {
 
   Options options_;
   std::atomic<uint64_t> next_heal_ns_{0};
+  std::atomic<uint64_t> next_pool_heal_ns_{0};
   int fd_ = -1;
   Region* region_ = nullptr;
   char* blocks_ = nullptr;
