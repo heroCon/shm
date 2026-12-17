@@ -7,6 +7,12 @@ share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- `single_include/shm_pubsub.hpp` and `shm_pubsub/io_uring.hpp` failed to compile with
+  UAPI headers older than Linux 6.7, such as Ubuntu 22.04's, which lack
+  `IORING_OP_FUTEX_WAIT`, `FUTEX2_SIZE_U32` and the SQE's `futex_flags` and `addr3`.
+  `SHM_PUBSUB_HAS_IO_URING_FUTEX` now detects them; without them `prepare_futex_wait` is
+  compiled out and `<linux/io_uring.h>` is not included, so a later `<sys/mount.h>` still
+  compiles with glibc 2.35. Define the macro to 0 to opt out on newer systems.
 - Group membership could drift permanently when a member was killed between the two
   steps of joining or leaving (measured: in 1500 kill rounds the count ended wrong in
   730), silently misrouting publishes to a memberless group or skipping a group with a
