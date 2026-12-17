@@ -1,6 +1,7 @@
 // Delivery and recovery regressions: a full at-least-once queue must not drop a
 // message a dead member still holds, including when collect_garbage() falls
 // through to recover(). Built with SHM_PUBSUB_FAULT_INJECTION.
+#include <dirent.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -235,9 +236,44 @@ void broadcast_recreate(bool recreate, const char* tag) {
   (void)current;
 }
 
+// Whether `pid` still has a descriptor on a shared-memory object. kUnknown
+// means /proc could not be read completely, which happens while exec is
+// rebuilding the descriptor table.
+enum class ShmFds { kAbsent, kPresent, kUnknown };
+
+ShmFds shm_fds(pid_t pid) {
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/%d/fd", static_cast<int>(pid));
+  DIR* dir = opendir(path);
+  if (dir == nullptr) return ShmFds::kUnknown;
+  bool shm = false;
+  bool unknown = false;
+  int seen = 0;
+  while (const dirent* ent = readdir(dir)) {
+    if (ent->d_name[0] == '.') continue;
+    ++seen;
+    char link[384];
+    std::snprintf(link, sizeof(link), "%s/%s", path, ent->d_name);
+    char target[256];
+    const ssize_t n = readlink(link, target, sizeof(target) - 1);
+    if (n < 0) {
+      unknown = true;
+      continue;
+    }
+    target[n] = '\0';
+    if (std::strstr(target, "/dev/shm/") != nullptr) shm = true;
+  }
+  closedir(dir);
+  if (shm) return ShmFds::kPresent;
+  if (unknown || seen == 0) return ShmFds::kUnknown;
+  return ShmFds::kAbsent;
+}
+
 // The fallback descriptor is the one taken when the name no longer refers to
 // the mapped object. It must be close-on-exec: after exec the sleeper must
-// not still hold the slot lock.
+// not still hold the slot lock. `/proc/<pid>/comm` can already say "sleep"
+// while exec is still closing those descriptors, so wait until none of them
+// still names the object.
 void broadcast_cloexec() {
   ScopedName name("broadcast_cloexec");
   shm_pubsub::Options o;
@@ -293,16 +329,27 @@ void broadcast_cloexec() {
     std::fclose(f);
     usleep(1000);
   }
-  const size_t reclaimed = execed ? attached.collect_garbage() : 0;
+  bool dropped = false;
+  for (int i = 0; i < 2000 && execed; ++i) {
+    const ShmFds held = shm_fds(pid);
+    if (held == ShmFds::kAbsent) {
+      dropped = true;
+      break;
+    }
+    if (held == ShmFds::kUnknown && kill(pid, 0) != 0) break;
+    usleep(1000);
+  }
+  const size_t reclaimed = dropped ? attached.collect_garbage() : 0;
   kill(pid, SIGKILL);
   int status = 0;
   waitpid(pid, &status, 0);
   CHECK(ready == 1);
   CHECK(execed);
+  CHECK(dropped);
   CHECK(reclaimed >= 1);
-  if (ready != 1 || !execed || reclaimed < 1) {
-    std::fprintf(stderr, "broadcast cloexec ready=%d execed=%d reclaimed=%zu\n", ready, execed,
-                 reclaimed);
+  if (ready != 1 || !execed || !dropped || reclaimed < 1) {
+    std::fprintf(stderr, "broadcast cloexec ready=%d execed=%d dropped=%d reclaimed=%zu\n", ready,
+                 execed, dropped, reclaimed);
   }
   (void)current;
 }
