@@ -2,12 +2,15 @@
 // message a dead member still holds, including when collect_garbage() falls
 // through to recover(). Built with SHM_PUBSUB_FAULT_INJECTION.
 #include <dirent.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -236,44 +239,42 @@ void broadcast_recreate(bool recreate, const char* tag) {
   (void)current;
 }
 
-// Whether `pid` still has a descriptor on a shared-memory object. kUnknown
-// means /proc could not be read completely, which happens while exec is
-// rebuilding the descriptor table.
-enum class ShmFds { kAbsent, kPresent, kUnknown };
-
-ShmFds shm_fds(pid_t pid) {
-  char path[64];
-  std::snprintf(path, sizeof(path), "/proc/%d/fd", static_cast<int>(pid));
-  DIR* dir = opendir(path);
-  if (dir == nullptr) return ShmFds::kUnknown;
-  bool shm = false;
-  bool unknown = false;
+// Every descriptor on the shared-memory filesystem has close-on-exec. The
+// count of those descriptors is written to `count` when it is not null.
+bool shm_fds_are_cloexec(const char* name, int* count) {
+  const int probe = shm_open(name, O_RDWR, 0);
+  if (probe < 0) return false;
+  struct stat shm {};
+  if (fstat(probe, &shm) != 0) {
+    close(probe);
+    return false;
+  }
+  close(probe);
+  DIR* dir = opendir("/proc/self/fd");
+  if (dir == nullptr) return false;
+  const int self = dirfd(dir);
   int seen = 0;
+  bool ok = true;
   while (const dirent* ent = readdir(dir)) {
     if (ent->d_name[0] == '.') continue;
+    char* end = nullptr;
+    const long fd = std::strtol(ent->d_name, &end, 10);
+    if (end == ent->d_name || fd < 0 || fd == self) continue;
+    struct stat st {};
+    if (fstat(static_cast<int>(fd), &st) != 0) continue;
+    if (st.st_dev != shm.st_dev) continue;
     ++seen;
-    char link[384];
-    std::snprintf(link, sizeof(link), "%s/%s", path, ent->d_name);
-    char target[256];
-    const ssize_t n = readlink(link, target, sizeof(target) - 1);
-    if (n < 0) {
-      unknown = true;
-      continue;
-    }
-    target[n] = '\0';
-    if (std::strstr(target, "/dev/shm/") != nullptr) shm = true;
+    const int flags = fcntl(static_cast<int>(fd), F_GETFD);
+    if (flags < 0 || (flags & FD_CLOEXEC) == 0) ok = false;
   }
   closedir(dir);
-  if (shm) return ShmFds::kPresent;
-  if (unknown || seen == 0) return ShmFds::kUnknown;
-  return ShmFds::kAbsent;
+  if (count) *count = seen;
+  return ok && seen > 0;
 }
 
 // The fallback descriptor is the one taken when the name no longer refers to
-// the mapped object. It must be close-on-exec: after exec the sleeper must
-// not still hold the slot lock. `/proc/<pid>/comm` can already say "sleep"
-// while exec is still closing those descriptors, so wait until none of them
-// still names the object.
+// the mapped object. It must be close-on-exec, so after exec the sleeper does
+// not still hold the slot lock.
 void broadcast_cloexec() {
   ScopedName name("broadcast_cloexec");
   shm_pubsub::Options o;
@@ -289,67 +290,94 @@ void broadcast_cloexec() {
   current_options.unlink_on_destroy = true;
   Topic current(current_options);
 
-  int fds[2];
-  require_exit(pipe(fds) == 0);
+  int up[2];
+  int down[2];
+  require_exit(pipe(up) == 0 && pipe(down) == 0);
+  require_exit(fcntl(up[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(up[1], F_SETFD, FD_CLOEXEC) == 0 &&
+               fcntl(down[0], F_SETFD, FD_CLOEXEC) == 0 &&
+               fcntl(down[1], F_SETFD, FD_CLOEXEC) == 0);
   const pid_t pid = fork();
   require_exit(pid >= 0);
   if (pid == 0) {
-    close(fds[0]);
+    close(up[0]);
+    close(down[1]);
     try {
       Topic::Subscriber sub(attached);
-      const char ready = 1;
-      if (write(fds[1], &ready, 1) == 1) {
-        execl("/bin/sleep", "sleep", "30", static_cast<char*>(nullptr));
+      int count = 0;
+      const char report[2] = {
+          static_cast<char>(shm_fds_are_cloexec(name.name.c_str(), &count) ? 1 : 0),
+          static_cast<char>(count)};
+      if (write(up[1], report, 2) == 2) {
+        char go = 0;
+        if (read(down[0], &go, 1) == 1) {
+          execl("/bin/sleep", "sleep", "30", static_cast<char*>(nullptr));
+        }
       }
     } catch (...) {
     }
     _exit(127);
   }
-  close(fds[1]);
+  close(up[1]);
+  close(down[0]);
+  char report[2] = {};
   pollfd pfd{};
-  pfd.fd = fds[0];
+  pfd.fd = up[0];
   pfd.events = POLLIN;
-  char ready = 0;
   if (poll(&pfd, 1, 2000) == 1) {
-    if (read(fds[0], &ready, 1) != 1) ready = 0;
+    if (read(up[0], report, 2) != 2) report[0] = report[1] = 0;
   }
-  close(fds[0]);
+  close(up[0]);
+  bool live = false;
+  if (report[0]) {
+    const auto snap = attached.snapshot();
+    for (const auto& slot : snap.slots) live = live || slot.live;
+  }
+  const char go = 1;
+  const auto previous_pipe = signal(SIGPIPE, SIG_IGN);
+  const ssize_t wrote = write(down[1], &go, 1);
+  signal(SIGPIPE, previous_pipe);
+  close(down[1]);
+  (void)wrote;
   bool execed = false;
-  for (int i = 0; i < 2000 && ready; ++i) {
+  for (int i = 0; i < 2000 && report[0]; ++i) {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d/comm", static_cast<int>(pid));
     FILE* f = std::fopen(path, "r");
     if (!f) break;
     char comm[32] = {};
-    if (std::fgets(comm, sizeof(comm), f) != nullptr && std::strncmp(comm, "sleep", 5) == 0) {
-      execed = true;
-      std::fclose(f);
-      break;
-    }
+    const bool sleep =
+        std::fgets(comm, sizeof(comm), f) != nullptr && std::strncmp(comm, "sleep", 5) == 0;
     std::fclose(f);
-    usleep(1000);
-  }
-  bool dropped = false;
-  for (int i = 0; i < 2000 && execed; ++i) {
-    const ShmFds held = shm_fds(pid);
-    if (held == ShmFds::kAbsent) {
-      dropped = true;
+    if (sleep) {
+      execed = true;
       break;
     }
-    if (held == ShmFds::kUnknown && kill(pid, 0) != 0) break;
     usleep(1000);
   }
-  const size_t reclaimed = dropped ? attached.collect_garbage() : 0;
+  // The lock release can lag the moment `comm` changes. Retry briefly; a
+  // descriptor that survived exec keeps the slot for the whole sleep.
+  size_t reclaimed = 0;
+  for (int i = 0; i < 100 && execed && reclaimed == 0; ++i) {
+    reclaimed = attached.collect_garbage();
+    if (reclaimed == 0) usleep(5000);
+  }
   kill(pid, SIGKILL);
   int status = 0;
   waitpid(pid, &status, 0);
-  CHECK(ready == 1);
+  CHECK(report[0] == 1);
+  CHECK(report[1] > 0);
+  CHECK(live);
   CHECK(execed);
-  CHECK(dropped);
   CHECK(reclaimed >= 1);
-  if (ready != 1 || !execed || !dropped || reclaimed < 1) {
-    std::fprintf(stderr, "broadcast cloexec ready=%d execed=%d dropped=%d reclaimed=%zu\n", ready,
-                 execed, dropped, reclaimed);
+  if (report[0] != 1 || report[1] <= 0 || !live || !execed || reclaimed < 1) {
+    std::fprintf(stderr, "broadcast cloexec flag=%d shm_fds=%d live=%d execed=%d reclaimed=%zu\n",
+                 report[0], report[1], live, execed, reclaimed);
+    const auto snap = attached.snapshot();
+    for (const auto& slot : snap.slots) {
+      if (slot.state == 0 && !slot.live) continue;
+      std::fprintf(stderr, "  slot %u state=%u live=%d pid=%u\n", slot.index, slot.state, slot.live,
+                   slot.pid);
+    }
   }
   (void)current;
 }
