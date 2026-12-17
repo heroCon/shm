@@ -2,11 +2,17 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 7); 0.3 and 0.4 processes cannot
+This release changes the shared-memory layout (layout 8); 0.3 and 0.4 processes cannot
 share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- A non-durable group's last member could hand its loan to the next incarnation,
+  either by `requeue()` after `unsubscribe()` or by dying so that
+  `collect_garbage()` redelivered it. The loan did not remember which
+  incarnation took it. Each loan now stores that epoch (layout 8); an old
+  non-durable loan is discarded and counted, and a durable loan is still
+  delivered. Layout 7 regions are rejected.
 - Resolving a claimed cell treated any dead holder of the block as proof that
   this claim had been converted. A sibling group holding the same block made
   the other group's copy disappear: the cell was released, the queue reference

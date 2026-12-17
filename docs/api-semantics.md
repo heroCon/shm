@@ -29,7 +29,7 @@ bounded, the budget means the pool cannot run dry no matter how slowly subscribe
 `kPoolExhausted` therefore indicates leaked blocks, which `loan()` tries to recover
 before it reports the status.
 
-The region header stores a hash of the configuration and the layout version (7). An
+The region header stores a hash of the configuration and the layout version (8). An
 attach with a different `Config` or layout throws `std::runtime_error`.
 
 ## Publishing
@@ -79,6 +79,11 @@ missed messages, through a full queue, `kDropOldest`, or a group sibling taking 
   on redelivery and counts it in `GroupInfo::dead_lettered`. `ReadLoan::delivery_count()`
   is 1 the first time and higher after a redelivery. `ReadLoan::requeue()` hands a
   group message back; `kQueueFull` keeps the loan, `kDeadLettered` consumes it.
+  The loan records the incarnation that took it. `requeue()` of a non-durable
+  loan from an incarnation that has ended discards it (`GroupInfo::discarded`)
+  instead of delivering it to the next incarnation, including when the holder
+  has already exited and `collect_garbage()` is the one returning the loan.
+  A durable loan is still queued.
 
 A group's policy is fixed by its first member for the lifetime of the region. A later
 member whose options differ is rejected with `std::invalid_argument`, instead of

@@ -17,7 +17,7 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
               "shm_pubsub requires always-lock-free 32- and 64-bit atomics");
 
 constexpr uint64_t kMagic = 0x53484d5055425355ULL;
-constexpr uint32_t kLayoutVersion = 7;
+constexpr uint32_t kLayoutVersion = 8;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -68,6 +68,15 @@ inline const char* op_name(uint32_t op) {
 }
 constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
+
+// One row of a slot's loan table. `epoch` is stored before `cell` is
+// published with release, so an acquire load of a non-empty cell observes
+// the incarnation that took the message. Publisher loans store epoch 0.
+struct LoanEntry {
+  std::atomic<uint64_t> epoch;
+  std::atomic<uint32_t> cell;
+  uint32_t reserved;
+};
 
 // Queue cells and loan-table entries hold a block id in the low 24 bits and,
 // in group queues, how often the message was delivered before in the top 8.
@@ -130,7 +139,7 @@ struct alignas(64) Slot {
   std::atomic<uint64_t> pinned;  // publisher slots: subscriber slots being delivered to
   // The dead owner's activity word, saved before reclamation overwrites it.
   std::atomic<uint64_t> last_activity;
-  std::atomic<uint32_t> held[kLoanEntries];
+  LoanEntry held[kLoanEntries];
   SlotStats stats;
   MpmcQueue<kQueueCapacity> queue;
 
@@ -140,7 +149,10 @@ struct alignas(64) Slot {
     next_sequence.store(0, std::memory_order_relaxed);
     pinned.store(0, std::memory_order_relaxed);
     last_activity.store(0, std::memory_order_relaxed);
-    for (uint32_t k = 0; k < kLoanEntries; ++k) held[k].store(kNoEntry, std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kLoanEntries; ++k) {
+      held[k].epoch.store(0, std::memory_order_relaxed);
+      held[k].cell.store(kNoEntry, std::memory_order_relaxed);
+    }
     pid.store(0, std::memory_order_relaxed);
     group.store(0, std::memory_order_relaxed);
     overflow.store(0, std::memory_order_relaxed);

@@ -203,6 +203,63 @@ void held_full_gc_repair() {
   }
 }
 
+// The only member of a group takes A and leaves. A new member of the next
+// incarnation must not see A unless the group is durable. `after_death`
+// unsubscribes and is then killed, so collect_garbage() is what returns the
+// loan; otherwise requeue() runs in the same process after the new member
+// has joined.
+void stale_loan(bool after_death, bool durable, const char* tag) {
+  ScopedName name(tag);
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.unlink_on_destroy = false;
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  const SubscriberOptions w = group_options(durable);
+  std::string got;
+  if (after_death) {
+    const pid_t child = fork();
+    require_exit(child >= 0);
+    if (child == 0) {
+      Topic other(o);
+      Topic::Subscriber old(other, w);
+      Topic::Publisher sender(other);
+      Topic::ReadLoan loan;
+      send(sender, 'A');
+      if (old.take(loan) != Status::kOk) _exit(2);
+      old.unsubscribe();
+      kill(getpid(), SIGKILL);
+      _exit(3);
+    }
+    wait_kill(child);
+    topic.collect_garbage();
+    Topic::Subscriber next(topic, w);
+    got = read_all(next);
+  } else {
+    Topic::Subscriber old(topic, w);
+    Topic::ReadLoan loan;
+    send(pub, 'A');
+    CHECK(old.take(loan) == Status::kOk);
+    old.unsubscribe();
+    Topic::Subscriber next(topic, w);
+    CHECK(loan.requeue() == Status::kOk);
+    got = read_all(next);
+  }
+  if (durable) {
+    CHECK(got == "A");
+  } else {
+    CHECK(got.empty());
+    const auto* g = topic.snapshot().group(1);
+    CHECK(g != nullptr && g->discarded >= 1);
+  }
+  topic.collect_garbage();
+  CHECK(topic.recover() == Status::kOk);
+  CHECK(topic.snapshot().free_blocks == Topic::kBlockCount);
+  if ((durable && got != "A") || (!durable && !got.empty())) {
+    std::fprintf(stderr, "stale death=%d durable=%d got=[%s]\n", after_death, durable, got.c_str());
+  }
+}
+
 // One process, two groups, one block. `holder_is_second` makes group 2 finish
 // its take and group 1 die at the claim; otherwise group 1 dies at the first
 // claim. `second_slot_first` acquires the group 2 endpoint before group 1 so
@@ -321,5 +378,9 @@ int main() {
   two_groups(true, true, "two_groups_sibling_slots");
   two_groups_swapped_exit(false, "two_groups_swap_exit");
   two_groups_swapped_exit(true, "two_groups_swap_both");
+  stale_loan(false, false, "stale_requeue");
+  stale_loan(false, true, "stale_requeue_durable");
+  stale_loan(true, false, "stale_gc");
+  stale_loan(true, true, "stale_gc_durable");
   return finish("delivery_regression_test");
 }
