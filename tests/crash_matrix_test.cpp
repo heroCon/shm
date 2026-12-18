@@ -27,6 +27,7 @@ static void drain(Topic::Subscriber& sub) {
 static void crash_reserve(const shm_pubsub::Options& o);
 static void crash_claim(const shm_pubsub::Options& o);
 static void crash_hold(const shm_pubsub::Options& o);
+static void crash_claimed_alo(const shm_pubsub::Options& o, int ready_fd);
 
 // Exercises every point: loans, fan-out to private and group queues, drops
 // under kDropOldest, takes, releases and the reclamation of a dead reader.
@@ -73,7 +74,9 @@ static void crash_hold(const shm_pubsub::Options& o);
 
   // Points the loop above never reaches. Five of each, so hit counts 1, 2, 3
   // and 5 all land. Children override SHM_PUBSUB_CRASH_AT; this process keeps
-  // its own, so a repair point fires here.
+  // its own, so a repair point fires here. The at-least-once claim dies
+  // before convert, so the following collection parks that cell
+  // (repair.after_park) and then closes the group (group.before_reconcile).
   for (int n = 0; n < 5; ++n) {
     Topic::Subscriber temp(topic);
   }
@@ -93,6 +96,25 @@ static void crash_hold(const shm_pubsub::Options& o);
     topic.collect_garbage();
     child("take.after_claim:1", crash_claim);
     topic.collect_garbage();
+    // The publisher stays in this process. Reclaiming the dead member is what
+    // parks the claim; a dead publisher would redeliver the cell first.
+    {
+      int ready[2];
+      if (pipe(ready) != 0) _exit(14);
+      const pid_t pid = fork();
+      if (pid == 0) {
+        close(ready[0]);
+        setenv("SHM_PUBSUB_CRASH_AT", "take.after_claim:1", 1);
+        crash_claimed_alo(o, ready[1]);
+      }
+      close(ready[1]);
+      char joined = 0;
+      if (read(ready[0], &joined, 1) != 1) _exit(15);
+      close(ready[0]);
+      pub.publish_copy("p", 1);
+      waitpid(pid, nullptr, 0);
+      topic.collect_garbage();
+    }
     child("take.after_convert:1", crash_hold);
     topic.collect_garbage();
   }
@@ -129,6 +151,25 @@ static void crash_hold(const shm_pubsub::Options& o) {
   Topic::Publisher pub(topic);
   for (;;) {
     pub.publish_copy("a", 1);
+    Topic::ReadLoan loan;
+    sub.take(loan);
+  }
+}
+
+// Joins an at-least-once group, signals on ready_fd, then dies at the first
+// claim. The parent publishes after the signal and reclaims this member, which
+// parks the cell (repair.after_park) and then closes the group
+// (group.before_reconcile).
+static void crash_claimed_alo(const shm_pubsub::Options& o, int ready_fd) {
+  Topic topic(o);
+  SubscriberOptions alo;
+  alo.group = 2;
+  alo.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+  Topic::Subscriber sub(topic, alo);
+  const char joined = 1;
+  if (write(ready_fd, &joined, 1) != 1) _exit(16);
+  close(ready_fd);
+  for (;;) {
     Topic::ReadLoan loan;
     sub.take(loan);
   }

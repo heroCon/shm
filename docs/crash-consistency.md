@@ -146,11 +146,13 @@ later `recover()` to find nothing left to repair.
 | `subscribe.after_join` | Joined a group, subscribed flag not yet stored | slot reclaim | 1 2 3 5 + gc |
 | `unsubscribe.before_leave` | Unsubscribed flag stored, membership bit still set | slot reclaim | 1 2 3 5 + gc |
 | `repair.before_tombstone` | A hole was observed, the tombstone not yet stored | next local repair | 1 2 3 5 + gc |
+| `repair.after_park` | An at-least-once claim is parked on the dead member, the cell not yet released | next reclaim releases the cell and keeps the reference | 1 2 3 5 + gc |
 | `repair.before_cell_release` | A claimed cell was observed, not yet released | next local repair | 1 2 3 5 + gc |
 | `redeliver.after_enqueue` | A redelivered reference is queued, the holder bit remains | next reclaim (duplicates, then converges) | 1 2 3 5 + gc |
 | `redeliver.after_convert` | Same window, immediately before the holder bit is dropped | next reclaim | 1 2 3 5 + gc |
 | `recount.before_cas` | A recounted word was not yet installed | next recount or `recover()` | 1 2 3 5 + gc |
 | `group.drain_after_release` | A drained cell was released, its reference not dropped | recompute | 1 2 3 5 + gc |
+| `group.before_reconcile` | The group is closing and the incarnation counter has not caught up to the new tag | the next `finish_close` | 1 2 3 5 + gc |
 | `group.after_recheck` | Cell reserved after the incarnation recheck, not yet committed | tombstone fill, recompute | 1 2 3 5 + gc |
 
 The generic victim cannot reach two more crash points, so dedicated cases in the same
@@ -166,9 +168,9 @@ killing it, and uses the hook-only point `repair.waiting_for_writers` to resume 
 a reclaimer waits for its take to end. `group_epoch_test` kills at the incarnation
 points the generic victim does not reach: `queue.before_reserve`, `group.after_close`,
 `group.before_reopen`, `drop_oldest.before_claim`, `drop_oldest.after_confirm`,
-`take.stale_marked` and `take.stale_released`. `delivery_regression_test` reaches
-`repair.after_park`, which sits between parking a claimed at-least-once reference
-on the dead member and releasing that cell.
+`take.stale_marked` and `take.stale_released`. `delivery_regression_test` walks
+the park path and hooks `group.before_reconcile`; it does not send `SIGKILL`.
+`crash_matrix_test` kills at `repair.after_park` and `group.before_reconcile`.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep

@@ -76,6 +76,7 @@ column before they are reclaimed.
 
 ## Upgrading a region
 
-Layout 7 (0.4) is incompatible with layout 6 (0.4 development builds), layout 5 (0.3) and layout 4 (0.2). Stop every
-older process, then `Topic<>::destroy(name)` or choose a new name. A `Config` change is also a layout change
+Layout 9 (0.4) is incompatible with layouts 8, 7 and 6 (0.4 development builds),
+layout 5 (0.3) and layout 4 (0.2). Stop every older process, then
+`Topic<>::destroy(name)` or choose a new name. A `Config` change is also a layout change
 for this purpose: the hash check rejects it.

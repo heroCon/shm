@@ -1,9 +1,10 @@
 # shm_pubsub
 
 A header-only **C++11** shared-memory publish/subscribe library for Linux that is
-**crash-verified**: a process can be `SIGKILL`ed at any of 36 named points in the
-data path and in recovery, and the surviving processes get every block back and keep
-exchanging messages. There is no daemon, no background thread and no
+**crash-verified**: a process can be `SIGKILL`ed at any of 38 named points in the
+data path and in recovery (`repair.waiting_for_writers` is a 39th, hook-only
+name and is not counted), and the surviving processes get every block back and
+keep exchanging messages. There is no daemon, no background thread and no
 dependency beyond the C++ standard library and Linux.
 
 - **Zero copy.** Publishers write into a loaned shared-memory block; subscribers
