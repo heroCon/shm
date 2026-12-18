@@ -29,7 +29,7 @@ bounded, the budget means the pool cannot run dry no matter how slowly subscribe
 `kPoolExhausted` therefore indicates leaked blocks, which `loan()` tries to recover
 before it reports the status.
 
-The region header stores a hash of the configuration and the layout version (9). An
+The region header stores a hash of the configuration and the layout version (11). An
 attach with a different `Config` or layout throws `std::runtime_error`.
 
 ## Publishing
@@ -93,8 +93,14 @@ A subscriber is subscribed on construction. `unsubscribe()` makes it ineligible 
 messages; its private queue keeps what it already holds, and `take()` returns
 `kNotSubscribed` until `subscribe()`. A group member that unsubscribes leaves the group.
 Messages queued for the group stay for the remaining members. When the **last** member
-leaves (or dies and is reclaimed), a group that is not `durable` discards its backlog,
-so a later member does not receive stale work. Membership is a bitmap in shared memory,
+leaves, or a reclaimer finds that every member of a non-durable group is dead, that
+group's incarnation ends before the dead slot is freed: the epoch advances, and the
+backlog and any hold still waiting to be requeued are discarded
+(`GroupInfo::discarded`). A member that joins in the same moment keeps the bit it
+adds and is not removed. A later member does not receive that incarnation's work.
+A `durable` group keeps the backlog, and a hold the full queue could not take is
+parked off the dead slot so another member can join and receive it. Membership is a
+bitmap in shared memory,
 so `GroupInfo::members` is always the number of member slots. `GroupInfo` also reports
 `durable`, `delivery`, `max_deliveries`, `redelivered`, `dead_lettered`, `epoch` and
 `discarded`.
@@ -142,11 +148,16 @@ last member left lands in the queue behind the leave.
 undone by `collect_garbage()` or `recover()`. While a member is in the middle of an
 operation, such as a take that met a marked head, `recover()` and the full-repair
 fallback of `collect_garbage()` may return `kBusy`; retry them. The same `kBusy`
-is returned when a dead at-least-once member still holds a message and the group
-queue has no free cell: the hold is left in place (it is not freed and not
-counted in `dropped_newest`), so a later call after a consumer drains a cell
-can put the message back. `collect_garbage()` that falls through to `recover()`
-does the same. A `kBlock` publisher
+is returned when a dead at-least-once member still holds a message, a **live**
+member of that group remains, and the queue has no free cell: the hold is left in
+place (it is not freed and not counted in `dropped_newest`) until a consumer drains
+a cell. A durable group with no free cell parks the hold in a region table, one row per
+subscriber loan, and frees the dead slot, so a replacement can join without another
+endpoint leaving; the parked message is queued once a cell is free. The same block
+held in two groups is two rows and two queue references. A non-durable group whose reclaimer sees no
+live member closes that incarnation instead, and the hold is discarded. A later
+`recover()` counts a parked hold as a reference, so it does not free the block.
+A `kBlock` publisher
   waiting for room is woken when its incarnation ends and returns at once with the
   message withdrawn (`kNoSubscribers` if no other target took it), not `kTimedOut`. A
   withdrawal wakes readers waiting behind the withdrawn cell.

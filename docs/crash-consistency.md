@@ -91,13 +91,19 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 `recover()` is unchanged in shape:
 
 1. takes the maintenance lock byte, then locks every slot byte it can; those slots are
-   dead and are reclaimed. If a reclamation cannot finish because an at-least-once
-   hold has nowhere to go in a full group queue, `recover()` returns `kBusy` here
-   and does not rebuild block words, so that hold survives for a retry;
+   dead and are reclaimed. A durable at-least-once hold that does not fit in the group
+   queue is parked in `Region::pending` (layout 11, one row per subscriber loan) and
+   the slot is freed; the block word keeps a queue-unit for that entry, which step 3
+   counts, so the block is not freed. The same block parked for two groups is two
+   units. A non-durable group with no live member is closed first and the hold is
+   discarded. If a reclamation still cannot finish because a live member's group queue
+   has no room for an at-least-once hold, `recover()` returns `kBusy` here and does
+   not rebuild block words, so that hold survives for a retry;
 2. reads the activity words of the live slots, scans the free list, every block word and
    every queue, then reads the activity words again; any non-idle or changed word
    returns `kBusy`;
-3. recomputes each block's word as (observed live holder bits) | (queue entries << 56)
+3. recomputes each block's word as (observed live holder bits) | ((queue entries +
+   parked holds) << 56)
    and installs it by CAS; a block whose word becomes zero is pushed to the free list
    (`orphans_freed`), and clears member bits of dead slots (`members_cleared`);
 4. fills cells a dead producer reserved but never committed with a tombstone that
@@ -154,6 +160,7 @@ later `recover()` to find nothing left to repair.
 | `group.drain_after_release` | A drained cell was released, its reference not dropped | recompute | 1 2 3 5 + gc |
 | `group.before_reconcile` | The group is closing and the incarnation counter has not caught up to the new tag | the next `finish_close` | 1 2 3 5 + gc |
 | `group.after_recheck` | Cell reserved after the incarnation recheck, not yet committed | tombstone fill, recompute | 1 2 3 5 + gc |
+| `group.before_sole_close` | A non-durable group has no live member and has not yet closed | the next reclaim closes it, then discards the backlog and a parked hold | 1 2 3 5 + gc |
 
 The generic victim cannot reach two more crash points, so dedicated cases in the same
 test cover them:
@@ -171,6 +178,13 @@ points the generic victim does not reach: `queue.before_reserve`, `group.after_c
 `take.stale_marked` and `take.stale_released`. `delivery_regression_test` walks
 the park path and hooks `group.before_reconcile`; it does not send `SIGKILL`.
 `crash_matrix_test` kills at `repair.after_park` and `group.before_reconcile`.
+`takeover_test` kills a reclaimer while a durable hold is moving into the pending
+table (`pending.after_publish`, `pending.after_account`) and after that hold is
+queued again (`pending.after_enqueue`), and while a non-durable close is in
+progress (`group.after_close`, `group.before_reconcile`). It also stops a
+reclaimer at `group.before_sole_close` so a member can join in that window. The
+pending points are not in the generic matrix: its victim has no durable group
+left to park into.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep

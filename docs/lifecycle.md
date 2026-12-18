@@ -6,7 +6,7 @@ The process that wins `shm_open(O_CREAT | O_EXCL)` sizes the object, applies
 `Options::mode` with `fchmod` (the umask would otherwise narrow it), constructs the
 region and publishes `READY` with a release store. Other processes wait up to
 `Options::initialization_timeout` for the expected size and for `READY`, then compare
-the magic, layout version (9), size and `Config` hash. A mismatch throws; nothing in the
+the magic, layout version (11), size and `Config` hash. A mismatch throws; nothing in the
 region is modified.
 
 If the creator dies before `READY`, attachers time out. Remove the name with
@@ -56,11 +56,16 @@ Reclaiming a slot, while holding its lock byte:
    names it (masks of dead publishers are ignored). If they do not, the slot stays
    `RECLAIMING` and a later call finishes it;
 3. drains the private queue, releasing every queued reference, including cells that
-   were claimed but not yet released, and leaves the consumer group. If it was the last
-   member, the group's incarnation ends: the epoch advances, and a non-durable group
-   discards its backlog, including cells still being written by publishers that
-   accepted the message before the leave (see
-   [group incarnations](api-semantics.md#subscribing));
+   were claimed but not yet released, and leaves the consumer group. If this was an
+   at-least-once member and the reclaimer can lock every member slot of a non-durable
+   group, it closes that incarnation first: the epoch advances, then the backlog and
+   a hold that was waiting to be requeued are discarded. A member that adds its bit
+   in that window is left in place. A durable hold that does not fit in the group
+   queue is parked on the region and the slot is freed anyway, so the next member
+   can join and take it. Otherwise, if it was the last member, the incarnation ends
+   as before: the epoch advances, and a non-durable group discards its backlog,
+   including cells still being written by publishers that accepted the message
+   before the leave (see [group incarnations](api-semantics.md#subscribing));
 4. for a publisher slot, clears its pin mask;
 5. clears the slot's holder bit on the blocks listed in its loan table, releasing
    blocks held as loans, and marks the slot `FREE`. The next owner bumps the
@@ -76,7 +81,7 @@ column before they are reclaimed.
 
 ## Upgrading a region
 
-Layout 9 (0.4) is incompatible with layouts 8, 7 and 6 (0.4 development builds),
-layout 5 (0.3) and layout 4 (0.2). Stop every older process, then
+Layout 11 (0.4) is incompatible with layouts 10 and 9 and with layouts 8, 7 and 6 (0.4
+development builds), layout 5 (0.3) and layout 4 (0.2). Stop every older process, then
 `Topic<>::destroy(name)` or choose a new name. A `Config` change is also a layout change
 for this purpose: the hash check rejects it.

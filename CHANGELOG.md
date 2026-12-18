@@ -2,10 +2,24 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 9); 0.3 and 0.4 processes cannot
-share a region. Source changes are small: see the migration notes below.
+This release changes the shared-memory layout (layout 11); 0.3 and earlier 0.4
+processes cannot share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
+
+- A durable at-least-once group whose only consumer died holding a message, with the
+  group queue already full, could not be taken over: reclaiming the slot gave up
+  before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
+  and the replacement was told the endpoint table was full. The hold now moves to a
+  region pending table (layout 11, one row per subscriber loan) and the slot is
+  freed. A later take or `collect_garbage()` queues it once a cell is free. The same
+  block held by two groups is two rows; looking the row up by block id alone dropped
+  the second group's copy. A crash while the hold is moving is finished by the next
+  reclaimer. Layout 10 and 9 regions are rejected.
+- A non-durable group is closed, and its epoch advanced, when the reclaimer confirms
+  every member is dead, before the dead slot is freed. The backlog and a hold that
+  was waiting to be requeued are then discarded (`GroupInfo::discarded`). A member
+  that joins in that window keeps its bit. A durable group still redelivers.
 
 - A group whose subscriber slots leave only 8 bits of epoch tag (55 subscribers)
   treated 256 leave/rejoin cycles as the original incarnation, so a publish that
