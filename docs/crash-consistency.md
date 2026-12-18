@@ -119,9 +119,23 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    on a free subscriber slot it already locks and does not unlock it; with no such
    slot it skips the flush, and step 3 still counts the visible pending rows. While
    that journal is live, `account_block` and `recount_block` refuse, so a speculative
-   unit that is not in a cell yet is not recomputed away. A clear compares the word
+   unit that is not in a cell yet is not recomputed away. Both functions also sample
+   every slot's activity word before they read the block, and count again if any
+   word changed or a requeue of that block is visible. The equal-count return and
+   the CAS both require that sample. A slot reused by a new owner stores a new
+   activity counter, so the old sample cannot match. A failed CAS retries; it does
+   not treat the sample it just lost as success. A clear compares the word
    the caller observed. A freshly loaded word is not authorization: if the
    generation, group or phase changed, the caller returns without a CAS.
+
+   A reclaim that finds a Published or Armed row for the same group, block and
+   cell finishes that row before it tries a direct redelivery. The cell is the
+   record identity, so another group's row is left alone. Before `account_block`
+   has installed the row's queue unit, the retry installs that one unit. After it
+   has, the count already matches and a second unit is not added. Either retry is
+   safe across another takeover. A direct redelivery is not allowed to clear the
+   holder and the loan while that row is still unfinished: `flush_pending` does
+   not move a Published row, so the row would be left with no owner.
 
    A crash after the winning clear and before the drop leaves an extra unit. The row
    is already empty, the ring cell still holds the message, and the next recount or
@@ -215,11 +229,15 @@ queued again (`pending.after_enqueue`), and while a non-durable close is in
 progress (`group.after_close`, `group.before_reconcile`). It also stops a
 reclaimer at `group.before_sole_close` so a member can join in that window.
 `pending_concurrency_test` stops a live flusher with the fault hook and `SIGSTOP`
-at `pending.after_enqueue`, `pending.before_enqueue`, `pending.after_cell_clear`
-and `pending.resume_enter`, and kills a spare-row claim at `pending.after_reserve`.
-It also checks that `collect_garbage` with no free subscriber slot does not start a
-flush, that `recover` journals before adding a speculative unit, and that a stale
-clear does not match a row reused for the same block or for another group. Those
+at `pending.after_enqueue`, `pending.before_enqueue`, `pending.after_flush_return`,
+`pending.after_cell_clear` and `pending.resume_enter`, stops accounting at
+`pending.account_before_load`, stops a local reclaim before full repair at
+`pending.before_full_repair`, and kills a claim at `pending.after_reserve`,
+`pending.after_publish` and `pending.after_account`. It also checks that
+`collect_garbage` with no free subscriber slot does not start a flush, that
+`recover` journals before adding a speculative unit, that two armed rows on one
+block are two queue references, and that a stale clear does not match a row
+reused for the same block or for another group. Those
 names are hook and `SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix,
 whose victim has no durable group left to park into.
 
@@ -295,9 +313,11 @@ These are known and deliberate; none silently loses capacity.
   or dies; death is the case slot reclaim and `recover()` already repair. A requeue
   that cannot lock a free subscriber slot is left armed until the next `take` or a
   later collection can.
-- **Generation wrap.** A pending row's generation is 20 bits. A stale operation
-  matches a reused row only after 2^20 claims of that same row while the operation
-  still holds the old word, the same class of bound as the 32-bit activity counter.
+- **Generation wrap.** A pending row's generation is 20 bits. It wraps after
+  1,048,576 claims of that same row. A stale CAS matches again only when the old
+  operation still holds the previous word and the block, delivery attempt and
+  phase also match. That is the stall and reuse bound. The layout is not bumped
+  for it. It is the same class of bound as the 32-bit activity counter.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message
   a dead endpoint was publishing or taking. An at-least-once group puts a message a
   dead member had claimed or was holding back on the group queue; a crash in the middle

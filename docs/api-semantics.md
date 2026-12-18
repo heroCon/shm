@@ -160,7 +160,15 @@ returns that word to empty. A second consumer finishing the same flush, includin
 that runs while the original flusher is stopped but still alive, does not drop it
 again. A stale clear does not match a row that has been reused, so a block that is
 still queued never enters the free list. A flush that cannot lock a slot to journal
-on leaves the row for the next `take` or a later collection.
+on leaves the row for the next `take` or a later collection. Accounting a block
+samples every slot's activity word first. The sample has to be unchanged, and no
+requeue of that block visible, before an equal count is accepted or a new count
+is installed; a reused slot changes that word, and a failed compare retries.
+A later reclaim that still sees a published or armed row for the same loan
+finishes that row. It does not deliver a second copy and leave the row with no
+owner. Before the row has been accounted the retry installs its one queue
+reference; after that, the reference is already present and is not installed
+again.
 A non-durable group whose reclaimer sees no
 live member closes that incarnation instead, and the hold is discarded. A later
 `recover()` counts a parked hold as a reference, so it does not free the block.

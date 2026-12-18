@@ -12,7 +12,9 @@
 
 每一行待重投是一个 64 位字：块号、投递次数、20 位代号、阶段和组号。布局 11 把格子和组标记分成两个字，仍握着旧格子的清理者可以命中被复用的行；布局 11 的区域会被拒绝。声明、武装、冲刷和清理各是对这一个字的一次 CAS，代号就在这次状态转换里。Armed 的一行恰好持有一份队列引用。把它改成 Flushing 时再加上一份给环形队列的推测引用；把这个字 CAS 回空的那一个完成者丢掉恰好一份。CAS 失败既不丢引用，也不增加重投计数。第二个消费者，包括原冲刷者被 `SIGSTOP` 暂停但仍持着槽锁时接手的进程，不会再丢一次。
 
-`take`、`collect_garbage` 和 `recover` 在改动行或加上推测引用之前，都必须在本进程持有的槽上记下 `kOpRequeue`。`collect_garbage` 借用一个空闲订阅者槽；一个都锁不到时不修改任何待重投行。该组下一次 `take` 用自己的槽继续，等队列有空格再冲刷；之后能锁到空闲槽的 `collect_garbage` 或 `recover` 也会继续。`recover` 用自己已经锁住的空闲订阅者槽记账，不解锁；没有这样的槽就跳过冲刷，修复步骤仍把看得见的待重投行算进引用。这份日志还活着时，别人不会把尚未写入格子的推测引用重算掉。清理只比较调用者当时看到的那个字。重新读出的字不能授权旧操作：代号、组或阶段变了，就直接返回，不做 CAS。
+`take`、`collect_garbage` 和 `recover` 在改动行或加上推测引用之前，都必须在本进程持有的槽上记下 `kOpRequeue`。`collect_garbage` 借用一个空闲订阅者槽；一个都锁不到时不修改任何待重投行。该组下一次 `take` 用自己的槽继续，等队列有空格再冲刷；之后能锁到空闲槽的 `collect_garbage` 或 `recover` 也会继续。`recover` 用自己已经锁住的空闲订阅者槽记账，不解锁；没有这样的槽就跳过冲刷，修复步骤仍把看得见的待重投行算进引用。这份日志还活着时，别人不会把尚未写入格子的推测引用重算掉。`account_block` 和 `recount_block` 在读块字之前先记下每个槽的活动字，扫描之后只要有一个字变了，或者这块上仍能看见重投，计数相等的提前返回和 CAS 都不提交。槽被新主人复用时活动计数会变，旧样本对不上。CAS 失败就重试，不会把刚失效的样本当成成功。清理只比较调用者当时看到的那个字。重新读出的字不能授权旧操作：代号、组或阶段变了，就直接返回，不做 CAS。
+
+回收时如果同一组、同一块、同一格子上已有 Published 或 Armed 行，先把这一行做完，再考虑直接重投。格子是记录身份，别的组的行不动。记账之前，重试补上这一份队列引用；记账之后，计数已经相符，不会再加一份。两次接管都安全。不允许直接重投清掉持有位和借用、却留下这一行：`flush_pending` 不推进 Published 行，那一行就会没有主人。
 
 赢得清理的 CAS 之后、丢掉引用之前崩溃，会多留一份引用。行已经是空的，环形格子仍留着消息，下一次重算或 `recover()` 把多出来的那一份折回去。声明过程中崩溃留下的是一个完整的已发布字（组、格子和代号在一起）；下一次回收把它做完或丢掉。
 
@@ -33,13 +35,13 @@
 
 ## 故障矩阵
 
-`pending_concurrency_test` 用故障钩子和 `SIGSTOP` 把活着的冲刷者停在 `pending.after_enqueue`、`pending.before_enqueue`、`pending.after_cell_clear` 和 `pending.resume_enter`，并在 `pending.after_reserve` 杀死备用行的声明。它还检查没有空闲订阅者槽时 `collect_garbage` 不会开始冲刷，`recover` 在加上推测引用之前已经记账，以及过期的清理不会命中被同一块或另一个组复用的行。这些名字只给钩子和 `SHM_PUBSUB_CRASH_AT` 用，不在通用矩阵里。`crash_matrix_test` 在 `SHM_PUBSUB_FAULT_INJECTION` 下编译。`SHM_PUBSUB_CRASH_AT=name:N` 让进程在该点第 N 次命中时收到 `SIGKILL`。普通构建里这个宏是空的。每个点都测命中 1、2、3、5，以及只调用 `collect_garbage()` 的一轮。`local_repair_test` 在其他端点继续运行时杀死一个端点。`chaos_test` 持续杀死发布者，并限制每个读者的最长停顿。
+`pending_concurrency_test` 用故障钩子和 `SIGSTOP` 把活着的冲刷者停在 `pending.after_enqueue`、`pending.before_enqueue`、`pending.after_flush_return`、`pending.after_cell_clear` 和 `pending.resume_enter`，把记账停在 `pending.account_before_load`，把局部回收停在 `pending.before_full_repair`，并在 `pending.after_reserve`、`pending.after_publish` 和 `pending.after_account` 杀死声明。它还检查没有空闲订阅者槽时 `collect_garbage` 不会开始冲刷，`recover` 在加上推测引用之前已经记账，两条 Armed 记录的队列引用恰好是两份，以及过期的清理不会命中被同一块或另一个组复用的行。这些名字只给钩子和 `SHM_PUBSUB_CRASH_AT` 用，不在通用矩阵里。`crash_matrix_test` 在 `SHM_PUBSUB_FAULT_INJECTION` 下编译。`SHM_PUBSUB_CRASH_AT=name:N` 让进程在该点第 N 次命中时收到 `SIGKILL`。普通构建里这个宏是空的。每个点都测命中 1、2、3、5，以及只调用 `collect_garbage()` 的一轮。`local_repair_test` 在其他端点继续运行时杀死一个端点。`chaos_test` 持续杀死发布者，并限制每个读者的最长停顿。
 
 ## 仍然存在的窗口
 
 - `recover()` 需要活端点都不在操作中间。持续流量会让它返回 `kBusy`。有了本地修复和 self-heal 之后，死发布者留下的空洞不会把读者永久堵住。
 - 原冲刷者被 `SIGSTOP` 暂停但仍持锁、且还没把格子写进队列时，这一行留给它完成。消息不会被丢掉，也不会再入队一次。进程继续或死亡之后它才会前进；死亡由槽回收和 `recover()` 修好。借不到空闲订阅者槽的重入队保持 Armed，等下一次 `take` 或之后能锁到槽的回收。
-- 待重投行的代号是 20 位。过期操作要在仍握着旧字的同时，这一行被重新声明 2^20 次，才会再次对上，和 32 位活动计数器是同一类上界。
+- 待重投行的代号是 20 位，同一行重新认领 1,048,576 次后回绕。过期 CAS 要再次命中，旧操作必须仍握着原来的字，而且块、投递次数和阶段也相同。这是允许的停顿与复用上界，不为此单独升级布局，和 32 位活动计数器是同一类上界。
 - 空闲列表的 pop/push 各由一次 CAS 提交。结构损坏时 `recover()` 返回 `kCorrupted`，应重建区域。
 - 入队之后、唤醒之前被杀死，读者要等到下一次发布、`stop()` 或超时。
 - 空闲列表的 ABA 标记和活动计数器是 32 位。

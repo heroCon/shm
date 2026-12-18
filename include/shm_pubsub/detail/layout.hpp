@@ -87,7 +87,11 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 //
 // bits  0-23  block id
 // bits 24-31  delivery attempt
-// bits 32-51  generation (20 bits; the next claim adds one, wrapping)
+// bits 32-51  generation (20 bits; the next claim adds one, wrapping at
+//             1,048,576). A stale CAS matches again only if this same row is
+//             claimed that many times while the old operation still holds the
+//             previous word and the block, attempt and phase also match. The
+//             layout is not bumped for that bound.
 // bits 52-55  phase: 0 empty, 1 published, 2 armed, 3 flushing
 // bits 56-63  group id (0 while empty)
 //

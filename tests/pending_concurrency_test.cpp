@@ -87,6 +87,16 @@ void stop_at(const char* name) {
   }
 }
 
+// Stops once at each name, in order. A child sets this after fork.
+const char* g_stops[4] = {nullptr, nullptr, nullptr, nullptr};
+int g_stop_i = 0;
+void stop_seq(const char* name) {
+  if (g_stops[g_stop_i] != nullptr && std::strcmp(name, g_stops[g_stop_i]) == 0) {
+    ++g_stop_i;
+    raise(SIGSTOP);
+  }
+}
+
 struct Child {
   pid_t pid = -1;
   int fd = -1;
@@ -1119,6 +1129,553 @@ bool pending_cross_group_reuse() {
   return claimed && kept && all;
 }
 
+// Two durable groups share one block. Four subscriber slots: the two holders,
+// a flusher, and a collector that still has a free slot to borrow.
+struct TwoGroup : shm_pubsub::DefaultConfig {
+  static constexpr uint32_t kBlockCount = 32;
+  static constexpr uint32_t kQueueCapacity = 4;
+  static constexpr uint32_t kMaxPublishers = 1;
+  static constexpr uint32_t kMaxSubscribers = 4;
+  static constexpr uint32_t kMaxGroups = 2;
+  static constexpr uint32_t kMaxLoansPerPublisher = 1;
+  static constexpr uint32_t kMaxLoansPerSubscriber = 1;
+};
+
+using Duo = shm_pubsub::Topic<TwoGroup>;
+
+SubscriberOptions duo_member(uint32_t group) {
+  SubscriberOptions opt = durable_group(group);
+  opt.overflow = shm_pubsub::Overflow::kDropOldest;
+  return opt;
+}
+
+struct PidGuard {
+  pid_t pid = -1;
+  ~PidGuard() { reset(); }
+  void reset() {
+    if (pid > 0) {
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+      pid = -1;
+    }
+  }
+  void detach() { pid = -1; }
+};
+
+template <class Snapshot>
+uint32_t free_count_of(const Snapshot& snap, uint32_t id) {
+  uint32_t n = 0;
+  for (size_t i = 0; i < snap.free_ids.size(); ++i) {
+    if (snap.free_ids[i] == id) ++n;
+  }
+  return n;
+}
+
+template <class Snapshot>
+void describe_block(const Snapshot& snap, uint32_t id, const char* label) {
+  const uint32_t refs = id < snap.blocks.size() ? snap.blocks[id].queue_refs : 0;
+  const uint64_t holders = id < snap.blocks.size() ? snap.blocks[id].holder_bits : 0;
+  std::printf("  %s: block=%u refs=%u holders=0x%llx free=%u", label, id, refs,
+              static_cast<unsigned long long>(holders), free_count_of(snap, id));
+  for (size_t i = 0; i < snap.pending.size(); ++i) {
+    if (snap.pending[i].block != id) continue;
+    std::printf(" [row=%u g=%u phase=%u gen=%u attempt=%u]", snap.pending[i].row,
+                snap.pending[i].group, snap.pending[i].phase, snap.pending[i].generation,
+                snap.pending[i].attempt);
+  }
+  std::printf("\n");
+}
+
+template <class Snapshot>
+bool row_is(const Snapshot& snap, uint32_t block, uint32_t group, uint32_t phase,
+            uint32_t* generation) {
+  for (size_t i = 0; i < snap.pending.size(); ++i) {
+    if (snap.pending[i].block != block || snap.pending[i].group != group) continue;
+    if (generation != nullptr) *generation = snap.pending[i].generation;
+    return snap.pending[i].phase == phase;
+  }
+  return false;
+}
+
+void publish_both(Duo::Publisher& pub, char c) {
+  const shm_pubsub::PublishResult r = pub.publish_copy(&c, 1);
+  require_exit(r.status == Status::kOk && r.delivered == 2);
+}
+
+pid_t fork_gc(const shm_pubsub::Options& o, const char* point) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    g_stop_at = point;
+    shm_pubsub::detail::fault_hook() = stop_at;
+    Duo t(o);
+    t.collect_garbage();
+    _exit(0);
+  }
+  return pid;
+}
+
+pid_t fork_flusher(const shm_pubsub::Options& o, int& read_fd) {
+  int fds[2];
+  require_exit(pipe(fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    unsigned char taken = 0;
+    {
+      Duo t(o);
+      Duo::Subscriber s(t, duo_member(1));
+      g_stops[0] = "pending.before_enqueue";
+      g_stops[1] = "pending.after_flush_return";
+      g_stops[2] = nullptr;
+      g_stop_i = 0;
+      shm_pubsub::detail::fault_hook() = stop_seq;
+      Duo::ReadLoan loan;
+      if (s.take(loan) == Status::kOk && loan.size() == 1)
+        taken = static_cast<unsigned char>(loan.data()[0]);
+    }
+    if (write(fds[1], &taken, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  close(fds[1]);
+  read_fd = fds[0];
+  return pid;
+}
+
+// The review's two-group timeline. A is stopped after it has published G2 and
+// sampled slot activity, before it reads the block word. B then holds a
+// speculative queue unit. A must not arm G2. After B rolls that unit back, a
+// later local reclaim arms both rows and the queue refcount is exactly 2,
+// before recover() runs.
+bool drive_shared_race(const char* label) {
+  ScopedName name(label);
+  const shm_pubsub::Options o = options_for(name);
+  Duo topic(o);
+  Duo::Publisher pub(topic);
+  Child h1 = hold_until_killed<Duo>(o, 1);
+  Child h2 = hold_until_killed<Duo>(o, 2);
+  publish_both(pub, 'A');
+  release_holder(h1);
+  release_holder(h2);
+  require_exit(held_byte(h1) == static_cast<unsigned char>('A'));
+  require_exit(held_byte(h2) == static_cast<unsigned char>('A'));
+  for (char c = 'B'; c <= 'E'; ++c) publish_both(pub, c);
+  require_exit(topic.snapshot().group(1)->queue_depth == Duo::kQueueCapacity);
+  require_exit(topic.snapshot().group(2)->queue_depth == Duo::kQueueCapacity);
+  kill_child(h1);
+  require_exit(topic.collect_garbage() >= 1);
+  Duo::Snapshot parked = topic.snapshot();
+  require_exit(parked.pending.size() == 1);
+  const uint32_t block = parked.pending[0].block;
+  const uint32_t gen1 = parked.pending[0].generation;
+  require_exit(parked.pending[0].group == 1);
+  require_exit(parked.pending[0].phase == shm_pubsub::detail::kPendingArmed);
+  require_exit(parked.blocks[block].queue_refs == 1);
+  require_exit(parked.blocks[block].holder_bits != 0);
+  require_exit(free_count_of(parked, block) == 0);
+  kill_child(h2);
+
+  PidGuard accountant;
+  accountant.pid = fork_gc(o, "pending.account_before_load");
+  if (!wait_stop(accountant.pid)) return false;
+  Child sitter = sit<Duo>(o, 1);
+  int flusher_fd = -1;
+  PidGuard flusher;
+  flusher.pid = fork_flusher(o, flusher_fd);
+  if (!wait_stop(flusher.pid)) {
+    kill_child(sitter);
+    return false;
+  }
+  if (kill(accountant.pid, SIGCONT) != 0) return false;
+  int status = 0;
+  if (waitpid(accountant.pid, &status, 0) != accountant.pid || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0) {
+    accountant.detach();
+    kill_child(sitter);
+    return false;
+  }
+  accountant.detach();
+
+  Duo::Snapshot mid = topic.snapshot();
+  describe_block(mid, block, "step4");
+  uint32_t gen2 = 0;
+  const bool published =
+      row_is(mid, block, 2, shm_pubsub::detail::kPendingPublished, &gen2) && gen2 != 0;
+  const bool flushing = row_is(mid, block, 1, shm_pubsub::detail::kPendingFlushing, nullptr);
+  const bool step4 = published && flushing && mid.blocks[block].queue_refs == 2 &&
+                     mid.blocks[block].holder_bits != 0 && free_count_of(mid, block) == 0;
+  if (!step4) {
+    std::fprintf(stderr, "  %s: A armed G2 or the speculative unit was not visible\n", label);
+    kill_child(sitter);
+    return false;
+  }
+
+  if (kill(flusher.pid, SIGCONT) != 0) return false;
+  if (!wait_stop(flusher.pid)) {
+    kill_child(sitter);
+    return false;
+  }
+  Duo::Snapshot rolled = topic.snapshot();
+  describe_block(rolled, block, "step6");
+  uint32_t gen2_again = 0;
+  const bool step6 = row_is(rolled, block, 2, shm_pubsub::detail::kPendingPublished, &gen2_again) &&
+                     gen2_again == gen2 &&
+                     row_is(rolled, block, 1, shm_pubsub::detail::kPendingArmed, nullptr) &&
+                     rolled.blocks[block].queue_refs == 1 &&
+                     rolled.blocks[block].holder_bits != 0 && free_count_of(rolled, block) == 0;
+  if (!step6) {
+    std::fprintf(stderr, "  %s: rollback did not leave one real unit and G2 published\n", label);
+    kill_child(sitter);
+    return false;
+  }
+
+  PidGuard local;
+  local.pid = fork_gc(o, "pending.before_full_repair");
+  if (!wait_stop(local.pid)) {
+    kill_child(sitter);
+    return false;
+  }
+  Duo::Snapshot before_recover = topic.snapshot();
+  describe_block(before_recover, block, "local_gc");
+  uint32_t gen1_now = 0;
+  uint32_t gen2_now = 0;
+  const bool local_ok =
+      row_is(before_recover, block, 1, shm_pubsub::detail::kPendingArmed, &gen1_now) &&
+      row_is(before_recover, block, 2, shm_pubsub::detail::kPendingArmed, &gen2_now) &&
+      gen1_now == gen1 && gen2_now == gen2 && before_recover.blocks[block].queue_refs == 2 &&
+      before_recover.blocks[block].holder_bits == 0 && free_count_of(before_recover, block) == 0 &&
+      before_recover.pending.size() == 2;
+  local.reset();
+  if (!local_ok) {
+    std::fprintf(stderr, "  %s: local gc refs=%u want 2, before recover\n", label,
+                 before_recover.blocks[block].queue_refs);
+    kill_child(sitter);
+    return false;
+  }
+
+  if (kill(flusher.pid, SIGCONT) != 0) return false;
+  unsigned char taken = 0;
+  const bool got = read(flusher_fd, &taken, 1) == 1;
+  close(flusher_fd);
+  flusher_fd = -1;
+  int code = 0;
+  const bool exited =
+      waitpid(flusher.pid, &code, 0) == flusher.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  flusher.detach();
+  if (!got || !exited || taken == 0 || taken == static_cast<unsigned char>('A')) {
+    std::fprintf(stderr, "  %s: flusher took %u\n", label, taken);
+    kill_child(sitter);
+    return false;
+  }
+  dismiss(sitter);
+
+  std::string group1(1, static_cast<char>(taken));
+  {
+    Duo::Subscriber drain(topic, duo_member(1));
+    drain.drain([&](const Duo::ReadLoan& loan) { group1.push_back(*loan.data()); });
+  }
+  Duo::Snapshot after_g1 = topic.snapshot();
+  describe_block(after_g1, block, "after_g1");
+  const bool g1_kept = group1.find('A') != std::string::npos &&
+                       after_g1.blocks[block].queue_refs == 1 &&
+                       free_count_of(after_g1, block) == 0 &&
+                       row_is(after_g1, block, 2, shm_pubsub::detail::kPendingArmed, nullptr);
+  std::string group2;
+  {
+    Duo::Subscriber drain(topic, duo_member(2));
+    drain.drain([&](const Duo::ReadLoan& loan) { group2.push_back(*loan.data()); });
+  }
+  Duo::Snapshot drained = topic.snapshot();
+  describe_block(drained, block, "after_both");
+  const bool drained_ok = g1_kept && group2.find('A') != std::string::npos &&
+                          sorted_copy(group1) == "ABCDE" && sorted_copy(group2) == "ABCDE" &&
+                          drained.pending.empty() && drained.blocks[block].queue_refs == 0 &&
+                          drained.blocks[block].holder_bits == 0 &&
+                          free_count_of(drained, block) == 1 && drained.free_list_consistent &&
+                          drained.free_blocks == Duo::kBlockCount;
+  shm_pubsub::RecoveryReport report;
+  const Status recovered = topic.recover(&report);
+  Duo::Snapshot after = topic.snapshot();
+  const bool repair_ok = drained_ok && recovered == Status::kOk && report.inconsistencies == 0 &&
+                         report.states_repaired == 0 && free_count_of(after, block) == 1 &&
+                         after.free_blocks == Duo::kBlockCount && after.pending.empty();
+  char next = 0;
+  {
+    Duo::Subscriber again(topic, duo_member(1));
+    const shm_pubsub::PublishResult z = pub.publish_copy("Z", 1);
+    Duo::ReadLoan loan;
+    const bool took = z.status == Status::kOk && z.delivered == 1 &&
+                      again.take(loan) == Status::kOk && loan.size() == 1;
+    if (took) next = loan.data()[0];
+  }
+  topic.collect_garbage();
+  const bool reused = next == 'Z' && free_blocks(topic) == Duo::kBlockCount;
+  std::printf(
+      "  %s: g1=\"%s\" g2=\"%s\" local_refs=2 recover=%s repaired=%u inconsistencies=%u "
+      "free=%u/%u next=%c\n",
+      label, group1.c_str(), group2.c_str(), shm_pubsub::to_string(recovered),
+      report.states_repaired, report.inconsistencies, free_blocks(topic), Duo::kBlockCount, next);
+  return repair_ok && reused;
+}
+
+bool pending_account_vs_flush() { return drive_shared_race("account_vs_flush"); }
+
+bool pending_shared_block_account_race() { return drive_shared_race("shared_block"); }
+
+// Both groups parked, no other holder and no speculative unit. Two armed rows
+// are two queue refs. One group's consume must not free the block.
+bool pending_exact_refcount() {
+  ScopedName name("exact_refcount");
+  const shm_pubsub::Options o = options_for(name);
+  Duo topic(o);
+  Duo::Publisher pub(topic);
+  Child h1 = hold_until_killed<Duo>(o, 1);
+  Child h2 = hold_until_killed<Duo>(o, 2);
+  publish_both(pub, 'A');
+  release_holder(h1);
+  release_holder(h2);
+  require_exit(held_byte(h1) == static_cast<unsigned char>('A'));
+  require_exit(held_byte(h2) == static_cast<unsigned char>('A'));
+  for (char c = 'B'; c <= 'E'; ++c) publish_both(pub, c);
+  kill_child(h1);
+  kill_child(h2);
+  require_exit(topic.collect_garbage() >= 1);
+  Duo::Snapshot parked = topic.snapshot();
+  require_exit(parked.pending.size() == 2);
+  const uint32_t block = parked.pending[0].block;
+  describe_block(parked, block, "exact_parked");
+  const bool parked_ok = parked.pending[0].block == parked.pending[1].block &&
+                         parked.pending[0].group != parked.pending[1].group &&
+                         parked.pending[0].phase == shm_pubsub::detail::kPendingArmed &&
+                         parked.pending[1].phase == shm_pubsub::detail::kPendingArmed &&
+                         parked.pending[0].generation != 0 && parked.pending[1].generation != 0 &&
+                         parked.blocks[block].queue_refs == 2 &&
+                         parked.blocks[block].holder_bits == 0 && free_count_of(parked, block) == 0;
+  std::string group1;
+  {
+    Duo::Subscriber drain(topic, duo_member(1));
+    drain.drain([&](const Duo::ReadLoan& loan) { group1.push_back(*loan.data()); });
+  }
+  Duo::Snapshot after_g1 = topic.snapshot();
+  describe_block(after_g1, block, "exact_after_g1");
+  const bool g1_ok = parked_ok && sorted_copy(group1) == "ABCDE" &&
+                     after_g1.blocks[block].queue_refs == 1 &&
+                     after_g1.blocks[block].holder_bits == 0 && free_count_of(after_g1, block) == 0;
+  std::string group2;
+  {
+    Duo::Subscriber drain(topic, duo_member(2));
+    drain.drain([&](const Duo::ReadLoan& loan) { group2.push_back(*loan.data()); });
+  }
+  Duo::Snapshot drained = topic.snapshot();
+  describe_block(drained, block, "exact_drained");
+  const bool drained_ok = g1_ok && sorted_copy(group2) == "ABCDE" && drained.pending.empty() &&
+                          free_count_of(drained, block) == 1 &&
+                          drained.free_blocks == Duo::kBlockCount && drained.free_list_consistent;
+  shm_pubsub::RecoveryReport report;
+  const Status recovered = topic.recover(&report);
+  const bool repair_ok = drained_ok && recovered == Status::kOk && report.inconsistencies == 0 &&
+                         report.states_repaired == 0 && free_blocks(topic) == Duo::kBlockCount;
+  std::printf(
+      "  exact: before_recover free=%u refs_parked=%u refs_after_g1=%u recover=%s repaired=%u "
+      "inconsistencies=%u\n",
+      drained.free_blocks, parked.blocks[block].queue_refs, after_g1.blocks[block].queue_refs,
+      shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies);
+  return repair_ok;
+}
+
+// Joins the durable group and waits. A later byte tells it to take one message.
+// It is already a member, so this take does not reclaim the dead holder.
+Child parked_reader(const shm_pubsub::Options& o) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    unsigned char got = 0;
+    {
+      Topic t(o);
+      Topic::Subscriber s(t, durable());
+      const char joined = 'j';
+      if (write(fds[1], &joined, 1) != 1) _exit(2);
+      char cmd = 0;
+      if (read(fds[1], &cmd, 1) != 1) _exit(3);
+      Topic::ReadLoan loan;
+      if (s.take(loan) == Status::kOk && loan.size() == 1)
+        got = static_cast<unsigned char>(loan.data()[0]);
+    }
+    if (write(fds[1], &got, 1) != 1) _exit(4);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char joined = 0;
+  require_exit(read(c.fd, &joined, 1) == 1 && joined == 'j');
+  return c;
+}
+
+bool crash_collect(const shm_pubsub::Options& o, const char* point) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    setenv("SHM_PUBSUB_CRASH_AT", point, 1);
+    Topic t(o);
+    t.collect_garbage();
+    _exit(0);
+  }
+  int status = 0;
+  require_exit(waitpid(pid, &status, 0) == pid);
+  return WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+}
+
+// A crash while parking leaves a Published row. The next reclaim finishes that
+// row instead of redelivering past it. `free_cell` lets a live member drain one
+// backlog letter first. `again` kills the retry at pending.after_account.
+bool finish_published(const char* label, const char* point, bool free_cell, bool again) {
+  ScopedName name(label);
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Child holder = arm_holder(o);
+  publish(pub, 'A');
+  release_holder(holder);
+  require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+  const std::string backlog = fill_queue(pub);
+  require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+  Child reader;
+  if (free_cell) reader = parked_reader(o);
+  kill_child(holder);
+  if (!crash_collect(o, point)) {
+    std::fprintf(stderr, "  %s: crash at %s did not kill\n", label, point);
+    return false;
+  }
+  Topic::Snapshot crashed = topic.snapshot();
+  if (crashed.pending.size() != 1) {
+    std::fprintf(stderr, "  %s: pending rows %zu after crash\n", label, crashed.pending.size());
+    return false;
+  }
+  const uint32_t block = crashed.pending[0].block;
+  const uint32_t generation = crashed.pending[0].generation;
+  const bool accounted = std::strcmp(point, "pending.after_account") == 0;
+  const uint32_t refs_after_crash = accounted ? 1u : 0u;
+  describe_block(crashed, block, "crashed");
+  const bool crash_ok = crashed.pending[0].phase == shm_pubsub::detail::kPendingPublished &&
+                        crashed.pending[0].group == 1 && generation != 0 &&
+                        crashed.blocks[block].queue_refs == refs_after_crash &&
+                        crashed.blocks[block].holder_bits != 0 &&
+                        free_count_of(crashed, block) == 0;
+  if (!crash_ok) return false;
+
+  char consumed = 0;
+  if (free_cell) {
+    const char take = 't';
+    require_exit(write(reader.fd, &take, 1) == 1);
+    require_exit(read(reader.fd, &consumed, 1) == 1);
+    int reader_status = 0;
+    require_exit(waitpid(reader.pid, &reader_status, 0) == reader.pid && WIFEXITED(reader_status) &&
+                 WEXITSTATUS(reader_status) == 0);
+    reader.pid = -1;
+    close_child(reader);
+    Topic::Snapshot opened = topic.snapshot();
+    describe_block(opened, block, "cell_freed");
+    if (consumed == 0 || consumed == 'A' || opened.pending.size() != 1 ||
+        opened.pending[0].phase != shm_pubsub::detail::kPendingPublished ||
+        opened.blocks[block].queue_refs != refs_after_crash ||
+        opened.blocks[block].holder_bits == 0) {
+      std::fprintf(stderr, "  %s: freeing a cell dropped the published row\n", label);
+      return false;
+    }
+  }
+  if (again) {
+    if (!crash_collect(o, "pending.after_account")) return false;
+    Topic::Snapshot second = topic.snapshot();
+    describe_block(second, block, "second_crash");
+    if (second.pending.size() != 1 ||
+        second.pending[0].phase != shm_pubsub::detail::kPendingPublished ||
+        second.pending[0].generation != generation || second.blocks[block].queue_refs != 1 ||
+        second.blocks[block].holder_bits == 0 || free_count_of(second, block) != 0) {
+      std::fprintf(stderr, "  %s: second takeover did not keep one published unit\n", label);
+      return false;
+    }
+  }
+  require_exit(topic.collect_garbage() >= 1);
+  Topic::Snapshot local = topic.snapshot();
+  describe_block(local, block, "local_gc");
+  bool published_left = false;
+  for (size_t i = 0; i < local.pending.size(); ++i) {
+    if (local.pending[i].phase == shm_pubsub::detail::kPendingPublished) published_left = true;
+  }
+  bool local_ok = !published_left && local.blocks[block].holder_bits == 0 &&
+                  free_count_of(local, block) == 0 && local.blocks[block].queue_refs == 1;
+  if (!free_cell) {
+    uint32_t gen = 0;
+    local_ok = local_ok && row_is(local, block, 1, shm_pubsub::detail::kPendingArmed, &gen) &&
+               gen == generation;
+  } else {
+    local_ok = local_ok && local.pending.empty();
+  }
+  if (!local_ok) {
+    std::fprintf(stderr, "  %s: local gc left a published row or the wrong refcount\n", label);
+    return false;
+  }
+  std::string got(free_cell ? 1 : 0, consumed);
+  {
+    Topic::Subscriber drain(topic, durable());
+    drain.drain([&](const Topic::ReadLoan& loan) { got.push_back(*loan.data()); });
+  }
+  topic.collect_garbage();
+  Topic::Snapshot drained = topic.snapshot();
+  const bool before = sorted_copy(got) == sorted_copy(std::string("A") + backlog) &&
+                      drained.pending.empty() && drained.free_list_consistent &&
+                      drained.free_blocks == Topic::kBlockCount &&
+                      free_count_of(drained, block) == 1;
+  shm_pubsub::RecoveryReport report;
+  const Status recovered = topic.recover(&report);
+  Topic::Snapshot after = topic.snapshot();
+  char next = 0;
+  {
+    Topic::Subscriber again_sub(topic, durable());
+    const shm_pubsub::PublishResult z = pub.publish_copy("Z", 1);
+    Topic::ReadLoan loan;
+    if (z.status == Status::kOk && z.delivered >= 1 && again_sub.take(loan) == Status::kOk &&
+        loan.size() == 1) {
+      next = loan.data()[0];
+    }
+  }
+  topic.collect_garbage();
+  const bool after_ok = before && recovered == Status::kOk && report.inconsistencies == 0 &&
+                        report.states_repaired == 0 && after.pending.empty() &&
+                        after.free_blocks == Topic::kBlockCount && next == 'Z' &&
+                        free_blocks(topic) == Topic::kBlockCount;
+  std::printf(
+      "  %s: got=\"%s\" local_refs=%u before_recover free=%u/%u recover=%s repaired=%u "
+      "inconsistencies=%u after free=%u next=%c\n",
+      label, got.c_str(), local.blocks[block].queue_refs, drained.free_blocks, Topic::kBlockCount,
+      shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies,
+      free_blocks(topic), next);
+  return after_ok;
+}
+
+bool pending_published_queue_becomes_available() {
+  const bool full = finish_published("published_full", "pending.after_reserve", false, false);
+  const bool opened = finish_published("published_opened", "pending.after_reserve", true, false);
+  const bool twice = finish_published("published_twice", "pending.after_publish", true, true);
+  return full && opened && twice;
+}
+
+bool pending_after_account_queue_available() {
+  const bool full = finish_published("accounted_full", "pending.after_account", false, false);
+  const bool opened = finish_published("accounted_opened", "pending.after_account", true, false);
+  return full && opened;
+}
+
 }  // namespace
 
 int main() {
@@ -1141,6 +1698,11 @@ int main() {
   run("pending_same_cell_aba", pending_same_cell_aba);
   run("pending_stale_resume", pending_stale_resume);
   run("pending_cross_group_reuse", pending_cross_group_reuse);
+  run("pending_account_vs_flush", pending_account_vs_flush);
+  run("pending_shared_block_account_race", pending_shared_block_account_race);
+  run("pending_published_queue_becomes_available", pending_published_queue_becomes_available);
+  run("pending_after_account_queue_available", pending_after_account_queue_available);
+  run("pending_exact_refcount", pending_exact_refcount);
   std::printf("pending_concurrency_test: %d/%d passed\n", cases - failed, cases);
   if (failed) g_failures += failed;
   return finish("pending_concurrency_test");

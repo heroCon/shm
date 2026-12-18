@@ -28,7 +28,19 @@ see the migration notes below.
   empty is the only one that drops the pending unit. A crash after that CAS and
   before the drop leaves an extra unit, which the next recount or `recover()`
   folds, so the queued cell keeps the message. A crash during the claim leaves a
-  complete published word; the next reclaim finishes it.
+  complete published word; the next reclaim finishes it. `account_block` and
+  `recount_block` sample every slot activity word and commit only when that
+  sample is unchanged and no requeue of the block is visible, so another
+  executor's temporary ring reference is not treated as a stable parked
+  reference. The equal-count return, the committing CAS and a failed CAS all
+  use that rule; a reused slot changes the activity word and cannot match the
+  sample. A reclaim that finds an unfinished Published or Armed row for the
+  same group, block and cell finishes that row before any direct redelivery.
+  Before accounting, the retry installs the one missing queue reference; after
+  accounting, the reference is already present and is not added again. The
+  generation is 20 bits and wraps after 1,048,576 claims of the same row. A
+  stale CAS matches only if that operation still holds the old word and the
+  block, attempt and phase also match. The layout is not bumped for that bound.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
