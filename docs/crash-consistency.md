@@ -92,9 +92,10 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 
 1. takes the maintenance lock byte, then locks every slot byte it can; those slots are
    dead and are reclaimed. A durable at-least-once hold that does not fit in the group
-   queue is parked in `Region::pending` (layout 10) and the slot is freed; the block
-   word keeps a queue-unit for that entry, which step 3 counts, so the block is not
-   freed. A non-durable group with no live member is closed first and the hold is
+   queue is parked in `Region::pending` (layout 11, one row per subscriber loan) and
+   the slot is freed; the block word keeps a queue-unit for that entry, which step 3
+   counts, so the block is not freed. The same block parked for two groups is two
+   units. A non-durable group with no live member is closed first and the hold is
    discarded. If a reclamation still cannot finish because a live member's group queue
    has no room for an at-least-once hold, `recover()` returns `kBusy` here and does
    not rebuild block words, so that hold survives for a retry;

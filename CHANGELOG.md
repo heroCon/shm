@@ -2,7 +2,7 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 10); 0.3 and earlier 0.4
+This release changes the shared-memory layout (layout 11); 0.3 and earlier 0.4
 processes cannot share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
@@ -11,9 +11,11 @@ processes cannot share a region. Source changes are small: see the migration not
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
   and the replacement was told the endpoint table was full. The hold now moves to a
-  region pending table (layout 10) and the slot is freed. A later take or
-  `collect_garbage()` queues it once a cell is free. A crash while the hold is moving
-  is finished by the next reclaimer. Layout 9 regions are rejected.
+  region pending table (layout 11, one row per subscriber loan) and the slot is
+  freed. A later take or `collect_garbage()` queues it once a cell is free. The same
+  block held by two groups is two rows; looking the row up by block id alone dropped
+  the second group's copy. A crash while the hold is moving is finished by the next
+  reclaimer. Layout 10 and 9 regions are rejected.
 - A non-durable group is closed, and its epoch advanced, when the reclaimer confirms
   every member is dead, before the dead slot is freed. The backlog and a hold that
   was waiting to be requeued are then discarded (`GroupInfo::discarded`). A member

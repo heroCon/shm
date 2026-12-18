@@ -6,7 +6,7 @@
 
 `Config` 提供 `kBlockCount`、`kBlockSize`（含 64 字节块头）、`kQueueCapacity`、`kMaxPublishers`、`kMaxSubscribers`、`kMaxGroups`、每端点的贷款上限、`kTimestamps`，以及可选的第二块池 `kLargeBlockCount` / `kLargeBlockSize`（默认 0）。`loan()` 选择能装下的最小尺寸类。大于等于 `kBlockCount` 的 id 属于大块。`WriteLoan::capacity()` 返回这块的载荷上限。编译期的“不会耗尽”预算只覆盖小块；大块用完会返回 `kPoolExhausted`，除非 `kLargeBlockCount` 自己也满足同一预算。
 
-从 `DefaultConfig` 派生并改写要改的常量。区域头里存着配置哈希和布局版本（10）。配置或布局不同的进程附加时抛 `std::runtime_error`。
+从 `DefaultConfig` 派生并改写要改的常量。区域头里存着配置哈希和布局版本（11）。配置或布局不同的进程附加时抛 `std::runtime_error`。
 
 ## 发布
 

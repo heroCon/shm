@@ -469,14 +469,76 @@ void crash_during_close(const char* tag, const char* point) {
   CHECK(free_blocks(topic) == TopicT::kBlockCount);
 }
 
-void reject_layout_9() {
-  ScopedName name("takeover_layout9");
+// One publish is held by a member of each of two durable groups, and both
+// queues are full. Reclaim must park each hold in its own row; the second
+// group used to find the first group's row by block id and lose the message.
+template <class TopicT>
+void durable_shared_block(const char* tag) {
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for<TopicT>(name);
+  TopicT topic(o);
+  typename TopicT::Publisher pub(topic);
+  int ready[2];
+  require_exit(pipe(ready) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(ready[0]);
+    TopicT t(o);
+    SubscriberOptions second = alo(true);
+    second.group = 2;
+    typename TopicT::Subscriber s1(t, alo(true));
+    typename TopicT::Subscriber s2(t, second);
+    typename TopicT::ReadLoan first, other;
+    const char joined = 'j';
+    if (write(ready[1], &joined, 1) != 1) _exit(2);
+    for (;;) {
+      if (s1.take(first) == Status::kOk) break;
+    }
+    for (;;) {
+      if (s2.take(other) == Status::kOk) break;
+    }
+    const char held = 'h';
+    if (write(ready[1], &held, 1) != 1) _exit(3);
+    pause();
+    _exit(0);
+  }
+  close(ready[1]);
+  char step = 0;
+  require_exit(read(ready[0], &step, 1) == 1 && step == 'j');
+  const shm_pubsub::PublishResult shared = pub.publish_copy("A", 1);
+  require_exit(shared.status == Status::kOk && shared.delivered == 2);
+  require_exit(read(ready[0], &step, 1) == 1 && step == 'h');
+  const std::string backlog = letters('B', TopicT::kQueueCapacity);
+  for (char c : backlog) {
+    const shm_pubsub::PublishResult r = pub.publish_copy(&c, 1);
+    require_exit(r.status == Status::kOk && r.delivered == 2);
+  }
+  require_exit(topic.snapshot().group(1)->queue_depth == TopicT::kQueueCapacity);
+  require_exit(topic.snapshot().group(2)->queue_depth == TopicT::kQueueCapacity);
+  require_exit(kill(pid, SIGKILL) == 0);
+  int status = 0;
+  require_exit(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+  close(ready[0]);
+  require_exit(topic.collect_garbage() >= 2);
+  SubscriberOptions second = alo(true);
+  second.group = 2;
+  typename TopicT::Subscriber n1(topic, alo(true));
+  typename TopicT::Subscriber n2(topic, second);
+  const std::string expect = sorted(std::string("A") + backlog);
+  CHECK(sorted(read_all<TopicT>(n1)) == expect);
+  CHECK(sorted(read_all<TopicT>(n2)) == expect);
+  CHECK(free_blocks(topic) == TopicT::kBlockCount);
+}
+
+void reject_layout(uint32_t version, const char* tag) {
+  ScopedName name(tag);
   const shm_pubsub::Options o = options_for<shm_pubsub::Topic<SmallConfig>>(name);
   shm_pubsub::Topic<SmallConfig> topic(o);
   const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
   require_exit(fd >= 0);
-  const uint32_t old = 9;
-  require_exit(pwrite(fd, &old, sizeof(old), 4) == static_cast<ssize_t>(sizeof(old)));
+  require_exit(pwrite(fd, &version, sizeof(version), 4) == static_cast<ssize_t>(sizeof(version)));
   close(fd);
   const pid_t pid = fork();
   require_exit(pid >= 0);
@@ -504,6 +566,7 @@ int main() {
   durable_takeover<Small>("takeover_two_loans", Small::kMaxSubscribers - 1, 2);
   durable_live_member<Small>("takeover_live");
   durable_concurrent<Small>("takeover_concurrent");
+  durable_shared_block<Small>("takeover_shared_block");
   crash_while_parking<Small>("takeover_park_pub", "pending.after_publish:1");
   crash_while_parking<Small>("takeover_park_acct", "pending.after_account:1");
   crash_while_flushing<Small>("takeover_flush");
@@ -515,6 +578,7 @@ int main() {
   crash_during_close<Small>("takeover_close_before", "group.before_sole_close:1");
   crash_during_close<Small>("takeover_close_after", "group.after_close:1");
   crash_during_close<Small>("takeover_close_epoch", "group.before_reconcile:1");
-  reject_layout_9();
+  reject_layout(9, "takeover_layout9");
+  reject_layout(10, "takeover_layout10");
   return finish("takeover_test");
 }

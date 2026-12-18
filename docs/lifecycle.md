@@ -6,7 +6,7 @@ The process that wins `shm_open(O_CREAT | O_EXCL)` sizes the object, applies
 `Options::mode` with `fchmod` (the umask would otherwise narrow it), constructs the
 region and publishes `READY` with a release store. Other processes wait up to
 `Options::initialization_timeout` for the expected size and for `READY`, then compare
-the magic, layout version (10), size and `Config` hash. A mismatch throws; nothing in the
+the magic, layout version (11), size and `Config` hash. A mismatch throws; nothing in the
 region is modified.
 
 If the creator dies before `READY`, attachers time out. Remove the name with
@@ -81,7 +81,7 @@ column before they are reclaimed.
 
 ## Upgrading a region
 
-Layout 10 (0.4) is incompatible with layout 9 and with layouts 8, 7 and 6 (0.4
+Layout 11 (0.4) is incompatible with layouts 10 and 9 and with layouts 8, 7 and 6 (0.4
 development builds), layout 5 (0.3) and layout 4 (0.2). Stop every older process, then
 `Topic<>::destroy(name)` or choose a new name. A `Config` change is also a layout change
 for this purpose: the hash check rejects it.

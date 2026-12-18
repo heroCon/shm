@@ -29,7 +29,7 @@ bounded, the budget means the pool cannot run dry no matter how slowly subscribe
 `kPoolExhausted` therefore indicates leaked blocks, which `loan()` tries to recover
 before it reports the status.
 
-The region header stores a hash of the configuration and the layout version (10). An
+The region header stores a hash of the configuration and the layout version (11). An
 attach with a different `Config` or layout throws `std::runtime_error`.
 
 ## Publishing
@@ -151,9 +151,10 @@ fallback of `collect_garbage()` may return `kBusy`; retry them. The same `kBusy`
 is returned when a dead at-least-once member still holds a message, a **live**
 member of that group remains, and the queue has no free cell: the hold is left in
 place (it is not freed and not counted in `dropped_newest`) until a consumer drains
-a cell. A durable group with no free cell parks the hold in a region table and frees
-the dead slot, so a replacement can join without another endpoint leaving; the parked
-message is queued once a cell is free. A non-durable group whose reclaimer sees no
+a cell. A durable group with no free cell parks the hold in a region table, one row per
+subscriber loan, and frees the dead slot, so a replacement can join without another
+endpoint leaving; the parked message is queued once a cell is free. The same block
+held in two groups is two rows and two queue references. A non-durable group whose reclaimer sees no
 live member closes that incarnation instead, and the hold is discarded. A later
 `recover()` counts a parked hold as a reference, so it does not free the block.
 A `kBlock` publisher

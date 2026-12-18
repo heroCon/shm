@@ -17,11 +17,12 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
               "shm_pubsub requires always-lock-free 32- and 64-bit atomics");
 
 constexpr uint64_t kMagic = 0x53484d5055425355ULL;
-// 10 adds Region::pending, the table a dead at-least-once member's hold moves
-// into when its group queue is full, so the slot can be freed. 9 adds
+// 11 gives each subscriber loan its own pending row. A broadcast block held by
+// two durable groups is two rows; layout 10 looked the row up by block id and
+// dropped the second group's hold. 10 added Region::pending. 9 adds
 // GroupRecord::epoch. 8 kept the incarnation only as the tag packed into the
 // membership word, which is 8 bits when a topic has 55 subscriber slots.
-constexpr uint32_t kLayoutVersion = 10;
+constexpr uint32_t kLayoutVersion = 11;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -76,17 +77,18 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 // A hold that could not be requeued because the group queue was full. The
 // entry, not the dead endpoint's slot, owns the block: `cell` names it, and
 // once `phase` is armed the block word carries one queue-unit for this entry.
-// phase 1 is published (the slot's holder bit still owns the block), phase 2
-// is armed (the queue-unit does), phase 3 is flushing onto the group queue.
+// The table has one row per subscriber loan, so the same block parked for two
+// groups occupies two rows. phase 1 is published (the slot's holder bit still
+// owns the block), phase 2 is armed (the queue-unit does), phase 3 is flushing
+// onto the group queue. The incarnation is not stored: a durable hold stays
+// current, and a non-durable hold is discarded instead of parked.
 constexpr uint32_t kPendingPublished = 1;
 constexpr uint32_t kPendingArmed = 2;
 constexpr uint32_t kPendingFlushing = 3;
 struct PendingRedelivery {
-  std::atomic<uint64_t> epoch;
   std::atomic<uint32_t> cell;
   std::atomic<uint32_t> meta;  // phase in the high half, group id in the low half
   void init() {
-    epoch.store(0, std::memory_order_relaxed);
     cell.store(kNoEntry, std::memory_order_relaxed);
     meta.store(0, std::memory_order_relaxed);
   }
@@ -298,8 +300,9 @@ struct Region {
   Slot<Config::kQueueCapacity, loan_entries<Config>()>
       slots[Config::kMaxPublishers + Config::kMaxSubscribers];
   GroupRecord<Config::kQueueCapacity> groups[Config::kMaxGroups + 1];
-  // One row per subscriber loan. A dead member parks a hold here, then its
-  // slot can be reused while the group queue is still full.
+  // One row per subscriber loan, indexed by subscriber slot and loan-table
+  // entry. A dead member parks a hold here, then its slot can be reused while
+  // the group queue is still full. Two groups holding one block use two rows.
   PendingRedelivery pending[Config::kMaxSubscribers * loan_entries<Config>()];
 };
 
