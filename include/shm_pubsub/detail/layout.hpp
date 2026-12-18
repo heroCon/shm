@@ -179,14 +179,43 @@ inline uint32_t activity_block(uint64_t v) { return static_cast<uint32_t>(v) & 0
 // Byte offsets of OFD locks: one byte per slot plus a maintenance byte.
 constexpr uint32_t kMaintenanceByte = 4095;
 
+// Generation of `state`. Every mutation claims the current free word and
+// publishes the next generation when it releases. An absolute CAS (recount,
+// account, recover) may change `state` only after it claims the generation it
+// sampled, so a later fetch_add that restores the same refcount still leaves
+// a different word here and the stale CAS does not run.
+//
+// bits  0-7   owner slot + 1 while the claim is held; 0 when free
+// bits  8-39  activity counter of that owner, so a reused slot is not the owner
+// bits 40-63  generation. Release adds one, wrapping at 2^24. A stale CAS
+//             matches again only after that many mutations of this block.
+//             The field occupies padding the 64-byte header already had, so
+//             layout 12's region size does not change.
+constexpr uint64_t kRefEpochGenMask = 0xffffffULL;
+inline uint64_t ref_epoch_generation(uint64_t epoch) { return epoch >> 40; }
+inline uint32_t ref_epoch_owner_plus(uint64_t epoch) {
+  return static_cast<uint32_t>(epoch & 0xffu);
+}
+inline uint32_t ref_epoch_counter(uint64_t epoch) {
+  return static_cast<uint32_t>((epoch >> 8) & 0xffffffffu);
+}
+inline bool ref_epoch_free(uint64_t epoch) { return ref_epoch_owner_plus(epoch) == 0; }
+inline uint64_t make_ref_epoch(uint64_t generation, uint32_t owner_plus, uint32_t counter) {
+  return ((generation & kRefEpochGenMask) << 40) |
+         ((static_cast<uint64_t>(counter) & 0xffffffffULL) << 8) | (owner_plus & 0xffu);
+}
+
 struct alignas(64) BlockHeader {
   std::atomic<uint64_t> state;
   uint32_t size;
   uint32_t publisher;
   uint64_t sequence;
   uint64_t timestamp_ns;
+  std::atomic<uint64_t> ref_epoch;
 };
 static_assert(sizeof(BlockHeader) == 64, "unsupported block header ABI");
+static_assert(offsetof(BlockHeader, ref_epoch) + sizeof(uint64_t) <= sizeof(BlockHeader),
+              "ref_epoch must stay inside the existing block header");
 
 struct alignas(64) SlotStats {
   std::atomic<uint64_t> published;

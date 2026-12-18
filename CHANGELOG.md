@@ -36,7 +36,16 @@ see the migration notes below.
   before a second check. A failed CAS retries. `activate()` does not bump the
   activity counter; it clears a non-idle operation. A reused idle slot holds
   no speculative unit, and the counter changes when the new owner begins an
-  operation. A reclaim that finds an unfinished Published or Armed row for the
+  operation. The block word has a ref epoch in the header's existing padding,
+  so layout 12's region size does not change. Every mutation claims that epoch
+  and publishes the next generation on release. `recount_block`,
+  `account_block` and `recover` write the word only after claiming the
+  generation sampled with it, so a `fetch_add` that restores the same refcount
+  cannot make a stale CAS succeed. The generation is 24 bits and wraps after
+  16,777,216 mutations of that block. A crash while the claim is held leaves
+  the word as written; the next claim steals it once the slot lock is gone or
+  the activity counter has moved, and a later recount repairs the count. A
+  reclaim that finds an unfinished Published or Armed row for the
   same group, block and cell finishes that row before any direct redelivery.
   Before accounting, the retry installs the one missing queue reference; after
   accounting, the reference is already present and is not added again. The

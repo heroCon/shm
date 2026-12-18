@@ -137,6 +137,28 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    the caller observed. A freshly loaded word is not authorization: if the
    generation, group or phase changed, the caller returns without a CAS.
 
+   The block word itself has no generation. A collector can close its snapshot,
+   pause before the CAS of 2 to 1, and still hold that expected word while
+   `account_block` corrects the count to 1 and a new speculative `fetch_add`
+   restores 2. The old CAS would then succeed, and the resume's rollback would
+   drop the count to 0 with the Armed row still present. Another activity-word
+   check does not close that: the collector is already past the close, and its
+   operation is `kOpReclaim`, which the requeue check does not treat as live.
+   Each block header keeps a ref epoch in padding the 64-byte header already
+   had, so layout 12's region size does not change. Every mutation claims the
+   free epoch and publishes the next generation on release. `recount_block`,
+   `account_block` and `recover` change the block word only after claiming the
+   generation they sampled with it. A later `fetch_add` that restores the same
+   refcount leaves a different epoch, the stale claim fails, and the CAS is
+   not issued. The generation is 24 bits. It wraps after 16,777,216 mutations
+   of that block, the same class of bound as the 20-bit pending generation. A
+   crash while the claim is held leaves the block word as far as the writer
+   got. The next claim steals it when that slot's activity counter has moved
+   or its slot lock is gone, and does not replay the update. The owner's own
+   file description cannot see its lock, so the check uses a second
+   description of the same region. A later recount or `recover()` installs the
+   count from the rows that are still visible.
+
    A reclaim that finds a Published or Armed row for the same group, block and
    cell finishes that row before it tries a direct redelivery. The cell is the
    record identity, so another group's row is left alone. Before `account_block`
@@ -158,7 +180,8 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    returns `kBusy`;
 3. recomputes each block's word as (observed live holder bits) | ((queue entries +
    parked holds) << 56)
-   and installs it by CAS; a block whose word becomes zero is pushed to the free list
+   and installs it by CAS only after claiming the ref epoch sampled with that
+   word; a block whose word becomes zero is pushed to the free list
    (`orphans_freed`), and clears member bits of dead slots (`members_cleared`);
 4. fills cells a dead producer reserved but never committed with a tombstone that
    readers skip (`holes_filled`), and releases cells a dead consumer claimed but never
@@ -239,7 +262,8 @@ progress (`group.after_close`, `group.before_reconcile`). It also stops a
 reclaimer at `group.before_sole_close` so a member can join in that window.
 `pending_concurrency_test` stops a live flusher with the fault hook and `SIGSTOP`
 at `pending.after_enqueue`, `pending.before_enqueue`, `pending.after_flush_return`,
-`pending.after_cell_clear` and `pending.resume_enter`, stops accounting at
+`pending.after_enqueue_rollback`, `pending.after_cell_clear` and `pending.resume_enter`,
+stops a recount at `recount.before_cas`, stops accounting at
 `pending.account_before_sample`, `pending.account_after_sample` and
 `pending.account_before_load`, and must not reach `pending.account_after_close`
 while another executor still holds a speculative unit. A published-row retry
@@ -249,7 +273,10 @@ stops at `pending.before_full_repair` so the local reclaim is recorded before
 `collect_garbage` with no free subscriber slot does not start a flush, that
 `recover` journals before adding a speculative unit, that two armed rows on one
 block are two queue references, and that a stale clear does not match a row
-reused for the same block or for another group. Those
+reused for the same block or for another group. `pending_recount_vs_resume_aba`
+stops the recount before its CAS, lets a resume restore the same refcount, and
+checks the Armed row's block is not free and its refcount matches before
+`recover()`. Those
 names are hook and `SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix,
 whose victim has no durable group left to park into.
 
@@ -325,6 +352,10 @@ These are known and deliberate; none silently loses capacity.
   or dies; death is the case slot reclaim and `recover()` already repair. A requeue
   that cannot lock a free subscriber slot is left armed until the next `take` or a
   later collection can.
+- **Block ref-epoch wrap.** The generation in a block header's ref epoch is 24
+  bits. It wraps after 16,777,216 mutations of that block. A stale absolute CAS
+  matches again only after that many mutations. The field occupies padding the
+  64-byte header already had, so layout 12's region size does not change.
 - **Generation wrap.** A pending row's generation is 20 bits. It wraps after
   1,048,576 claims of that same row. A stale CAS matches again only when the old
   operation still holds the previous word and the block, delivery attempt and

@@ -1740,6 +1740,171 @@ bool pending_after_account_queue_available() {
   return full && opened;
 }
 
+pid_t fork_gc_topic_seq(const shm_pubsub::Options& o) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    g_stops[0] = "recount.before_cas";
+    g_stops[1] = "pending.before_full_repair";
+    g_stops[2] = nullptr;
+    g_stop_i = 0;
+    shm_pubsub::detail::fault_hook() = stop_seq;
+    Topic t(o);
+    t.collect_garbage();
+    _exit(0);
+  }
+  return pid;
+}
+
+// Dies at pending.before_enqueue, leaving the speculative unit and a Flushing row.
+pid_t fork_die_in_flush(const shm_pubsub::Options& o) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    g_stop_at = "pending.before_enqueue";
+    shm_pubsub::detail::fault_hook() = stop_at;
+    Topic t(o);
+    Topic::Subscriber s(t, durable());
+    Topic::ReadLoan loan;
+    s.take(loan);
+    _exit(0);
+  }
+  return pid;
+}
+
+// Stops after the speculative unit is added, then again after the failed
+// enqueue has rolled it back, before the subscriber destructor runs.
+pid_t fork_resume_flush(const shm_pubsub::Options& o) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    g_stops[0] = "pending.before_enqueue";
+    g_stops[1] = "pending.after_enqueue_rollback";
+    g_stops[2] = nullptr;
+    g_stop_i = 0;
+    shm_pubsub::detail::fault_hook() = stop_seq;
+    Topic t(o);
+    Topic::Subscriber s(t, durable());
+    Topic::ReadLoan loan;
+    s.take(loan);
+    _exit(0);
+  }
+  return pid;
+}
+
+// GC has counted one real row against a block whose word still holds a dead
+// executor's speculative unit, and is about to CAS 2→1. A resume then
+// corrects that word and adds its own speculative unit, restoring the same
+// bits. The old CAS must not commit. After the resume rolls back, and before
+// recover(), the Armed row's block is not free and its refcount is one.
+bool pending_recount_vs_resume_aba() {
+  ScopedName name("recount_vs_resume");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  std::string expect;
+  std::string backlog;
+  park_a(o, topic, pub, expect, backlog);
+  Topic::Snapshot parked = topic.snapshot();
+  if (parked.pending.size() != 1 || parked.pending[0].phase != shm_pubsub::detail::kPendingArmed ||
+      parked.blocks[parked.pending[0].block].queue_refs != 1) {
+    std::fprintf(stderr, "  recount_aba: park did not leave one armed unit\n");
+    return false;
+  }
+  const uint32_t block = parked.pending[0].block;
+  const uint32_t generation = parked.pending[0].generation;
+
+  PidGuard dead;
+  dead.pid = fork_die_in_flush(o);
+  if (!wait_stop(dead.pid)) return false;
+  if (kill(dead.pid, SIGKILL) != 0) return false;
+  int dead_status = 0;
+  if (waitpid(dead.pid, &dead_status, 0) != dead.pid) {
+    dead.detach();
+    return false;
+  }
+  dead.detach();
+  Topic::Snapshot crashed = topic.snapshot();
+  describe_block(crashed, block, "executor_dead");
+  uint32_t gen = 0;
+  if (!row_is(crashed, block, 1, shm_pubsub::detail::kPendingFlushing, &gen) || gen != generation ||
+      crashed.blocks[block].queue_refs != 2 || free_count_of(crashed, block) != 0) {
+    std::fprintf(stderr, "  recount_aba: dead executor did not leave refs 2\n");
+    return false;
+  }
+
+  PidGuard gc;
+  gc.pid = fork_gc_topic_seq(o);
+  if (!wait_stop(gc.pid)) {
+    std::fprintf(stderr, "  recount_aba: recount did not reach before_cas\n");
+    return false;
+  }
+
+  PidGuard resume;
+  resume.pid = fork_resume_flush(o);
+  if (!wait_stop(resume.pid)) {
+    std::fprintf(stderr, "  recount_aba: resume did not add its speculative unit\n");
+    return false;
+  }
+  Topic::Snapshot bumped = topic.snapshot();
+  describe_block(bumped, block, "speculative_restored");
+  if (bumped.blocks[block].queue_refs != 2 || free_count_of(bumped, block) != 0) {
+    std::fprintf(stderr, "  recount_aba: resume did not restore refs 2\n");
+    return false;
+  }
+
+  if (kill(gc.pid, SIGCONT) != 0) return false;
+  int gc_status = 0;
+  if (waitpid(gc.pid, &gc_status, WUNTRACED) != gc.pid) {
+    gc.detach();
+    return false;
+  }
+  if (WIFSTOPPED(gc_status)) {
+    if (kill(gc.pid, SIGKILL) != 0) return false;
+    waitpid(gc.pid, nullptr, 0);
+    gc.detach();
+  } else {
+    gc.detach();
+    if (!WIFEXITED(gc_status) || WEXITSTATUS(gc_status) != 0) return false;
+  }
+
+  if (kill(resume.pid, SIGCONT) != 0) return false;
+  if (!wait_stop(resume.pid)) {
+    std::fprintf(stderr, "  recount_aba: resume did not roll the speculative unit back\n");
+    return false;
+  }
+  Topic::Snapshot local = topic.snapshot();
+  describe_block(local, block, "before_recover");
+  uint32_t gen_now = 0;
+  const bool row_ok = row_is(local, block, 1, shm_pubsub::detail::kPendingArmed, &gen_now) &&
+                      gen_now == generation && local.pending.size() == 1;
+  const bool refs_ok = local.blocks[block].queue_refs == 1 &&
+                       local.blocks[block].holder_bits == 0 && free_count_of(local, block) == 0;
+  if (kill(resume.pid, SIGKILL) != 0) return false;
+  waitpid(resume.pid, nullptr, 0);
+  resume.detach();
+  std::printf("  recount_aba: refs=%u free=%u row=%u before recover\n",
+              local.blocks[block].queue_refs, free_count_of(local, block), row_ok ? gen_now : 0);
+  if (!row_ok || !refs_ok) {
+    std::fprintf(stderr, "  recount_aba: pending block is free or the refcount does not match\n");
+    return false;
+  }
+
+  shm_pubsub::RecoveryReport report;
+  const Status recovered = topic.recover(&report);
+  Topic::Snapshot after = topic.snapshot();
+  const bool repair_ok = recovered == Status::kOk && report.inconsistencies == 0 &&
+                         report.states_repaired == 0 &&
+                         row_is(after, block, 1, shm_pubsub::detail::kPendingArmed, nullptr) &&
+                         after.blocks[block].queue_refs == 1 && free_count_of(after, block) == 0;
+  std::printf("  recount_aba: recover=%s repaired=%u inconsistencies=%u\n",
+              shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies);
+  return repair_ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1767,6 +1932,7 @@ int main() {
   run("pending_published_queue_becomes_available", pending_published_queue_becomes_available);
   run("pending_after_account_queue_available", pending_after_account_queue_available);
   run("pending_exact_refcount", pending_exact_refcount);
+  run("pending_recount_vs_resume_aba", pending_recount_vs_resume_aba);
   std::printf("pending_concurrency_test: %d/%d passed\n", cases - failed, cases);
   if (failed) g_failures += failed;
   return finish("pending_concurrency_test");

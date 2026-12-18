@@ -167,7 +167,10 @@ whether a requeue is live a second time after the snapshot has closed.
 `activate()` does not change the activity counter. It clears a non-idle
 operation left on the slot. A reused idle slot holds no speculative unit; the
 counter changes when the new owner begins an operation. A failed compare
-retries.
+retries. The block word has its own ref epoch in the header padding, so
+layout 12's region size is unchanged. An absolute repair claims the generation
+it sampled before it writes the word. Restoring the same refcount does not
+restore that generation, and a 24-bit wrap is the bound on a stale claim.
 A later reclaim that still sees a published or armed row for the same loan
 finishes that row. It does not deliver a second copy and leave the row with no
 owner. Before the row has been accounted the retry installs its one queue

@@ -580,7 +580,7 @@ class Topic {
       SHM_PUBSUB_FAULT_POINT("loan.after_pop");
       topic_->record_loan(slot_, id, 0);
       detail::BlockHeader& h = topic_->header(id);
-      h.state.store(1ULL << slot_, std::memory_order_release);
+      topic_->store_block_state(id, slot_, 1ULL << slot_);
       h.size = static_cast<uint32_t>(size);
       h.publisher = slot_;
       SHM_PUBSUB_FAULT_POINT("loan.after_claim");
@@ -599,8 +599,7 @@ class Topic {
                     std::atomic<uint64_t>& dropped_newest, std::atomic<uint64_t>& dropped_oldest,
                     PublishResult& r, detail::GroupRecord<kQueueCapacity>* group = nullptr,
                     uint64_t seen = 0) {
-      detail::BlockHeader& h = topic_->header(id);
-      h.state.fetch_add(detail::kQueueUnit, std::memory_order_relaxed);
+      topic_->add_block_state(id, slot_, detail::kQueueUnit);
       SHM_PUBSUB_FAULT_POINT("publish.after_ref");
       // Set once this publish evicted from a durable group: the eviction took
       // effect while the incarnation was open, so the message belongs to the
@@ -616,12 +615,12 @@ class Topic {
         }
         if (queued == kGroupWithdrawn) {
           // This publisher still holds its own bit, so the count stays above 0.
-          h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
+          topic_->add_block_state(id, slot_, static_cast<uint64_t>(0) - detail::kQueueUnit);
           return kWithdrawn;
         }
         if (overflow == Overflow::kBlock) {
           // The caller retries once it is outside the operation.
-          h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
+          topic_->add_block_state(id, slot_, static_cast<uint64_t>(0) - detail::kQueueUnit);
           return kNotQueued;
         }
         if (overflow != Overflow::kDropOldest || attempt == 2) break;
@@ -634,7 +633,7 @@ class Topic {
                                         : kGroupNothingToEvict;
         if (evict == kGroupEvictEnded) {
           if (bound) break;
-          h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
+          topic_->add_block_state(id, slot_, static_cast<uint64_t>(0) - detail::kQueueUnit);
           return kWithdrawn;
         }
         if (evict == kGroupEvicted) {
@@ -652,13 +651,13 @@ class Topic {
           }
           // A tombstone is no message: evicting it drops nothing.
           if (old < kBlockIds) {
-            topic_->release_bits(old, detail::kQueueUnit);
+            topic_->release_bits(old, detail::kQueueUnit, slot_);
             dropped_oldest.fetch_add(1, std::memory_order_relaxed);
             ++r.dropped_oldest;
           }
         }
       }
-      h.state.fetch_sub(detail::kQueueUnit, std::memory_order_relaxed);
+      topic_->add_block_state(id, slot_, static_cast<uint64_t>(0) - detail::kQueueUnit);
       dropped_newest.fetch_add(1, std::memory_order_relaxed);
       return kNotQueued;
     }
@@ -672,7 +671,7 @@ class Topic {
     }
 
     void drop_own(uint32_t id) {
-      topic_->release_bits(id, 1ULL << slot_);
+      topic_->release_bits(id, 1ULL << slot_, slot_);
       topic_->forget_loan(slot_, id);
     }
 
@@ -747,7 +746,7 @@ class Topic {
       SHM_PUBSUB_FAULT_POINT("unsubscribe.before_leave");
       if (group_) {
         begin(detail::kOpLeave, detail::kNoBlock);
-        topic_->leave_group(group_, member_bit(slot_), true);
+        topic_->leave_group(group_, member_bit(slot_), true, slot_);
         end();
       }
       subscribed_ = false;
@@ -809,7 +808,7 @@ class Topic {
           SHM_PUBSUB_FAULT_POINT("take.stale_marked");
           queue.release(pos);
           SHM_PUBSUB_FAULT_POINT("take.stale_released");
-          topic_->release_bits(id, detail::kQueueUnit);
+          topic_->release_bits(id, detail::kQueueUnit, slot_);
           topic_->mark_block(slot_, detail::kNoBlock);
           topic_->group(group_).discarded.fetch_add(1, std::memory_order_relaxed);
           if (wakes_space_) topic_->wake_space(group_);
@@ -826,7 +825,7 @@ class Topic {
           // tells its reclamation to recount.
           topic_->mark_block(slot_, id);
           SHM_PUBSUB_FAULT_POINT("take.duplicate_marked");
-          topic_->release_bits(id, detail::kQueueUnit);
+          topic_->release_bits(id, detail::kQueueUnit, slot_);
           SHM_PUBSUB_FAULT_POINT("take.duplicate_dropped");
           queue.release(pos);
           topic_->mark_block(slot_, detail::kNoBlock);
@@ -840,8 +839,7 @@ class Topic {
           epoch = topic_->group(group_).epoch.load(std::memory_order_acquire);
         }
         topic_->record_loan(slot_, cell, epoch);
-        topic_->header(id).state.fetch_add((1ULL << slot_) - detail::kQueueUnit,
-                                           std::memory_order_acq_rel);
+        topic_->add_block_state(id, slot_, (1ULL << slot_) - detail::kQueueUnit);
         SHM_PUBSUB_FAULT_POINT("take.after_convert");
         queue.release(pos);
         end();
@@ -997,7 +995,7 @@ class Topic {
 
     void release_loan(uint32_t id) {
       begin(detail::kOpRelease, id);
-      topic_->release_bits(id, 1ULL << slot_);
+      topic_->release_bits(id, 1ULL << slot_, slot_);
       topic_->forget_loan(slot_, id);
       end();
       --held_;
@@ -1295,6 +1293,7 @@ class Topic {
       if (p == MAP_FAILED) throw_errno("mmap");
       region_ = static_cast<Region*>(p);
       blocks_ = static_cast<char*>(p) + detail::blocks_offset<Config>();
+      probe_fd_ = reopen_mapped();
       if (creator) {
         new (region_) Region();
         region_->version = detail::kLayoutVersion;
@@ -1481,7 +1480,15 @@ class Topic {
       }
       if (executor < kSlots) flush_all_pending(executor, &counter);
     }
-    const Status status = requeue_pending ? Status::kBusy : repair(live, rep);
+    uint32_t actor = kSlots;
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if (locked[i]) {
+        actor = i;
+        break;
+      }
+    }
+    const Status status =
+        requeue_pending || actor >= kSlots ? Status::kBusy : repair(live, rep, actor);
     if (status == Status::kOk) region_->repair_pending.store(0, std::memory_order_relaxed);
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (locked[i]) detail::ofd_lock(fd_, i, F_UNLCK);
@@ -1497,10 +1504,20 @@ class Topic {
       region_ = nullptr;
       blocks_ = nullptr;
     }
+    if (probe_fd_ >= 0) {
+      close(probe_fd_);
+      probe_fd_ = -1;
+    }
     if (fd_ >= 0) {
       close(fd_);
       fd_ = -1;
     }
+  }
+
+  // True when any description holds the slot byte, including this topic's.
+  bool slot_lock_held(uint32_t byte) const {
+    if (detail::ofd_held_elsewhere(fd_, byte)) return true;
+    return probe_fd_ >= 0 && detail::ofd_held_elsewhere(probe_fd_, byte);
   }
 
   static bool same_file(int a, int b) {
@@ -1623,8 +1640,116 @@ class Topic {
     slot(i).activity.store(counter << 32, std::memory_order_release);
   }
 
-  void release_bits(uint32_t id, uint64_t bits) {
+  // True when the process that claimed `epoch` is gone or that slot has since
+  // begun a new operation. A live owner holds its slot lock and still shows
+  // the counter stored in the word.
+  bool ref_epoch_abandoned(uint64_t epoch) const {
+    const uint32_t plus = detail::ref_epoch_owner_plus(epoch);
+    if (plus == 0) return false;
+    if (plus > kSlots) return true;
+    const uint32_t owner = plus - 1;
+    const uint32_t claimed = detail::ref_epoch_counter(epoch);
+    const uint32_t now =
+        static_cast<uint32_t>(region_->slots[owner].activity.load(std::memory_order_acquire) >> 32);
+    if (now != claimed) return true;
+    // The owner's own description does not see its lock. The probe does.
+    return !slot_lock_held(owner);
+  }
+
+  // Claims the current free generation. Returns the locked word. Spins while
+  // a live owner holds it, and drops a claim whose owner has died.
+  uint64_t claim_ref_epoch(uint32_t id, uint32_t actor) {
+    auto& epoch = header(id).ref_epoch;
+    for (;;) {
+      uint64_t current = epoch.load(std::memory_order_acquire);
+      if (!detail::ref_epoch_free(current)) {
+        if (ref_epoch_abandoned(current)) {
+          const uint64_t unlocked =
+              detail::make_ref_epoch(detail::ref_epoch_generation(current) + 1, 0, 0);
+          epoch.compare_exchange_strong(current, unlocked, std::memory_order_acq_rel,
+                                        std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+        continue;
+      }
+      const uint32_t counter =
+          static_cast<uint32_t>(slot(actor).activity.load(std::memory_order_relaxed) >> 32);
+      const uint64_t locked =
+          detail::make_ref_epoch(detail::ref_epoch_generation(current), actor + 1, counter);
+      if (epoch.compare_exchange_weak(current, locked, std::memory_order_acq_rel,
+                                      std::memory_order_relaxed)) {
+        return locked;
+      }
+    }
+  }
+
+  // Claims exactly `sampled`, the free word observed with the block word.
+  // Returns 0 when the generation has moved, including when a fetch_add
+  // restored the same refcount. The caller must not CAS the block word then.
+  uint64_t try_claim_ref_epoch(uint32_t id, uint32_t actor, uint64_t sampled) {
+    if (!detail::ref_epoch_free(sampled) || actor >= kSlots) return 0;
+    const uint32_t counter =
+        static_cast<uint32_t>(slot(actor).activity.load(std::memory_order_relaxed) >> 32);
+    const uint64_t locked =
+        detail::make_ref_epoch(detail::ref_epoch_generation(sampled), actor + 1, counter);
+    uint64_t expected = sampled;
+    if (!header(id).ref_epoch.compare_exchange_strong(expected, locked, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed)) {
+      return 0;
+    }
+    return locked;
+  }
+
+  void release_ref_epoch(uint32_t id, uint64_t locked) {
+    const uint64_t unlocked =
+        detail::make_ref_epoch(detail::ref_epoch_generation(locked) + 1, 0, 0);
+    header(id).ref_epoch.compare_exchange_strong(locked, unlocked, std::memory_order_release,
+                                                 std::memory_order_relaxed);
+  }
+
+  void add_block_state(uint32_t id, uint32_t actor, uint64_t delta) {
+    const uint64_t locked = claim_ref_epoch(id, actor);
+    header(id).state.fetch_add(delta, std::memory_order_acq_rel);
+    release_ref_epoch(id, locked);
+  }
+
+  void store_block_state(uint32_t id, uint32_t actor, uint64_t value) {
+    const uint64_t locked = claim_ref_epoch(id, actor);
+    header(id).state.store(value, std::memory_order_release);
+    release_ref_epoch(id, locked);
+  }
+
+  // Installs `computed` only after claiming the generation sampled with
+  // `observed`. A false return means the generation moved or the CAS lost;
+  // the caller rescans. The block-word CAS itself is not attempted when the
+  // generation claim loses, so a restored refcount cannot make it succeed.
+  bool commit_block_count(uint32_t id, uint32_t actor, uint64_t observed, uint64_t epoch,
+                          uint64_t computed, bool push_when_zero) {
+    const uint64_t locked = try_claim_ref_epoch(id, actor, epoch);
+    if (locked == 0) return false;
+    const uint64_t now = header(id).state.load(std::memory_order_acquire);
+    if (now != observed) {
+      release_ref_epoch(id, locked);
+      return false;
+    }
+    if (computed != observed) {
+      uint64_t expected = observed;
+      if (!header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed)) {
+        release_ref_epoch(id, locked);
+        return false;
+      }
+    }
+    release_ref_epoch(id, locked);
+    if (push_when_zero && computed == 0) push_free(id);
+    return true;
+  }
+
+  void release_bits(uint32_t id, uint64_t bits, uint32_t actor) {
+    const uint64_t locked = claim_ref_epoch(id, actor);
     const uint64_t previous = header(id).state.fetch_sub(bits, std::memory_order_acq_rel);
+    release_ref_epoch(id, locked);
     if (previous == bits) {
       SHM_PUBSUB_FAULT_POINT("release.before_push");
       push_free(id);
@@ -1635,17 +1760,21 @@ class Topic {
   // reference.
   bool clear_holder(uint32_t id, uint32_t i) {
     const uint64_t bit = 1ULL << i;
+    const uint64_t locked = claim_ref_epoch(id, i);
     uint64_t state = header(id).state.load(std::memory_order_acquire);
+    bool cleared = false;
     while (state & bit) {
       if (header(id).state.compare_exchange_weak(state, state - bit, std::memory_order_acq_rel)) {
-        if (state == bit) {
-          SHM_PUBSUB_FAULT_POINT("release.before_push");
-          push_free(id);
-        }
-        return true;
+        cleared = true;
+        break;
       }
     }
-    return false;
+    release_ref_epoch(id, locked);
+    if (cleared && state == bit) {
+      SHM_PUBSUB_FAULT_POINT("release.before_push");
+      push_free(id);
+    }
+    return cleared;
   }
 
   uint64_t live_publishers() const {
@@ -1900,7 +2029,7 @@ class Topic {
   // incarnation. Idempotent: a reclaimer resuming a leave that died partway
   // finds the bits already gone and still finishes the close and the drain.
   // A non-durable group drains its backlog unless `drain` is false.
-  void leave_group(uint32_t g, uint64_t bits, bool drain) {
+  void leave_group(uint32_t g, uint64_t bits, bool drain, uint32_t actor) {
     auto& rec = group(g);
     uint64_t w = rec.membership.load(std::memory_order_acquire);
     for (;;) {
@@ -1924,7 +2053,7 @@ class Topic {
     }
     if (drain && !detail::policy_durable(rec.policy.load(std::memory_order_relaxed)) &&
         !members_of(rec.membership.load(std::memory_order_acquire))) {
-      drain_group(rec);
+      drain_group(rec, actor);
     }
   }
 
@@ -1961,7 +2090,7 @@ class Topic {
   // Never claims a cell of the current incarnation, so it is safe while a
   // new member joins. A crash between releasing a cell and dropping its
   // reference only leaks the block until recover().
-  void drain_group(GroupRecord& rec) {
+  void drain_group(GroupRecord& rec, uint32_t actor) {
     const uint64_t limit = rec.open_pos.load(std::memory_order_acquire);
     uint64_t pos;
     uint32_t id;
@@ -1970,7 +2099,7 @@ class Topic {
       SHM_PUBSUB_FAULT_POINT("group.drain_after_release");
       id = detail::cell_block(id);
       if (id < kBlockIds) {
-        release_bits(id, detail::kQueueUnit);
+        release_bits(id, detail::kQueueUnit, actor);
         rec.discarded.fetch_add(1, std::memory_order_relaxed);
       }
     }
@@ -2008,9 +2137,9 @@ class Topic {
       rec.discarded.fetch_add(1, std::memory_order_relaxed);
       status = Status::kOk;
     } else {
-      header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
+      add_block_state(id, i, detail::kQueueUnit);
       if (!rec.queue.try_enqueue(detail::make_cell(id, delivered))) {
-        header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
+        add_block_state(id, i, static_cast<uint64_t>(0) - detail::kQueueUnit);
         return Status::kQueueFull;
       }
       SHM_PUBSUB_FAULT_POINT("redeliver.after_enqueue");
@@ -2021,7 +2150,7 @@ class Topic {
     if (reclaiming) {
       clear_holder(id, i);
     } else {
-      release_bits(id, 1ULL << i);
+      release_bits(id, 1ULL << i, i);
     }
     forget_loan(i, id);
     return status;
@@ -2091,7 +2220,7 @@ class Topic {
   // and before the drop leaves an extra unit; the next recount or recover()
   // folds it, and the queued cell keeps the message.
   bool finish_pending(detail::PendingRedelivery& entry, uint32_t g, uint64_t expected,
-                      bool count_redelivery) {
+                      bool count_redelivery, uint32_t actor) {
     // Failure does not use the reloaded word, so the failure order is relaxed.
     // success=release with failure=acquire is not a C++11 pair (P0418R2).
     uint64_t seen = expected;
@@ -2102,7 +2231,7 @@ class Topic {
     }
     SHM_PUBSUB_FAULT_POINT("pending.after_cell_clear");
     const uint32_t id = detail::pending_block(expected);
-    if (id < kBlockIds) release_bits(id, detail::kQueueUnit);
+    if (id < kBlockIds) release_bits(id, detail::kQueueUnit, actor);
     if (count_redelivery) group(g).redelivered.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
@@ -2152,6 +2281,7 @@ class Topic {
       }
       SHM_PUBSUB_FAULT_POINT("pending.account_before_load");
       const uint64_t observed = header(id).state.load(std::memory_order_acquire);
+      const uint64_t epoch = header(id).ref_epoch.load(std::memory_order_acquire);
       uint32_t refs = 0;
       bool settled = true;
       for (uint32_t j = kMaxPublishers; settled && j < kSlots; ++j) {
@@ -2167,24 +2297,21 @@ class Topic {
       // Closes the snapshot. A later requeue_live would let the other
       // executor roll its temporary unit back after this read and before
       // that check, and the equal count would be wrong.
-      if (!settled || !activity_unchanged(sample)) {
+      if (!settled || !activity_unchanged(sample) ||
+          header(id).ref_epoch.load(std::memory_order_acquire) != epoch) {
         std::this_thread::yield();
         continue;
       }
       SHM_PUBSUB_FAULT_POINT("pending.account_after_close");
       const uint64_t computed = (observed & detail::kHolderMask) |
                                 (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
-      if (computed == observed) return true;
-      uint64_t expected = observed;
-      // Failure reloads `expected` and this path ignores it, so the failure
-      // order is relaxed rather than acquire. A requeue that bumped the word
-      // after the snapshot closed makes this CAS fail, and the next pass
-      // samples again.
-      if (header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
-                                                   std::memory_order_relaxed)) {
-        return true;
+      // The generation claim is the commit. A resume that corrects this word
+      // and then adds its own unit restores the refcount, but not this epoch.
+      if (!commit_block_count(id, self, observed, epoch, computed, false)) {
+        std::this_thread::yield();
+        continue;
       }
-      std::this_thread::yield();
+      return true;
     }
   }
 
@@ -2267,33 +2394,35 @@ class Topic {
   // `flushing` is the word this executor installed. The speculative ring unit
   // is added only after that word is current, and it is dropped again unless
   // the enqueue keeps it. The pending unit is dropped only by finish_pending.
-  bool enqueue_pending(detail::PendingRedelivery& entry, uint32_t g, uint64_t flushing) {
+  bool enqueue_pending(detail::PendingRedelivery& entry, uint32_t g, uint64_t flushing,
+                       uint32_t actor) {
     const uint32_t id = detail::pending_block(flushing);
     const uint32_t cell = detail::pending_cell(flushing);
     if (id >= kBlockIds) {
-      finish_pending(entry, g, flushing, false);
+      finish_pending(entry, g, flushing, false, actor);
       return true;
     }
     if (block_queued(g, id)) {
-      finish_pending(entry, g, flushing, true);
+      finish_pending(entry, g, flushing, true, actor);
       return true;
     }
-    header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
+    add_block_state(id, actor, detail::kQueueUnit);
     SHM_PUBSUB_FAULT_POINT("pending.before_enqueue");
     if (entry.state.load(std::memory_order_acquire) != flushing) {
-      if (!block_queued(g, id)) release_bits(id, detail::kQueueUnit);
+      if (!block_queued(g, id)) release_bits(id, detail::kQueueUnit, actor);
       return true;
     }
     if (!group(g).queue.try_enqueue(cell)) {
-      release_bits(id, detail::kQueueUnit);
+      release_bits(id, detail::kQueueUnit, actor);
       uint64_t seen = flushing;
       entry.state.compare_exchange_strong(
           seen, detail::pending_with_phase(flushing, detail::kPendingArmed),
           std::memory_order_release, std::memory_order_relaxed);
+      SHM_PUBSUB_FAULT_POINT("pending.after_enqueue_rollback");
       return false;
     }
     SHM_PUBSUB_FAULT_POINT("pending.after_enqueue");
-    finish_pending(entry, g, flushing, true);
+    finish_pending(entry, g, flushing, true, actor);
     return true;
   }
 
@@ -2310,13 +2439,13 @@ class Topic {
     }
     const uint32_t id = detail::pending_block(observed);
     if (id < kBlockIds && block_queued(g, id)) {
-      finish_pending(entry, g, observed, true);
+      finish_pending(entry, g, observed, true, actor);
       return FlushStep::kDone;
     }
     if (id < kBlockIds && requeue_live(id, actor, false)) return FlushStep::kSkip;
     if (id < kBlockIds && !account_block(id, kReclaimWaitNs, actor)) return FlushStep::kBlocked;
     if (entry.state.load(std::memory_order_acquire) != observed) return FlushStep::kDone;
-    return enqueue_pending(entry, g, observed) ? FlushStep::kDone : FlushStep::kBlocked;
+    return enqueue_pending(entry, g, observed, actor) ? FlushStep::kDone : FlushStep::kBlocked;
   }
 
   // `actor` must be a slot this process holds, and `counter` its activity
@@ -2351,7 +2480,7 @@ class Topic {
         end_activity(actor, *counter);
         continue;
       }
-      const bool queued = enqueue_pending(entry, g, flushing);
+      const bool queued = enqueue_pending(entry, g, flushing, actor);
       end_activity(actor, *counter);
       SHM_PUBSUB_FAULT_POINT("pending.after_flush_return");
       if (!queued) return;
@@ -2402,7 +2531,7 @@ class Topic {
   // ended. The CAS uses the word just loaded, so a row reused for another
   // group or generation is left alone. A published entry still belongs to a
   // slot holder; that slot's requeue discards it.
-  void discard_pending(uint32_t g) {
+  void discard_pending(uint32_t g, uint32_t actor) {
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
       auto& entry = region_->pending[k];
       const uint64_t state = entry.state.load(std::memory_order_acquire);
@@ -2415,7 +2544,7 @@ class Topic {
                                                std::memory_order_relaxed)) {
         continue;
       }
-      if (id < kBlockIds) release_bits(id, detail::kQueueUnit);
+      if (id < kBlockIds) release_bits(id, detail::kQueueUnit, actor);
       group(g).discarded.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -2445,12 +2574,12 @@ class Topic {
       clear |= member_bit(j);
     }
     SHM_PUBSUB_FAULT_POINT("group.before_sole_close");
-    leave_group(g, clear, false);
+    leave_group(g, clear, false, self);
     // Cells before open_pos belong to the incarnation that just ended, or to
     // none. Draining them leaves a member who joined the new incarnation in
     // place, and it also finishes a close the previous reclaimer died in.
-    drain_group(rec);
-    discard_pending(g);
+    drain_group(rec, self);
+    discard_pending(g, self);
     for (uint32_t k = kMaxPublishers; k < kSlots; ++k) {
       if (newly & (1ULL << k)) detail::ofd_lock(fd_, k, F_UNLCK);
     }
@@ -2566,7 +2695,7 @@ class Topic {
       }
       if (member) {
         begin_activity(i, counter, detail::kOpLeave, detail::kNoBlock);
-        leave_group(g, member_bit(i), true);
+        leave_group(g, member_bit(i), true, i);
         begin_activity(i, counter, detail::kOpReclaim, detail::kNoBlock);
       }
     }
@@ -2597,7 +2726,7 @@ class Topic {
     const uint32_t id = detail::activity_block(last);
     if ((op != detail::kOpPublish && op != detail::kOpRequeue) || resumed ||
         (last & detail::kActivityDropping) || id >= kBlockIds ||
-        !recount_block(id, wait_ns, 1ULL << i)) {
+        !recount_block(id, wait_ns, 1ULL << i, i)) {
       return false;
     }
     if (report) ++report->blocks_recounted;
@@ -2792,16 +2921,20 @@ class Topic {
       }
     }
     if (!recorded) return false;
+    const uint64_t locked = claim_ref_epoch(id, i);
     uint64_t state = header(id).state.load(std::memory_order_acquire);
     const uint64_t bit = 1ULL << i;
-    while (!(state & bit)) {
-      if (detail::queue_refs(state) == 0) return false;
+    bool held = (state & bit) != 0;
+    while (!held) {
+      if (detail::queue_refs(state) == 0) break;
       if (header(id).state.compare_exchange_weak(state, state + bit - detail::kQueueUnit,
                                                  std::memory_order_acq_rel)) {
-        return true;
+        held = true;
+        break;
       }
     }
-    return true;
+    release_ref_epoch(id, locked);
+    return held;
   }
 
   // True when an at-least-once claimed cell must not be queued again: it
@@ -2835,6 +2968,7 @@ class Topic {
     for (size_t k = 0; k < n; ++k) find_stuck(*queues[k], stuck);
     if (stuck.empty()) return true;
     if (!wait_for_writers(wait_ns, self)) return false;
+    const uint32_t actor = self == 0 ? 0 : static_cast<uint32_t>(__builtin_ctzll(self));
     const uint64_t live = held_elsewhere(self);
     uint64_t trusted = 0;
     for (uint32_t i = 0; i < kSlots; ++i) {
@@ -2890,7 +3024,7 @@ class Topic {
           // A death here leaves the holder bit and the loan. The next pass
           // sees the bit, releases the cell and does not drop the reference.
           SHM_PUBSUB_FAULT_POINT("repair.after_park");
-        } else if (redeliver_claimed(stuck[k].group, pos, id, delivered) == kClaimNoRoom) {
+        } else if (redeliver_claimed(stuck[k].group, pos, id, delivered, actor) == kClaimNoRoom) {
           // The ring has no free cell and this is not the member that can
           // park the reference. Leave the claim for that member's reclamation.
           continue;
@@ -2912,7 +3046,7 @@ class Topic {
           leak = true;
         }
       } else {
-        release_bits(id, detail::kQueueUnit);
+        release_bits(id, detail::kQueueUnit, actor);
       }
     }
     return true;
@@ -2927,7 +3061,8 @@ class Topic {
   // holding, is stale. kClaimNoRoom means the ring had no free cell: nothing
   // was counted and the caller must leave the claimed cell in place. A full
   // queue is not dropped_newest while the claimed cell itself is the occupancy.
-  ClaimRedelivery redeliver_claimed(uint32_t g, uint64_t pos, uint32_t id, uint32_t delivered) {
+  ClaimRedelivery redeliver_claimed(uint32_t g, uint64_t pos, uint32_t id, uint32_t delivered,
+                                    uint32_t actor) {
     auto& rec = group(g);
     const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
     const bool durable = detail::policy_durable(policy);
@@ -2942,7 +3077,7 @@ class Topic {
       rec.dead_lettered.fetch_add(1, std::memory_order_relaxed);
       return kClaimRetired;
     }
-    header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
+    add_block_state(id, actor, detail::kQueueUnit);
     const uint32_t cell = detail::make_cell(id, delivered);
     const GroupEnqueue queued = durable ? (rec.queue.try_enqueue(cell) ? kGroupQueued : kGroupFull)
                                         : enqueue_in_incarnation(rec, cell, seen.epoch);
@@ -2950,7 +3085,7 @@ class Topic {
       rec.redelivered.fetch_add(1, std::memory_order_relaxed);
       return kClaimQueued;
     }
-    header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
+    add_block_state(id, actor, static_cast<uint64_t>(0) - detail::kQueueUnit);
     if (queued == kGroupWithdrawn) {
       rec.discarded.fetch_add(1, std::memory_order_relaxed);
       return kClaimRetired;
@@ -3018,7 +3153,7 @@ class Topic {
   // placed in a queue. A concurrent conversion changes the state word and
   // fails the CAS, so the count and the CAS agree. Refuses while a live
   // endpoint holds the block, since a holder can requeue it.
-  bool recount_block(uint32_t id, uint64_t wait_ns, uint64_t self) {
+  bool recount_block(uint32_t id, uint64_t wait_ns, uint64_t self, uint32_t actor) {
     const uint64_t deadline = detail::monotonic_ns() + wait_ns;
     for (;;) {
       if (detail::monotonic_ns() > deadline) return false;
@@ -3030,6 +3165,7 @@ class Topic {
       if (requeue_live(id, kSlots, false)) return false;
       const uint64_t live = held_elsewhere(self);
       const uint64_t observed = header(id).state.load(std::memory_order_acquire);
+      const uint64_t epoch = header(id).ref_epoch.load(std::memory_order_acquire);
       // Zero means released, perhaps not yet pushed: only recover() can tell.
       if (observed == 0) return false;
       bool settled = (observed & detail::kHolderMask & live) == 0;
@@ -3044,21 +3180,21 @@ class Topic {
         settled = count_refs(group(g).queue, id, refs);
       }
       if (settled) refs += pending_count(id);
-      if (!settled || !activity_unchanged(sample)) {
+      if (!settled || !activity_unchanged(sample) ||
+          header(id).ref_epoch.load(std::memory_order_acquire) != epoch) {
         std::this_thread::yield();
         continue;
       }
       const uint64_t computed = (observed & detail::kHolderMask) |
                                 (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
-      if (computed == observed) return true;
-      uint64_t expected = observed;
-      SHM_PUBSUB_FAULT_POINT("recount.before_cas");
-      if (header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
-                                                   std::memory_order_relaxed)) {
-        if (computed == 0) push_free(id);
-        return true;
+      if (computed != observed) SHM_PUBSUB_FAULT_POINT("recount.before_cas");
+      // Claiming `epoch` is what makes a restored refcount lose. The block
+      // CAS runs only after that claim.
+      if (!commit_block_count(id, actor, observed, epoch, computed, true)) {
+        std::this_thread::yield();
+        continue;
       }
-      std::this_thread::yield();
+      return true;
     }
   }
 
@@ -3083,7 +3219,7 @@ class Topic {
       // the reference into its holder bit, or a dropping publisher died
       // before releasing the cell (it drops the reference afterwards).
       if (id < kBlockIds && !(header(id).state.load(std::memory_order_acquire) & (1ULL << owner))) {
-        release_bits(id, detail::kQueueUnit);
+        release_bits(id, detail::kQueueUnit, owner);
       }
     }
     for (uint64_t pos = d; pos < e && pos - d <= kQueueCapacity; ++pos) {
@@ -3097,7 +3233,7 @@ class Topic {
         continue;
       }
       SHM_PUBSUB_FAULT_POINT("reclaim.after_mark");
-      if (id < kBlockIds) release_bits(id, detail::kQueueUnit);
+      if (id < kBlockIds) release_bits(id, detail::kQueueUnit, owner);
     }
   }
 
@@ -3147,7 +3283,7 @@ class Topic {
     }
   }
 
-  Status repair(uint64_t live, RecoveryReport& rep) {
+  Status repair(uint64_t live, RecoveryReport& rep, uint32_t actor) {
     uint64_t activity[kSlots] = {};
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (!(live & (1ULL << i))) continue;
@@ -3155,6 +3291,7 @@ class Topic {
       if (detail::activity_op(activity[i]) != detail::kOpIdle) return Status::kBusy;
     }
     std::vector<uint64_t> states(kBlockIds);
+    std::vector<uint64_t> epochs(kBlockIds);
     std::vector<uint32_t> refs(kBlockIds, 0);
     std::vector<char> in_free(kBlockIds, 0);
     std::vector<CellFix> fixes;
@@ -3171,6 +3308,7 @@ class Topic {
     if (!list_ok) ++rep.inconsistencies;
     for (uint32_t id = 0; id < kBlockIds; ++id) {
       states[id] = header(id).state.load(std::memory_order_acquire);
+      epochs[id] = header(id).ref_epoch.load(std::memory_order_acquire);
     }
     for (uint32_t j = kMaxPublishers; j < kSlots; ++j) {
       if (detail::lifecycle_state(slot(j).lifecycle.load(std::memory_order_acquire)) !=
@@ -3230,7 +3368,7 @@ class Topic {
       const uint64_t stale = members_of(w) & ~live_members;
       // Ends the incarnation if no live member is left, and finishes a close
       // whose leave died. The reference counts above assume nothing drains.
-      if (stale || (w & detail::kGroupClosing)) leave_group(g, stale, false);
+      if (stale || (w & detail::kGroupClosing)) leave_group(g, stale, false, actor);
       if (stale) ++rep.members_cleared;
     }
     const uint64_t holders = live & detail::kHolderMask;
@@ -3243,15 +3381,11 @@ class Topic {
         continue;
       }
       if (computed == observed && computed != 0) continue;
-      uint64_t expected = observed;
-      if (!header(id).state.compare_exchange_strong(expected, computed,
-                                                    std::memory_order_acq_rel)) {
-        continue;
-      }
+      if (!commit_block_count(id, actor, observed, epochs[id], computed, false)) continue;
       if (computed == 0) {
         push_free(id, true);
         ++rep.orphans_freed;
-      } else {
+      } else if (computed != observed) {
         ++rep.states_repaired;
       }
     }
@@ -3381,6 +3515,7 @@ class Topic {
   std::atomic<uint64_t> next_heal_ns_{0};
   std::atomic<uint64_t> next_pool_heal_ns_{0};
   int fd_ = -1;
+  int probe_fd_ = -1;
   Region* region_ = nullptr;
   char* blocks_ = nullptr;
   std::mutex mutex_;
