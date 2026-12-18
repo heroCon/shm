@@ -117,6 +117,19 @@ static void crash_claimed_alo(const shm_pubsub::Options& o, int ready_fd);
     }
     child("take.after_convert:1", crash_hold);
     topic.collect_garbage();
+    // Sealing a non-durable group discards a dead hold without queueing it, so
+    // the collects above no longer reach redeliver.after_enqueue. A live
+    // member handing its loan back does, and leaving afterwards drains that
+    // cell (group.drain_after_release).
+    {
+      SubscriberOptions again;
+      again.group = 2;
+      again.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+      Topic::Subscriber member(topic, again);
+      if (pub.publish_copy("r", 1).delivered < 1) _exit(17);
+      Topic::ReadLoan loan;
+      if (member.take(loan) != Status::kOk || loan.requeue() != Status::kOk) _exit(18);
+    }
   }
   _exit(0);
 }

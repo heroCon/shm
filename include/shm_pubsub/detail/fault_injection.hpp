@@ -39,6 +39,7 @@ constexpr const char* kFaultPoints[] = {
     "group.drain_after_release",
     "group.before_reconcile",
     "group.after_recheck",
+    "group.before_sole_close",
 };
 constexpr size_t kFaultPointCount = sizeof(kFaultPoints) / sizeof(kFaultPoints[0]);
 
