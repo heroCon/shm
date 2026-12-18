@@ -29,7 +29,7 @@ bounded, the budget means the pool cannot run dry no matter how slowly subscribe
 `kPoolExhausted` therefore indicates leaked blocks, which `loan()` tries to recover
 before it reports the status.
 
-The region header stores a hash of the configuration and the layout version (7). An
+The region header stores a hash of the configuration and the layout version (9). An
 attach with a different `Config` or layout throws `std::runtime_error`.
 
 ## Publishing
@@ -79,6 +79,11 @@ missed messages, through a full queue, `kDropOldest`, or a group sibling taking 
   on redelivery and counts it in `GroupInfo::dead_lettered`. `ReadLoan::delivery_count()`
   is 1 the first time and higher after a redelivery. `ReadLoan::requeue()` hands a
   group message back; `kQueueFull` keeps the loan, `kDeadLettered` consumes it.
+  The loan records the incarnation that took it. `requeue()` of a non-durable
+  loan from an incarnation that has ended discards it (`GroupInfo::discarded`)
+  instead of delivering it to the next incarnation, including when the holder
+  has already exited and `collect_garbage()` is the one returning the loan.
+  A durable loan is still queued.
 
 A group's policy is fixed by its first member for the lifetime of the region. A later
 member whose options differ is rejected with `std::invalid_argument`, instead of
@@ -96,7 +101,14 @@ so `GroupInfo::members` is always the number of member slots. `GroupInfo` also r
 
 **Group incarnations.** A group is *open* from the moment a member joins an empty group
 until its last member leaves; that span is one incarnation, numbered by
-`GroupInfo::epoch`, which advances each time the last member leaves. A publish targets
+`GroupInfo::epoch`, a 64-bit counter which advances each time the last member leaves.
+The membership word also stores the low bits of that counter (everything above the
+member bitmap and below the closing flag) so the last leave can publish the new tag in
+the same atomic step as clearing the member bit. The counter is caught up before the
+group reopens. A configuration that leaves only 8 tag bits (55 subscriber slots) therefore
+does not treat 256 leave/rejoin cycles as the original incarnation. The default 16
+subscriber slots leave a 47-bit tag; publishers compare the counter in every
+configuration. A publish targets
 the incarnation it observed, reserves a cell in the group queue, and then checks again.
 If the incarnation ended or was replaced in between, the publisher withdraws the
 message: the cell becomes a skipped tombstone, the group does not count as a target, and
@@ -127,9 +139,14 @@ last member left lands in the queue behind the leave.
   retry, it is dropped as newest (`kQueueFull`, counted in `dropped_newest`), never
   withdrawn; a non-durable group withdraws it. Members wait behind a marked cell while
   its publisher decides, as they wait behind a reserved one; a dead publisher's mark is
-  undone by `collect_garbage()` or `recover()`. While a member is in the middle of an
-  operation, such as a take that met a marked head, `recover()` and the full-repair
-  fallback of `collect_garbage()` may return `kBusy`; retry them. A `kBlock` publisher
+undone by `collect_garbage()` or `recover()`. While a member is in the middle of an
+operation, such as a take that met a marked head, `recover()` and the full-repair
+fallback of `collect_garbage()` may return `kBusy`; retry them. The same `kBusy`
+is returned when a dead at-least-once member still holds a message and the group
+queue has no free cell: the hold is left in place (it is not freed and not
+counted in `dropped_newest`), so a later call after a consumer drains a cell
+can put the message back. `collect_garbage()` that falls through to `recover()`
+does the same. A `kBlock` publisher
   waiting for room is woken when its incarnation ends and returns at once with the
   message withdrawn (`kNoSubscribers` if no other target took it), not `kTimedOut`. A
   withdrawal wakes readers waiting behind the withdrawn cell.
@@ -162,6 +179,10 @@ last member left lands in the queue behind the leave.
 - Delivery is at most once per private subscriber. A group is at most once unless its
   policy says `kAtLeastOnce`, in which case a message a member was holding or had
   claimed when it died is delivered again, and `requeue()` asks for that explicitly.
+  A claimed cell is parked on that member before it is released, so a full queue
+  redelivers it into the freed cell instead of counting `dropped_newest`. A hold
+  in another group that shares the block is not that conversion: each group
+  still receives its own copy.
   Reconnecting creates a new slot generation and does not replay a non-durable group's
   history.
 - `Options::self_heal` (default on) lets an endpoint that observes a stalled queue, a

@@ -6,7 +6,7 @@ The process that wins `shm_open(O_CREAT | O_EXCL)` sizes the object, applies
 `Options::mode` with `fchmod` (the umask would otherwise narrow it), constructs the
 region and publishes `READY` with a release store. Other processes wait up to
 `Options::initialization_timeout` for the expected size and for `READY`, then compare
-the magic, layout version (7), size and `Config` hash. A mismatch throws; nothing in the
+the magic, layout version (9), size and `Config` hash. A mismatch throws; nothing in the
 region is modified.
 
 If the creator dies before `READY`, attachers time out. Remove the name with
@@ -27,6 +27,12 @@ PID check is involved, so PID reuse cannot confuse it.
 - `SIGSTOP` keeps a slot alive. A stopped process in the middle of an operation also
   makes `recover()` report `kBusy` until it continues or dies.
 - Several endpoints in one process are independent; each has its own description.
+- An endpoint compares that descriptor with the topic's (`st_dev` and `st_ino`).
+  If the name was unlinked or now names a new region, the endpoint reopens the
+  object the topic already mapped (`/proc/self/fd/N`, a new description, not
+  `dup`). That descriptor is close-on-exec, as `shm_open` is, so a later
+  `exec` does not keep the slot lock. A subscriber created on the old mapping
+  stays live there; `collect_garbage()` on that mapping does not reclaim it.
 
 Slots carry a generation that changes on every reuse, and a per-slot activity word (see
 [crash consistency](crash-consistency.md)) whose counter never restarts.

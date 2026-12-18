@@ -31,10 +31,14 @@ process death, so locking the byte proves the owner is gone (see
 `fetch_or` / `fetch_and`, so a member killed at any point leaves the bitmap either with
 or without its bit, never half updated; reclamation clears the bit and `recover()`
 clears bits of dead slots. (0.3 used a member flag plus a counter; a crash between the
-two left the counter permanently wrong.) The bitmap shares a word with the group's
-epoch and a `closing` flag. The last leaver clears its bit, advances the epoch and sets
-`closing` in one CAS, then raises the group's `open_pos` (the queue position where the
-next incarnation starts) and clears `closing`. If it dies in between, the next joiner,
+two left the counter permanently wrong.) The bitmap shares a word with a tag of the group's
+epoch and a `closing` flag. The incarnation number itself is a separate 64-bit counter
+(`GroupInfo::epoch`). The last leaver clears its bit, advances the tag and sets
+`closing` in one CAS. Before `closing` is cleared, that counter is caught up to the tag,
+then the group's `open_pos` (the queue position where the next incarnation starts) is
+raised and `closing` is cleared. A tag only 8 bits wide, which is what 55 subscriber
+slots leave, does not alias after 256 leave/rejoin cycles; the default 16 subscriber
+slots leave a 47-bit tag and are not that case. If the leaver dies in between, the next joiner,
 reclaimer or `recover()` finishes the close, so a group is never left stuck closing and
 a later member never inherits the dead incarnation's messages. A non-durable member
 that is killed while discarding a stale cell is repaired like any other claimed cell.
@@ -69,7 +73,11 @@ queue cells they left behind. It does not need a quiescent topic. It waits, boun
 - the block a dead publisher was delivering is recounted from the queues and its word
   is installed by CAS (`blocks_recounted`);
 - a dead member of an at-least-once group has each held block put back on the group
-  queue before its holder bit is cleared.
+  queue before its holder bit is cleared. A cell that member claimed but did not
+  convert is parked onto its holder bit before the cell is released
+  (`repair.after_park`), so the message can be queued into the cell it was
+  occupying. That is not a `dropped_newest`. A death after the park and before
+  the release retries: the holder bit is already there.
 
 If a wait times out the slot stays `RECLAIMING` and the next pass resumes it. Where a
 dead owner may have leaked a block that this pass cannot attribute, it sets a shared
@@ -83,7 +91,9 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 `recover()` is unchanged in shape:
 
 1. takes the maintenance lock byte, then locks every slot byte it can; those slots are
-   dead and are reclaimed;
+   dead and are reclaimed. If a reclamation cannot finish because an at-least-once
+   hold has nowhere to go in a full group queue, `recover()` returns `kBusy` here
+   and does not rebuild block words, so that hold survives for a retry;
 2. reads the activity words of the live slots, scans the free list, every block word and
    every queue, then reads the activity words again; any non-idle or changed word
    returns `kBusy`;
@@ -156,7 +166,9 @@ killing it, and uses the hook-only point `repair.waiting_for_writers` to resume 
 a reclaimer waits for its take to end. `group_epoch_test` kills at the incarnation
 points the generic victim does not reach: `queue.before_reserve`, `group.after_close`,
 `group.before_reopen`, `drop_oldest.before_claim`, `drop_oldest.after_confirm`,
-`take.stale_marked` and `take.stale_released`.
+`take.stale_marked` and `take.stale_released`. `delivery_regression_test` reaches
+`repair.after_park`, which sits between parking a claimed at-least-once reference
+on the dead member and releasing that cell.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep

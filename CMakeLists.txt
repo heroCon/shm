@@ -52,7 +52,8 @@ if(SHM_PUBSUB_BUILD_TESTS)
                        fairness_test wakeup_test crash_leak_test crash_matrix_test stress_test
                        wait_set_test header_collision_test membership_test
                        slot_contention_test local_repair_test work_queue_test
-                       chaos_test typed_test io_uring_test group_epoch_test)
+                       chaos_test typed_test io_uring_test group_epoch_test
+                       delivery_regression_test)
   foreach(test ${SHM_PUBSUB_TESTS})
     add_executable(${test} tests/${test}.cpp)
     shm_pubsub_internal_target(${test})
@@ -63,6 +64,7 @@ if(SHM_PUBSUB_BUILD_TESTS)
   target_compile_definitions(local_repair_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(work_queue_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(group_epoch_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  target_compile_definitions(delivery_regression_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   # The path taken with UAPI headers older than Linux 6.7, on any build host.
   add_executable(io_uring_off_test tests/io_uring_test.cpp)
   shm_pubsub_internal_target(io_uring_off_test)

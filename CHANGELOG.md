@@ -2,11 +2,50 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 7); 0.3 and 0.4 processes cannot
+This release changes the shared-memory layout (layout 9); 0.3 and 0.4 processes cannot
 share a region. Source changes are small: see the migration notes below.
 
 ### Fixed
 
+- A group whose subscriber slots leave only 8 bits of epoch tag (55 subscribers)
+  treated 256 leave/rejoin cycles as the original incarnation, so a publish that
+  had already sampled that incarnation was delivered to the new one. The
+  incarnation number is now a 64-bit counter (layout 9); the membership word keeps
+  the low bits as a tag and the counter is caught up before the group reopens.
+  A helper that passed the close and resumes after later leave/rejoin cycles
+  does not advance that counter: the tag can wrap back to the same bits, and
+  moving it then makes every publish withdraw. The default 16-subscriber
+  configuration was not affected. Layout 8 regions are rejected.
+- Creating a subscriber on a topic that still mapped a region, after another
+  topic had unlinked that name and a new region had been created with it,
+  locked the new region. The old mapping then reported the slot `live=0` and
+  `collect_garbage()` reclaimed it. The endpoint now checks `st_dev`/`st_ino`
+  and, when the name was replaced, locks the object the topic already mapped.
+  The descriptor opened for that object is close-on-exec, so a later `exec`
+  does not keep the slot lock.
+- A non-durable group's last member could hand its loan to the next incarnation,
+  either by `requeue()` after `unsubscribe()` or by dying so that
+  `collect_garbage()` redelivered it. The loan did not remember which
+  incarnation took it. Each loan now stores that epoch; an old
+  non-durable loan is discarded and counted, and a durable loan is still
+  delivered. The stored value is the 64-bit incarnation counter.
+- Resolving a claimed cell treated any dead holder of the block as proof that
+  this claim had been converted. A sibling group holding the same block made
+  the other group's copy disappear: the cell was released, the queue reference
+  was left for `recover()` to drop, and that group never saw the message.
+  Only a dead member of the same group counts as that claim's conversion.
+- Reclaiming a claimed at-least-once cell tried to queue a second copy before
+  releasing the cell. On a full queue that copy became `dropped_newest` and
+  the original reference was then dropped, so both `collect_garbage()` and
+  `recover()` lost the message. The reference is parked on the dead member
+  first, the cell is released, and the message is queued into the freed cell.
+  A full ring is not counted as `dropped_newest`.
+- `recover()` dropped a message a dead at-least-once member was still holding when
+  the group queue was full: the full repair keeps only live slots' holder bits, so
+  the block was freed and the message never came back (`dropped_newest` stayed 0).
+  `recover()` now returns `kBusy` and leaves the hold until a later call has room,
+  including when `collect_garbage()` runs that repair because a reclamation may
+  have leaked a block.
 - `single_include/shm_pubsub.hpp` and `shm_pubsub/io_uring.hpp` failed to compile with
   UAPI headers older than Linux 6.7, such as Ubuntu 22.04's, which lack
   `IORING_OP_FUTEX_WAIT`, `FUTEX2_SIZE_U32` and the SQE's `futex_flags` and `addr3`.
@@ -112,8 +151,8 @@ share a region. Source changes are small: see the migration notes below.
 | Custom `Config` deriving from `DefaultConfig` | Unchanged; it inherits `kTimestamps = true` |
 
 Stop every 0.3 process before starting 0.4 on the same name, then call
-`Topic<>::destroy(name)` or use a new name; a 0.4 process refuses to attach to a layout-5
-or layout-6 region.
+`Topic<>::destroy(name)` or use a new name; a 0.4 process refuses to attach to a region
+from an earlier layout (through layout 8).
 
 ## 0.3.0 - Unreleased
 

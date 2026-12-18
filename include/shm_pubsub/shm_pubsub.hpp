@@ -12,6 +12,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -220,7 +221,10 @@ class Topic {
     // Group members only: hands the message back to the group queue for
     // another delivery and consumes the loan. kDeadLettered: the group's
     // max_deliveries was reached, so the message was dropped (and the loan
-    // consumed). kQueueFull: nothing changed; the loan is kept.
+    // consumed). kQueueFull: nothing changed; the loan is kept. A non-durable
+    // loan taken in an incarnation that has since ended is discarded (counted
+    // in GroupInfo::discarded) and kOk is returned; a durable loan is queued
+    // for whatever incarnation is current.
     Status requeue() {
       if (!owner_) return Status::kInvalidArgument;
       const Status status = owner_->requeue_loan(id_, delivery_);
@@ -399,7 +403,7 @@ class Topic {
       // Per kBlock group, the first message that found its queue full; it
       // and every later message wait for room after this pass, in order.
       size_t blocked_from[kMaxGroups + 1];
-      // The membership word each group was targeted with; later messages of
+      // The incarnation counter each group was targeted with; later messages of
       // a blocked group stay bound to the incarnation the first one saw.
       uint64_t blocked_seen[kMaxGroups + 1] = {};
       for (uint32_t g = 0; g <= kMaxGroups; ++g) blocked_from[g] = count;
@@ -422,12 +426,12 @@ class Topic {
         for (uint32_t g = 1; g <= kMaxGroups; ++g) {
           auto& group = topic_->group(g);
           if (blocked_from[g] < k) continue;
-          const uint64_t seen = group.membership.load(std::memory_order_acquire);
-          if (!members_of(seen)) continue;
+          const Incarnation seen = topic_->load_incarnation(group);
+          if (!members_of(seen.membership)) continue;
           const Overflow overflow = static_cast<Overflow>(
               detail::policy_overflow(group.policy.load(std::memory_order_relaxed)));
           const Outcome outcome = deliver(group.queue, id, overflow, group.dropped_newest,
-                                          group.dropped_oldest, r, &group, seen);
+                                          group.dropped_oldest, r, &group, seen.epoch);
           // A withdrawn message found the group's incarnation over: it had no
           // members to offer the message to.
           if (outcome == kWithdrawn) continue;
@@ -437,7 +441,7 @@ class Topic {
             ++group_wakes[g];
           } else if (overflow == Overflow::kBlock) {
             blocked_from[g] = k;
-            blocked_seen[g] = seen;
+            blocked_seen[g] = seen.epoch;
             any_blocked = true;
           }
         }
@@ -540,9 +544,7 @@ class Topic {
         end();
         const bool ok = outcome == kQueued;
         const uint64_t now = detail::monotonic_ns();
-        const uint64_t current = group.membership.load(std::memory_order_seq_cst);
-        const bool ended =
-            outcome == kWithdrawn || !members_of(current) || epoch_of(current) != epoch_of(seen);
+        const bool ended = outcome == kWithdrawn || !topic_->same_incarnation(group, seen);
         if (ok || now >= deadline || ended) {
           w.waiters.fetch_sub(1, std::memory_order_release);
           if (ok) {
@@ -574,7 +576,7 @@ class Topic {
         return false;
       }
       SHM_PUBSUB_FAULT_POINT("loan.after_pop");
-      topic_->record_loan(slot_, id);
+      topic_->record_loan(slot_, id, 0);
       detail::BlockHeader& h = topic_->header(id);
       h.state.store(1ULL << slot_, std::memory_order_release);
       h.size = static_cast<uint32_t>(size);
@@ -588,8 +590,8 @@ class Topic {
 
     enum Outcome { kQueued, kNotQueued, kWithdrawn };
 
-    // `group` is set for a group queue, with the membership word the
-    // publisher saw when it chose the group as a target.
+    // `group` is set for a group queue. `seen` is the incarnation counter the
+    // publisher sampled when it chose the group as a target.
     template <class Queue>
     Outcome deliver(Queue& queue, uint32_t id, Overflow overflow,
                     std::atomic<uint64_t>& dropped_newest, std::atomic<uint64_t>& dropped_oldest,
@@ -825,7 +827,11 @@ class Topic {
         }
         // One atomic step turns the queue reference into this slot's holder
         // bit, so a crash leaves exactly one of the two.
-        topic_->record_loan(slot_, cell);
+        uint64_t epoch = 0;
+        if (group_) {
+          epoch = topic_->group(group_).epoch.load(std::memory_order_acquire);
+        }
+        topic_->record_loan(slot_, cell, epoch);
         topic_->header(id).state.fetch_add((1ULL << slot_) - detail::kQueueUnit,
                                            std::memory_order_acq_rel);
         SHM_PUBSUB_FAULT_POINT("take.after_convert");
@@ -993,7 +999,18 @@ class Topic {
     Status requeue_loan(uint32_t id, uint32_t delivered) {
       if (!group_) return Status::kInvalidArgument;
       begin(detail::kOpRequeue, id);
-      const Status status = topic_->redeliver(group_, id, delivered, slot_, false);
+      uint64_t epoch = 0;
+      bool found = false;
+      auto& held = topic_->slot(slot_);
+      for (uint32_t k = 0; k < kLoanEntries; ++k) {
+        const uint32_t entry = held.held[k].cell.load(std::memory_order_acquire);
+        if (entry != detail::kNoEntry && detail::cell_block(entry) == id) {
+          epoch = held.held[k].epoch.load(std::memory_order_relaxed);
+          found = true;
+          break;
+        }
+      }
+      const Status status = topic_->redeliver(group_, id, delivered, slot_, false, epoch, found);
       end();
       if (status == Status::kQueueFull) return status;
       --held_;
@@ -1054,7 +1071,7 @@ class Topic {
     uint64_t dropped_oldest;
     uint64_t redelivered;
     uint64_t dead_lettered;
-    // Advances each time the last member leaves; names the incarnation.
+    // 64-bit incarnation counter. Advances each time the last member leaves.
     uint64_t epoch;
     // Messages dropped because the incarnation they were queued for ended.
     uint64_t discarded;
@@ -1116,7 +1133,10 @@ class Topic {
   // Full consistency check and repair. Reclaims dead slots, then rebuilds
   // every block's reference word from the queues and the live holders, frees
   // orphaned blocks, fills queue holes left by dead producers and releases
-  // cells claimed by dead consumers. The repair needs a window in which no
+  // cells claimed by dead consumers. Returns kBusy, without rebuilding
+  // reference words, when a dead at-least-once member still holds a message
+  // and its group queue has no free cell: the hold stays until a later call,
+  // after a consumer has drained room. The repair needs a window in which no
   // live endpoint is mid-operation; returns kBusy when it sees none.
   Status recover(RecoveryReport* report = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1373,17 +1393,28 @@ class Topic {
     if (detail::ofd_lock(fd_, detail::kMaintenanceByte, F_WRLCK) != 0) return Status::kBusy;
     bool locked[kSlots];
     uint64_t live = 0;
+    // A dead at-least-once member can still hold a message the group queue
+    // has no room for. repair() keeps holder bits of live slots only, so
+    // running it would free that block. Leave the hold and ask for a retry
+    // after a consumer has drained a cell.
+    bool requeue_pending = false;
     for (uint32_t i = 0; i < kSlots; ++i) {
       locked[i] = detail::ofd_lock(fd_, i, F_WRLCK) == 0;
       if (!locked[i]) {
         live |= 1ULL << i;
-      } else if (detail::lifecycle_state(slot(i).lifecycle.load(std::memory_order_acquire)) !=
-                     detail::kSlotFree &&
-                 reclaim_slot(i, &rep, wait_ns, false, nullptr)) {
+        continue;
+      }
+      if (detail::lifecycle_state(slot(i).lifecycle.load(std::memory_order_acquire)) ==
+          detail::kSlotFree) {
+        continue;
+      }
+      if (reclaim_slot(i, &rep, wait_ns, false, nullptr)) {
         ++rep.slots_reclaimed;
+      } else {
+        requeue_pending = true;
       }
     }
-    const Status status = repair(live, rep);
+    const Status status = requeue_pending ? Status::kBusy : repair(live, rep);
     if (status == Status::kOk) region_->repair_pending.store(0, std::memory_order_relaxed);
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (locked[i]) detail::ofd_lock(fd_, i, F_UNLCK);
@@ -1405,10 +1436,34 @@ class Topic {
     }
   }
 
-  int open_endpoint_fd() const {
-    const int fd = shm_open(options_.name.c_str(), O_RDWR, 0);
-    if (fd < 0) throw_errno("shm_open");
+  static bool same_file(int a, int b) {
+    struct stat left {};
+    struct stat right {};
+    return fstat(a, &left) == 0 && fstat(b, &right) == 0 && left.st_dev == right.st_dev &&
+           left.st_ino == right.st_ino;
+  }
+
+  // A new open file description for the object this topic mapped. dup() would
+  // share the description, and with it the OFD locks.
+  int reopen_mapped() const {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd_);
+    // shm_open sets close-on-exec. This path must too: an inherited description
+    // keeps the slot lock, so collect_garbage() treats the endpoint as live
+    // for as long as the program that inherited it runs.
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) throw_errno("open");
     return fd;
+  }
+
+  // Locks must land on the object this topic mapped. shm_open by name follows
+  // a replaced name: the endpoint would lock the new region while liveness is
+  // checked on the old one, and collect_garbage() would reclaim a live slot.
+  int open_endpoint_fd() const {
+    const int named = shm_open(options_.name.c_str(), O_RDWR, 0);
+    if (named >= 0 && same_file(fd_, named)) return named;
+    if (named >= 0) close(named);
+    return reopen_mapped();
   }
 
   // Locks a free slot byte with the endpoint's own description, reclaiming
@@ -1544,11 +1599,15 @@ class Topic {
     return false;
   }
 
-  void record_loan(uint32_t i, uint32_t id) {
+  // `epoch` is the group incarnation this take belongs to. It is stored before
+  // the cell word is published, so recovery after this process dies can still
+  // tell an old non-durable loan from the group's current incarnation.
+  void record_loan(uint32_t i, uint32_t cell, uint64_t epoch) {
     auto& s = slot(i);
     for (uint32_t k = 0; k < kLoanEntries; ++k) {
-      if (s.held[k].load(std::memory_order_relaxed) == detail::kNoEntry) {
-        s.held[k].store(id, std::memory_order_relaxed);
+      if (s.held[k].cell.load(std::memory_order_relaxed) == detail::kNoEntry) {
+        s.held[k].epoch.store(epoch, std::memory_order_relaxed);
+        s.held[k].cell.store(cell, std::memory_order_release);
         return;
       }
     }
@@ -1556,9 +1615,9 @@ class Topic {
   void forget_loan(uint32_t i, uint32_t id) {
     auto& s = slot(i);
     for (uint32_t k = 0; k < kLoanEntries; ++k) {
-      const uint32_t entry = s.held[k].load(std::memory_order_relaxed);
+      const uint32_t entry = s.held[k].cell.load(std::memory_order_relaxed);
       if (entry != detail::kNoEntry && detail::cell_block(entry) == id) {
-        s.held[k].store(detail::kNoEntry, std::memory_order_relaxed);
+        s.held[k].cell.store(detail::kNoEntry, std::memory_order_relaxed);
         return;
       }
     }
@@ -1584,30 +1643,103 @@ class Topic {
   }
 
   // Incarnations. A group's incarnation starts when a member joins a
-  // memberless group and ends when its last member leaves, which advances the
-  // epoch in the membership word. A message belongs to the incarnation that
-  // the publisher saw both before reserving its cell and after: the recheck
-  // in enqueue_in_incarnation() and the enqueue_pos sample in finish_close()
-  // are ordered by seq_cst, so a cell kept for an incarnation lies before
-  // the open_pos of every later one, and a cell after it was kept for that
-  // later incarnation. Non-durable members discard cells before open_pos.
+  // memberless group and ends when its last member leaves. The membership
+  // word carries a tag of that epoch (however many bits fit above the member
+  // bitmap); GroupRecord::epoch is the counter publishers and loans compare.
+  // finish_close catches the counter up before the group reopens, so a tag
+  // that wraps (8 bits at 55 subscriber slots, after 256 cycles) still names
+  // a different incarnation. A message belongs to the incarnation that the
+  // publisher saw both before reserving its cell and after: the recheck in
+  // enqueue_in_incarnation() and the enqueue_pos sample in finish_close() are
+  // ordered by seq_cst, so a cell kept for an incarnation lies before the
+  // open_pos of every later one, and a cell after it was kept for that later
+  // incarnation. Non-durable members discard cells before open_pos.
+
+  struct Incarnation {
+    uint64_t membership;
+    uint64_t epoch;
+  };
+
+  // A consistent (membership, counter) pair. Retries while finish_close is
+  // catching the counter up to the tag. Gives up as "no members" rather than
+  // return a torn pair a later incarnation could alias.
+  Incarnation load_incarnation(GroupRecord& rec) {
+    const uint64_t mask = detail::group_epoch_mask(kMaxSubscribers);
+    for (int i = 0; i < 64; ++i) {
+      const uint64_t epoch = rec.epoch.load(std::memory_order_acquire);
+      const uint64_t membership = rec.membership.load(std::memory_order_acquire);
+      const uint64_t again = rec.epoch.load(std::memory_order_acquire);
+      if (epoch == again && (epoch & mask) == epoch_of(membership)) {
+        return Incarnation{membership, epoch};
+      }
+    }
+    return Incarnation{0, 0};
+  }
+
+  // The incarnation `seen_epoch` names is still the open one. A tag that does
+  // not yet match the counter (finish_close has not caught up) is not that
+  // incarnation: withdrawing is safe, delivering would alias a wrapped tag.
+  bool same_incarnation(GroupRecord& rec, uint64_t seen_epoch) {
+    const uint64_t membership = rec.membership.load(std::memory_order_seq_cst);
+    const uint64_t epoch = rec.epoch.load(std::memory_order_seq_cst);
+    if (!members_of(membership)) return false;
+    if ((epoch & detail::group_epoch_mask(kMaxSubscribers)) != epoch_of(membership)) return false;
+    return epoch == seen_epoch;
+  }
+
+  // A non-durable loan is current only when the counter still names the
+  // incarnation stored on the loan. A mismatched tag means the last leave has
+  // already published the next incarnation and the counter has not caught up;
+  // that loan is stale.
+  bool loan_is_current(GroupRecord& rec, uint64_t loan_epoch) {
+    const uint64_t membership = rec.membership.load(std::memory_order_acquire);
+    const uint64_t epoch = rec.epoch.load(std::memory_order_acquire);
+    if ((epoch & detail::group_epoch_mask(kMaxSubscribers)) != epoch_of(membership)) return false;
+    return epoch == loan_epoch;
+  }
+
+  // The last leave publishes the new tag in the membership word and then
+  // calls finish_close. The counter lags that tag by at most one while this
+  // close is still the installed word. A helper can pass the confirming CAS
+  // and pause; another helper finishes the close, and later closes can wrap
+  // the tag back to the same bits. Advancing from that stale word would skip
+  // a counter value the current members still occupy.
+  void reconcile_epoch(GroupRecord& rec, uint64_t word) {
+    SHM_PUBSUB_FAULT_POINT("group.before_reconcile");
+    const uint64_t low = epoch_of(word);
+    const uint64_t mask = detail::group_epoch_mask(kMaxSubscribers);
+    uint64_t wide = rec.epoch.load(std::memory_order_relaxed);
+    for (;;) {
+      // Re-read immediately before the increment. Once the word has been
+      // replaced, `low` can alias a later incarnation and must not move it.
+      if (rec.membership.load(std::memory_order_seq_cst) != word) return;
+      if ((wide & mask) == low) return;
+      const uint64_t next = wide + 1;
+      if ((next & mask) != low) return;
+      if (rec.membership.load(std::memory_order_seq_cst) != word) return;
+      if (rec.epoch.compare_exchange_weak(wide, next, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
 
   enum GroupEnqueue { kGroupFull, kGroupQueued, kGroupWithdrawn };
 
   // Queues `cell` for the incarnation that `seen` names, or commits a
   // tombstone in its place when that incarnation is over by the time the
-  // cell is reserved.
+  // cell is reserved. `seen` is GroupRecord::epoch, not the membership word.
   GroupEnqueue enqueue_in_incarnation(GroupRecord& rec, uint32_t cell, uint64_t seen) {
     // An incarnation already seen to be over is left without reserving: a
     // tombstone would take a cell of the queue's capacity until it reaches
     // the head. A close after this check and before the recheck below still
     // leaves one.
-    if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
+    if (!same_incarnation(rec, seen)) {
       return kGroupWithdrawn;
     }
     bool kept = false;
     if (!rec.queue.try_enqueue_if(cell, [&] {
-          kept = same_incarnation(rec.membership.load(std::memory_order_seq_cst), seen);
+          kept = same_incarnation(rec, seen);
           return kept;
         })) {
       return kGroupFull;
@@ -1622,10 +1754,6 @@ class Topic {
 
   enum GroupEvict { kGroupNothingToEvict, kGroupEvicted, kGroupEvictEnded };
 
-  static bool same_incarnation(uint64_t now, uint64_t seen) {
-    return members_of(now) && epoch_of(now) == epoch_of(seen);
-  }
-
   // Claims the oldest cell for a kDropOldest publisher (slot `owner`)
   // targeting the incarnation `seen` names. The head is marked before the
   // incarnation is confirmed, so from the mark on no member can take it: an
@@ -1636,13 +1764,13 @@ class Topic {
   GroupEvict claim_oldest_in_incarnation(GroupRecord& rec, uint64_t seen, uint32_t owner,
                                          uint64_t& pos, uint32_t& value) {
     auto& q = rec.queue;
-    if (!same_incarnation(rec.membership.load(std::memory_order_acquire), seen)) {
+    if (!same_incarnation(rec, seen)) {
       return kGroupEvictEnded;
     }
     const uint64_t head = q.dequeue_pos.load(std::memory_order_seq_cst);
     if (!q.try_mark(head, owner)) return kGroupNothingToEvict;
     SHM_PUBSUB_FAULT_POINT("drop_oldest.before_claim");
-    if (!same_incarnation(rec.membership.load(std::memory_order_seq_cst), seen)) {
+    if (!same_incarnation(rec, seen)) {
       unmark_and_wake(q, head, owner);
       return kGroupEvictEnded;
     }
@@ -1738,6 +1866,9 @@ class Topic {
     if (!rec.membership.compare_exchange_strong(expected, closing, std::memory_order_seq_cst)) {
       return;
     }
+    // Before any joiner can see `closing` cleared. A publisher whose recheck
+    // observes the reopened group also observes this counter.
+    reconcile_epoch(rec, closing);
     const uint64_t pos = rec.queue.enqueue_pos.load(std::memory_order_seq_cst);
     if (rec.membership.load(std::memory_order_seq_cst) != closing) return;
     uint64_t open = rec.open_pos.load(std::memory_order_relaxed);
@@ -1786,13 +1917,23 @@ class Topic {
   // once the group's max_deliveries is reached. The queue reference is
   // added before the holder bit goes, so a crash in between duplicates the
   // message rather than losing it. `reclaiming` clears the bit of a dead
-  // slot idempotently.
-  Status redeliver(uint32_t g, uint32_t id, uint32_t delivered, uint32_t i, bool reclaiming) {
+  // slot idempotently. When `check_epoch` is set, a non-durable loan whose
+  // incarnation is no longer current is discarded and counted, not queued:
+  // the epoch was stored on the loan, so this still works after the holder
+  // process has exited.
+  Status redeliver(uint32_t g, uint32_t id, uint32_t delivered, uint32_t i, bool reclaiming,
+                   uint64_t loan_epoch, bool check_epoch) {
     auto& rec = group(g);
-    const uint32_t max = detail::policy_max_deliveries(rec.policy.load(std::memory_order_relaxed));
+    const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
+    const uint32_t max = detail::policy_max_deliveries(policy);
+    const bool stale_loan =
+        check_epoch && !detail::policy_durable(policy) && !loan_is_current(rec, loan_epoch);
     Status status = Status::kDeadLettered;
     if (max && delivered >= max) {
       rec.dead_lettered.fetch_add(1, std::memory_order_relaxed);
+    } else if (stale_loan) {
+      rec.discarded.fetch_add(1, std::memory_order_relaxed);
+      status = Status::kOk;
     } else {
       header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
       if (!rec.queue.try_enqueue(detail::make_cell(id, delivered))) {
@@ -1925,9 +2066,9 @@ class Topic {
       }
     }
     for (uint32_t k = 0; k < kLoanEntries; ++k) {
-      const uint32_t id = detail::cell_block(s.held[k].load(std::memory_order_relaxed));
+      const uint32_t id = detail::cell_block(s.held[k].cell.load(std::memory_order_relaxed));
       if (id < kBlockIds) clear_holder(id, i);
-      s.held[k].store(detail::kNoEntry, std::memory_order_relaxed);
+      s.held[k].cell.store(detail::kNoEntry, std::memory_order_relaxed);
     }
     s.queue.init();
     s.stats.held_loans.store(0, std::memory_order_relaxed);
@@ -1966,16 +2107,18 @@ class Topic {
     const uint64_t deadline = detail::monotonic_ns() + wait_ns;
     bool requeued = false;
     for (uint32_t k = 0; k < kLoanEntries; ++k) {
-      const uint32_t entry = s.held[k].load(std::memory_order_relaxed);
+      const uint32_t entry = s.held[k].cell.load(std::memory_order_acquire);
       if (entry == detail::kNoEntry) continue;
+      const uint64_t epoch = s.held[k].epoch.load(std::memory_order_relaxed);
       const uint32_t id = detail::cell_block(entry);
       if (id >= kBlockIds || !(header(id).state.load(std::memory_order_acquire) & (1ULL << i))) {
-        s.held[k].store(detail::kNoEntry, std::memory_order_relaxed);
+        s.held[k].cell.store(detail::kNoEntry, std::memory_order_relaxed);
         continue;
       }
       begin_activity(i, counter, detail::kOpRequeue, id);
       for (;;) {
-        const Status status = redeliver(g, id, detail::cell_attempt(entry) + 1, i, true);
+        const Status status =
+            redeliver(g, id, detail::cell_attempt(entry) + 1, i, true, epoch, true);
         if (status != Status::kQueueFull) {
           requeued |= status == Status::kOk;
           break;
@@ -2070,6 +2213,61 @@ class Topic {
     }
   }
 
+  // Moves a claimed cell's queue reference onto slot i's holder bit and loan
+  // table so the cell can be released before the message is queued again.
+  // Releasing first and enqueueing later would lose the message if the
+  // process died in between; enqueueing first fails when this cell is what
+  // fills the queue. Idempotent once this slot holds the block. Returns false
+  // when the queue reference is already gone and this slot does not hold it.
+  bool park_claimed(uint32_t i, uint32_t cell, uint64_t epoch) {
+    const uint32_t id = detail::cell_block(cell);
+    if (id >= kBlockIds) return false;
+    auto& s = slot(i);
+    bool recorded = false;
+    for (uint32_t k = 0; k < kLoanEntries; ++k) {
+      const uint32_t entry = s.held[k].cell.load(std::memory_order_relaxed);
+      if (entry != detail::kNoEntry && detail::cell_block(entry) == id) {
+        recorded = true;
+        break;
+      }
+    }
+    if (!recorded) {
+      record_loan(i, cell, epoch);
+      for (uint32_t k = 0; k < kLoanEntries; ++k) {
+        const uint32_t entry = s.held[k].cell.load(std::memory_order_relaxed);
+        if (entry != detail::kNoEntry && detail::cell_block(entry) == id) {
+          recorded = true;
+          break;
+        }
+      }
+    }
+    if (!recorded) return false;
+    uint64_t state = header(id).state.load(std::memory_order_acquire);
+    const uint64_t bit = 1ULL << i;
+    while (!(state & bit)) {
+      if (detail::queue_refs(state) == 0) return false;
+      if (header(id).state.compare_exchange_weak(state, state + bit - detail::kQueueUnit,
+                                                 std::memory_order_acq_rel)) {
+        return true;
+      }
+    }
+    return true;
+  }
+
+  // True when an at-least-once claimed cell must not be queued again: it
+  // belongs to an ended non-durable incarnation, or it has reached
+  // max_deliveries. Accounting happens in redeliver_claimed().
+  bool claim_retired(uint32_t g, uint64_t pos, uint32_t delivered) {
+    auto& rec = group(g);
+    const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
+    if (!detail::policy_durable(policy)) {
+      const uint64_t seen = rec.membership.load(std::memory_order_acquire);
+      if (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen)) return true;
+    }
+    const uint32_t max = detail::policy_max_deliveries(policy);
+    return max && delivered >= max;
+  }
+
   // Observes stuck cells first and live writers second. Whoever reserved or
   // claimed an observed cell did so inside an operation that the second
   // observation sees (enqueue_pos and dequeue_pos are advanced after the
@@ -2078,7 +2276,9 @@ class Topic {
   // tombstones. A claimed cell is released, and its queue reference is
   // dropped unless an untrusted holder bit on the block leaves open whether
   // the claimer already converted it; that case leaks rather than risking a
-  // double release.
+  // double release. An at-least-once cell that was not converted is parked
+  // on the reclaiming member before the release, so a full queue does not
+  // turn the message into dropped_newest.
   bool resolve_queues(Queue* const* queues, size_t n, uint64_t wait_ns, uint64_t self,
                       RecoveryReport* report, bool& leak) {
     std::vector<StuckCell> stuck;
@@ -2115,12 +2315,36 @@ class Topic {
       const uint64_t untrusted = id < kBlockIds ? header(id).state.load(std::memory_order_acquire) &
                                                       detail::kHolderMask & ~trusted
                                                 : 0;
-      const bool keep = untrusted != 0;
+      // Only a dead member of this group can have converted this cell. A
+      // sibling group's loan of the same block is a separate delivery; treating
+      // it as this claim would skip the redelivery and then let repair drop
+      // the queue reference.
+      const bool keep =
+          stuck[k].group ? (untrusted & dead_members(stuck[k].group, live)) != 0 : untrusted != 0;
+      // The queue reference now lives on the reclaiming member's holder bit.
+      // Releasing the cell must not drop it a second time.
+      bool transferred = false;
       if (!keep && id < kBlockIds && stuck[k].group && at_least_once(stuck[k].group)) {
-        // The claimer died before converting: deliver the message again.
-        // A crash before the release below redelivers it once more, which
-        // at-least-once allows.
-        redeliver_claimed(stuck[k].group, pos, id, detail::cell_attempt(cell) + 1);
+        const uint32_t delivered = detail::cell_attempt(cell) + 1;
+        const uint32_t owner = self ? static_cast<uint32_t>(__builtin_ctzll(self)) : kSlots;
+        const bool owner_member =
+            owner < kSlots && !is_publisher_slot(owner) &&
+            slot(owner).group.load(std::memory_order_relaxed) == stuck[k].group;
+        if (owner_member && !claim_retired(stuck[k].group, pos, delivered)) {
+          const uint64_t incarnation = group(stuck[k].group).epoch.load(std::memory_order_acquire);
+          const bool parked = park_claimed(owner, cell, incarnation);
+          const bool refs_left =
+              detail::queue_refs(header(id).state.load(std::memory_order_acquire)) != 0;
+          if (!parked && refs_left) continue;
+          transferred = true;
+          // A death here leaves the holder bit and the loan. The next pass
+          // sees the bit, releases the cell and does not drop the reference.
+          SHM_PUBSUB_FAULT_POINT("repair.after_park");
+        } else if (redeliver_claimed(stuck[k].group, pos, id, delivered) == kClaimNoRoom) {
+          // The ring has no free cell and this is not the member that can
+          // park the reference. Leave the claim for that member's reclamation.
+          continue;
+        }
       }
       SHM_PUBSUB_FAULT_POINT("repair.before_cell_release");
       if (!c.sequence.compare_exchange_strong(expected, pos + kQueueCapacity,
@@ -2128,7 +2352,7 @@ class Topic {
         continue;
       }
       if (report) ++report->cells_released;
-      if (id >= kBlockIds) continue;
+      if (id >= kBlockIds || transferred) continue;
       if (keep) {
         // Exact when only dead members of this group hold the block and it
         // occurs nowhere else in the queue: such a bit can only come from
@@ -2144,38 +2368,44 @@ class Topic {
     return true;
   }
 
+  enum ClaimRedelivery { kClaimRetired, kClaimQueued, kClaimNoRoom };
+
   // Adds a reference for a second copy of a claimed cell's message; the
   // caller then drops the claimed cell's own reference. A non-durable group
   // only redelivers within the incarnation the claimed cell was queued for:
   // a cell before open_pos, such as one a drain or a discarding member died
-  // holding, is stale.
-  void redeliver_claimed(uint32_t g, uint64_t pos, uint32_t id, uint32_t delivered) {
+  // holding, is stale. kClaimNoRoom means the ring had no free cell: nothing
+  // was counted and the caller must leave the claimed cell in place. A full
+  // queue is not dropped_newest while the claimed cell itself is the occupancy.
+  ClaimRedelivery redeliver_claimed(uint32_t g, uint64_t pos, uint32_t id, uint32_t delivered) {
     auto& rec = group(g);
     const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
     const bool durable = detail::policy_durable(policy);
-    const uint64_t seen = rec.membership.load(std::memory_order_acquire);
-    if (!durable && (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen))) {
+    const Incarnation seen = load_incarnation(rec);
+    if (!durable &&
+        (pos < rec.open_pos.load(std::memory_order_acquire) || !members_of(seen.membership))) {
       rec.discarded.fetch_add(1, std::memory_order_relaxed);
-      return;
+      return kClaimRetired;
     }
     const uint32_t max = detail::policy_max_deliveries(policy);
     if (max && delivered >= max) {
       rec.dead_lettered.fetch_add(1, std::memory_order_relaxed);
-      return;
+      return kClaimRetired;
     }
     header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
     const uint32_t cell = detail::make_cell(id, delivered);
     const GroupEnqueue queued = durable ? (rec.queue.try_enqueue(cell) ? kGroupQueued : kGroupFull)
-                                        : enqueue_in_incarnation(rec, cell, seen);
+                                        : enqueue_in_incarnation(rec, cell, seen.epoch);
     if (queued == kGroupQueued) {
       rec.redelivered.fetch_add(1, std::memory_order_relaxed);
-    } else if (queued == kGroupWithdrawn) {
-      header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
-      rec.discarded.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
-      rec.dropped_newest.fetch_add(1, std::memory_order_relaxed);
+      return kClaimQueued;
     }
+    header(id).state.fetch_sub(detail::kQueueUnit, std::memory_order_acq_rel);
+    if (queued == kGroupWithdrawn) {
+      rec.discarded.fetch_add(1, std::memory_order_relaxed);
+      return kClaimRetired;
+    }
+    return kClaimNoRoom;
   }
 
   uint64_t dead_members(uint32_t g, uint64_t live) const {
@@ -2512,7 +2742,7 @@ class Topic {
       const uint64_t membership = rec.membership.load(std::memory_order_relaxed);
       info.member_mask = members_of(membership);
       info.members = static_cast<uint32_t>(__builtin_popcountll(info.member_mask));
-      info.epoch = epoch_of(membership);
+      info.epoch = rec.epoch.load(std::memory_order_relaxed);
       const uint32_t policy = rec.policy.load(std::memory_order_relaxed);
       info.policy_set = (policy & detail::kPolicySet) != 0;
       info.overflow = static_cast<Overflow>(detail::policy_overflow(policy));
