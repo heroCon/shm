@@ -28,7 +28,7 @@ static_assert(static_cast<int>(shm_pubsub::Status::kDeadLettered) == SHM_PUBSUB_
               "status order");
 // The C API has no region layout of its own. This is its copy of the compat
 // check: bump it in the same change as detail::kLayoutVersion.
-static_assert(shm_pubsub::detail::kLayoutVersion == 11, "layout version");
+static_assert(shm_pubsub::detail::kLayoutVersion == 12, "layout version");
 
 struct Subscriber {
   Topic::Subscriber impl;

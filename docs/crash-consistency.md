@@ -92,7 +92,7 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 
 1. takes the maintenance lock byte, then locks every slot byte it can; those slots are
    dead and are reclaimed. A durable at-least-once hold that does not fit in the group
-   queue is parked in `Region::pending` (layout 11, one row per subscriber loan) and
+   queue is parked in `Region::pending` (layout 12, one row per subscriber loan) and
    the slot is freed; the block word keeps a queue-unit for that entry, which step 3
    counts, so the block is not freed. The same block parked for two groups is two
    units. A non-durable group with no live member is closed first and the hold is
@@ -100,20 +100,36 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    has no room for an at-least-once hold, `recover()` returns `kBusy` here and does
    not rebuild block words, so that hold survives for a retry.
 
-   While a row is armed it owns exactly one queue-unit. The flusher that moves it to
-   flushing adds a second unit for the ring and enqueues; the caller that then clears
-   the cell drops exactly one unit. A second consumer of the same flushing row,
-   including one that runs while the original flusher is paused with `SIGSTOP` and
-   still holds its slot lock, does not drop that unit again. If the original flusher
-   has added the ring unit and has not yet published the cell, the takeover leaves the
-   row and the owner finishes it. A crash after the cell is cleared and before the
-   unit is dropped leaves an extra unit. The dead flusher's activity word names the
-   block as a requeue, and the next slot reclaim or `recover()` folds the extra unit;
-   the empty cell is not a second licence to drop. A spare row publishes its group tag
-   before its cell, so a crash between them is a tagged reserve that the next park
-   finishes, not an anonymous cell that keeps a reference forever. An empty cell whose
-   tag is still flushing is a release in progress and is not adopted as a new hold.
-   Layout stays 11.
+   Each pending row is one 64-bit word: block, delivery attempt, a 20-bit generation,
+   phase and group. Layout 11 stored the cell and the group tag in two words, and a
+   layout 11 region is rejected. Claiming, arming, flushing and clearing are each one
+   CAS of that word, so the generation takes part in the transition a stale operation
+   would have to match. An armed row owns exactly one queue-unit. Moving it to
+   flushing adds a second, speculative unit for the ring; the CAS that returns the
+   word to empty drops exactly one unit. A failed CAS drops nothing and does not bump
+   the redelivery count. A second consumer of the same flushing row, including one
+   that runs while the original flusher is paused with `SIGSTOP` and still holds its
+   slot lock, does not drop that unit again.
+
+   No requeue runs without an executor. `take` journals `kOpRequeue` on its own slot.
+   `collect_garbage` borrows a free subscriber slot and, when none can be locked,
+   does not modify a pending row. The next `take` on that group journals on its own
+   slot and flushes once a queue cell is free; a later `collect_garbage` or
+   `recover` continues once it can lock a free subscriber slot. `recover` journals
+   on a free subscriber slot it already locks and does not unlock it; with no such
+   slot it skips the flush, and step 3 still counts the visible pending rows. While
+   that journal is live, `account_block` and `recount_block` refuse, so a speculative
+   unit that is not in a cell yet is not recomputed away. A clear compares the word
+   the caller observed. A freshly loaded word is not authorization: if the
+   generation, group or phase changed, the caller returns without a CAS.
+
+   A crash after the winning clear and before the drop leaves an extra unit. The row
+   is already empty, the ring cell still holds the message, and the next recount or
+   `recover()` folds the extra unit. A crash during the claim leaves one published
+   word (group, cell and generation together); the next reclaim finishes or discards
+   it. A crash of `collect_garbage` between rows leaves `kOpRequeue` on the borrowed
+   free slot until the next `activate` stores an idle word. The block word is
+   repaired from the references that are still visible.
 2. reads the activity words of the live slots, scans the free list, every block word and
    every queue, then reads the activity words again; any non-idle or changed word
    returns `kBusy`;
@@ -199,10 +215,13 @@ queued again (`pending.after_enqueue`), and while a non-durable close is in
 progress (`group.after_close`, `group.before_reconcile`). It also stops a
 reclaimer at `group.before_sole_close` so a member can join in that window.
 `pending_concurrency_test` stops a live flusher with the fault hook and `SIGSTOP`
-at `pending.after_enqueue`, `pending.before_enqueue` and `pending.after_cell_clear`,
-and kills a spare-row claim at `pending.after_reserve`. Those names are hook and
-`SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix, whose victim has
-no durable group left to park into.
+at `pending.after_enqueue`, `pending.before_enqueue`, `pending.after_cell_clear`
+and `pending.resume_enter`, and kills a spare-row claim at `pending.after_reserve`.
+It also checks that `collect_garbage` with no free subscriber slot does not start a
+flush, that `recover` journals before adding a speculative unit, and that a stale
+clear does not match a row reused for the same block or for another group. Those
+names are hook and `SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix,
+whose victim has no durable group left to park into.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep
@@ -273,7 +292,12 @@ These are known and deliberate; none silently loses capacity.
 - **Paused flusher.** A pending row whose flusher is stopped (`SIGSTOP`) but still
   alive, and has not yet published the ring cell, stays with that flusher. The message
   is not dropped and is not queued a second time. It moves when the process continues
-  or dies; death is the case slot reclaim and `recover()` already repair.
+  or dies; death is the case slot reclaim and `recover()` already repair. A requeue
+  that cannot lock a free subscriber slot is left armed until the next `take` or a
+  later collection can.
+- **Generation wrap.** A pending row's generation is 20 bits. A stale operation
+  matches a reused row only after 2^20 claims of that same row while the operation
+  still holds the old word, the same class of bound as the 32-bit activity counter.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message
   a dead endpoint was publishing or taking. An at-least-once group puts a message a
   dead member had claimed or was holding back on the group queue; a crash in the middle

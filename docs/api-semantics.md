@@ -154,10 +154,13 @@ place (it is not freed and not counted in `dropped_newest`) until a consumer dra
 a cell. A durable group with no free cell parks the hold in a region table, one row per
 subscriber loan, and frees the dead slot, so a replacement can join without another
 endpoint leaving; the parked message is queued once a cell is free. The same block
-held in two groups is two rows and two queue references. Each of those references is
-released once, by the caller that clears the row. A second consumer finishing the same
-flush, including one that runs while the original flusher is stopped but still alive,
-does not drop it again, so a block that is still queued never enters the free list.
+held in two groups is two rows and two queue references. Each row is one word that
+includes a generation, and each of those references is released once, by the CAS that
+returns that word to empty. A second consumer finishing the same flush, including one
+that runs while the original flusher is stopped but still alive, does not drop it
+again. A stale clear does not match a row that has been reused, so a block that is
+still queued never enters the free list. A flush that cannot lock a slot to journal
+on leaves the row for the next `take` or a later collection.
 A non-durable group whose reclaimer sees no
 live member closes that incarnation instead, and the hold is discarded. A later
 `recover()` counts a parked hold as a reference, so it does not free the block.

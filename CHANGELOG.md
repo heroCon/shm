@@ -2,25 +2,38 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 11); 0.3 and earlier 0.4
-processes cannot share a region. Source changes are small: see the migration notes below.
+This release changes the shared-memory layout (layout 12); 0.3 and earlier 0.4
+processes, including layout 11, cannot share a region. Source changes are small:
+see the migration notes below.
 
 ### Fixed
 
 - Two consumers finishing the same pending redelivery could each drop that row's
   queue reference, so a block still sitting in the group queue was pushed onto the
-  free list. The caller that clears the cell is now the only one that drops it. A
-  flusher paused with `SIGSTOP` but still alive keeps an unpublished ring reference;
-  another process does not account that reference away or enqueue a second copy. A
-  crash after the cell is cleared and before the drop leaves an extra unit, which the
-  next reclaim or `recover()` folds, so the message stays queued. A spare row publishes
-  its group tag before its cell, so a crash between them is resumed instead of leaking
-  the reference. Layout stays 11.
+  free list. A pending row is now one 64-bit word (layout 12): block, delivery
+  attempt, a 20-bit generation, phase and group. Layout 11 stored the cell and the
+  group tag in two words, so a clearer still holding the old cell could match a
+  reused row with the same block and delivery count; layout 11 regions are rejected.
+  Claiming, arming, flushing and clearing are each one CAS of that word, and the
+  generation is part of the CAS, so a stale operation cannot clear the new row,
+  change its reference count, or bump the redelivery count. Every requeue (`take`,
+  `collect_garbage`, `recover`) publishes a `kOpRequeue` journal on a slot this
+  process holds before it moves the row or adds a speculative ring unit.
+  `collect_garbage` borrows a free subscriber slot and, if none is free, leaves
+  every row untouched; the next `take` on that group, or a later
+  `collect_garbage` or `recover` that can lock a free subscriber slot, continues
+  it. `recover` journals on a free subscriber slot it already locks and skips the
+  flush when it has none. While that journal is live, another process does not
+  recount the speculative unit away. The caller whose CAS returns the word to
+  empty is the only one that drops the pending unit. A crash after that CAS and
+  before the drop leaves an extra unit, which the next recount or `recover()`
+  folds, so the queued cell keeps the message. A crash during the claim leaves a
+  complete published word; the next reclaim finishes it.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
   and the replacement was told the endpoint table was full. The hold now moves to a
-  region pending table (layout 11, one row per subscriber loan) and the slot is
+  region pending table (layout 12, one row per subscriber loan) and the slot is
   freed. A later take or `collect_garbage()` queues it once a cell is free. The same
   block held by two groups is two rows; looking the row up by block id alone dropped
   the second group's copy. A crash while the hold is moving is finished by the next

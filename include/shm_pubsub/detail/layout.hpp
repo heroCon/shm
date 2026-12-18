@@ -17,12 +17,17 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
               "shm_pubsub requires always-lock-free 32- and 64-bit atomics");
 
 constexpr uint64_t kMagic = 0x53484d5055425355ULL;
-// 11 gives each subscriber loan its own pending row. A broadcast block held by
-// two durable groups is two rows; layout 10 looked the row up by block id and
-// dropped the second group's hold. 10 added Region::pending. 9 adds
-// GroupRecord::epoch. 8 kept the incarnation only as the tag packed into the
-// membership word, which is 8 bits when a topic has 55 subscriber slots.
-constexpr uint32_t kLayoutVersion = 11;
+// 12 packs each pending row into one 64-bit word that includes a generation,
+// so the CAS that clears or reuses a row cannot match a stale operation.
+// Layout 11 stored the cell and the group/phase in two words; a clearer that
+// still held the old cell could hit a reused row with the same block and
+// delivery count. 11 gave each subscriber loan its own pending row. A
+// broadcast block held by two durable groups is two rows; layout 10 looked
+// the row up by block id and dropped the second group's hold. 10 added
+// Region::pending. 9 adds GroupRecord::epoch. 8 kept the incarnation only as
+// the tag packed into the membership word, which is 8 bits when a topic has
+// 55 subscriber slots.
+constexpr uint32_t kLayoutVersion = 12;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -75,29 +80,71 @@ constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
 
 // A hold that could not be requeued because the group queue was full. The
-// entry, not the dead endpoint's slot, owns the block: `cell` names it, and
-// once `phase` is armed the block word carries one queue-unit for this entry.
-// The table has one row per subscriber loan, so the same block parked for two
-// groups occupies two rows. phase 1 is published (the slot's holder bit still
-// owns the block), phase 2 is armed (the queue-unit does), phase 3 is flushing
-// onto the group queue. Exactly one finisher drops that queue reference.
-// The incarnation is not stored: a durable hold stays current, and a
-// non-durable hold is discarded instead of parked.
+// row, not the dead endpoint's slot, owns the block. One 64-bit word is the
+// whole record, so claiming, arming, flushing and clearing are each one CAS
+// and that CAS includes the generation. A stale operation still holding the
+// previous word cannot match the row after it is reused.
+//
+// bits  0-23  block id
+// bits 24-31  delivery attempt
+// bits 32-51  generation (20 bits; the next claim adds one, wrapping)
+// bits 52-55  phase: 0 empty, 1 published, 2 armed, 3 flushing
+// bits 56-63  group id (0 while empty)
+//
+// Phase 1 is published (the slot's holder bit still owns the block). Phase 2
+// is armed (the row's queue-unit does). Phase 3 is flushing onto the group
+// queue. Exactly one finisher, the CAS that returns the word to empty, drops
+// that queue reference. The incarnation is not stored: a durable hold stays
+// current, and a non-durable hold is discarded instead of parked. The table
+// has one row per subscriber loan, so the same block parked for two groups
+// occupies two rows. Layout 11 regions are rejected.
+constexpr uint32_t kPendingEmpty = 0;
 constexpr uint32_t kPendingPublished = 1;
 constexpr uint32_t kPendingArmed = 2;
 constexpr uint32_t kPendingFlushing = 3;
+constexpr unsigned kPendingGenShift = 32;
+constexpr unsigned kPendingPhaseShift = 52;
+constexpr unsigned kPendingGroupShift = 56;
+constexpr uint32_t kPendingGenMask = 0xfffff;
+constexpr uint32_t kPendingPhaseMask = 0xf;
+constexpr uint32_t kPendingGroupMask = 0xff;
 struct PendingRedelivery {
-  std::atomic<uint32_t> cell;
-  std::atomic<uint32_t> meta;  // phase in the high half, group id in the low half
-  void init() {
-    cell.store(kNoEntry, std::memory_order_relaxed);
-    meta.store(0, std::memory_order_relaxed);
-  }
+  std::atomic<uint64_t> state;
+  void init() { state.store(0, std::memory_order_relaxed); }
 };
-inline uint32_t pending_group(uint32_t meta) { return meta & 0xffff; }
-inline uint32_t pending_phase(uint32_t meta) { return meta >> 16; }
-inline uint32_t make_pending_meta(uint32_t group, uint32_t phase) {
-  return (phase << 16) | (group & 0xffff);
+inline uint32_t pending_block(uint64_t state) { return static_cast<uint32_t>(state & 0xffffffu); }
+inline uint32_t pending_attempt(uint64_t state) {
+  return static_cast<uint32_t>((state >> 24) & 0xff);
+}
+inline uint32_t pending_generation(uint64_t state) {
+  return static_cast<uint32_t>((state >> kPendingGenShift) & kPendingGenMask);
+}
+inline uint32_t pending_phase(uint64_t state) {
+  return static_cast<uint32_t>((state >> kPendingPhaseShift) & kPendingPhaseMask);
+}
+inline uint32_t pending_group(uint64_t state) {
+  return static_cast<uint32_t>((state >> kPendingGroupShift) & kPendingGroupMask);
+}
+inline uint32_t pending_cell(uint64_t state) {
+  if (pending_phase(state) == kPendingEmpty) return kNoEntry;
+  return pending_block(state) | (pending_attempt(state) << 24);
+}
+inline uint64_t make_pending_state(uint32_t generation, uint32_t phase, uint32_t group,
+                                   uint32_t cell) {
+  const uint32_t block = cell == kNoEntry ? 0 : (cell & 0xffffffu);
+  const uint32_t attempt = cell == kNoEntry ? 0 : (cell >> 24);
+  return static_cast<uint64_t>(block) | (static_cast<uint64_t>(attempt) << 24) |
+         (static_cast<uint64_t>(generation & kPendingGenMask) << kPendingGenShift) |
+         (static_cast<uint64_t>(phase & kPendingPhaseMask) << kPendingPhaseShift) |
+         (static_cast<uint64_t>(group & kPendingGroupMask) << kPendingGroupShift);
+}
+// Same generation, no phase, group or cell. The next claim bumps the generation.
+inline uint64_t pending_clear(uint64_t state) {
+  return static_cast<uint64_t>(pending_generation(state)) << kPendingGenShift;
+}
+inline uint64_t pending_with_phase(uint64_t state, uint32_t phase) {
+  return (state & ~(static_cast<uint64_t>(kPendingPhaseMask) << kPendingPhaseShift)) |
+         (static_cast<uint64_t>(phase & kPendingPhaseMask) << kPendingPhaseShift);
 }
 
 // One row of a slot's loan table. `epoch` is stored before `cell` is
