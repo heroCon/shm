@@ -153,11 +153,13 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    not issued. The generation is 24 bits. It wraps after 16,777,216 mutations
    of that block, the same class of bound as the 20-bit pending generation. A
    crash while the claim is held leaves the block word as far as the writer
-   got. The next claim steals it when that slot's activity counter has moved
-   or its slot lock is gone, and does not replay the update. The owner's own
+   got. The claim is abandoned when that slot's activity counter has moved or
+   its slot lock is gone. `recount_block`, `account_block` and `recover` steal
+   that abandoned word when it is still the generation they sampled, then
+   install the recounted count. They do not replay the dead writer's update.
+   A block left with no references is pushed to the free list. The owner's own
    file description cannot see its lock, so the check uses a second
-   description of the same region. A later recount or `recover()` installs the
-   count from the rows that are still visible.
+   description of the same region.
 
    A reclaim that finds a Published or Armed row for the same group, block and
    cell finishes that row before it tries a direct redelivery. The cell is the

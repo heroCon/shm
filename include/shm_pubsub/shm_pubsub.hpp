@@ -1701,6 +1701,25 @@ class Topic {
     return locked;
   }
 
+  // Claims `sampled` for an absolute repair. A free word is claimed directly.
+  // A claim whose owner has died is stolen only when it is still that exact
+  // word: the generation becomes the next free one, and that successor is
+  // what this repair holds. A restored refcount has already published a
+  // different word, so this returns 0 and the stale block CAS does not run.
+  uint64_t claim_sampled_epoch(uint32_t id, uint32_t actor, uint64_t sampled) {
+    const uint64_t held = try_claim_ref_epoch(id, actor, sampled);
+    if (held != 0 || actor >= kSlots || !ref_epoch_abandoned(sampled)) return held;
+    uint64_t current = header(id).ref_epoch.load(std::memory_order_acquire);
+    if (current != sampled) return 0;
+    const uint64_t unlocked =
+        detail::make_ref_epoch(detail::ref_epoch_generation(sampled) + 1, 0, 0);
+    if (!header(id).ref_epoch.compare_exchange_strong(current, unlocked, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed)) {
+      return 0;
+    }
+    return try_claim_ref_epoch(id, actor, unlocked);
+  }
+
   void release_ref_epoch(uint32_t id, uint64_t locked) {
     const uint64_t unlocked =
         detail::make_ref_epoch(detail::ref_epoch_generation(locked) + 1, 0, 0);
@@ -1726,7 +1745,7 @@ class Topic {
   // generation claim loses, so a restored refcount cannot make it succeed.
   bool commit_block_count(uint32_t id, uint32_t actor, uint64_t observed, uint64_t epoch,
                           uint64_t computed, bool push_when_zero) {
-    const uint64_t locked = try_claim_ref_epoch(id, actor, epoch);
+    const uint64_t locked = claim_sampled_epoch(id, actor, epoch);
     if (locked == 0) return false;
     const uint64_t now = header(id).state.load(std::memory_order_acquire);
     if (now != observed) {

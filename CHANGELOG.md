@@ -43,8 +43,10 @@ see the migration notes below.
   generation sampled with it, so a `fetch_add` that restores the same refcount
   cannot make a stale CAS succeed. The generation is 24 bits and wraps after
   16,777,216 mutations of that block. A crash while the claim is held leaves
-  the word as written; the next claim steals it once the slot lock is gone or
-  the activity counter has moved, and a later recount repairs the count. A
+  the word as written. `recount_block`, `account_block` and `recover` steal
+  that claim when it is still the generation they sampled and the owner is
+  gone, then install the recounted count, so the block reaches the free list
+  instead of staying reserved. A later mutation steals the same way. A
   reclaim that finds an unfinished Published or Armed row for the
   same group, block and cell finishes that row before any direct redelivery.
   Before accounting, the retry installs the one missing queue reference; after
