@@ -80,8 +80,9 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 // The table has one row per subscriber loan, so the same block parked for two
 // groups occupies two rows. phase 1 is published (the slot's holder bit still
 // owns the block), phase 2 is armed (the queue-unit does), phase 3 is flushing
-// onto the group queue. The incarnation is not stored: a durable hold stays
-// current, and a non-durable hold is discarded instead of parked.
+// onto the group queue. Exactly one finisher drops that queue reference.
+// The incarnation is not stored: a durable hold stays current, and a
+// non-durable hold is discarded instead of parked.
 constexpr uint32_t kPendingPublished = 1;
 constexpr uint32_t kPendingArmed = 2;
 constexpr uint32_t kPendingFlushing = 3;

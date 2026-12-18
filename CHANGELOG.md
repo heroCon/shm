@@ -7,6 +7,15 @@ processes cannot share a region. Source changes are small: see the migration not
 
 ### Fixed
 
+- Two consumers finishing the same pending redelivery could each drop that row's
+  queue reference, so a block still sitting in the group queue was pushed onto the
+  free list. The caller that clears the cell is now the only one that drops it. A
+  flusher paused with `SIGSTOP` but still alive keeps an unpublished ring reference;
+  another process does not account that reference away or enqueue a second copy. A
+  crash after the cell is cleared and before the drop leaves an extra unit, which the
+  next reclaim or `recover()` folds, so the message stays queued. A spare row publishes
+  its group tag before its cell, so a crash between them is resumed instead of leaking
+  the reference. Layout stays 11.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,

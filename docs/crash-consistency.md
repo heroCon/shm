@@ -98,7 +98,22 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    units. A non-durable group with no live member is closed first and the hold is
    discarded. If a reclamation still cannot finish because a live member's group queue
    has no room for an at-least-once hold, `recover()` returns `kBusy` here and does
-   not rebuild block words, so that hold survives for a retry;
+   not rebuild block words, so that hold survives for a retry.
+
+   While a row is armed it owns exactly one queue-unit. The flusher that moves it to
+   flushing adds a second unit for the ring and enqueues; the caller that then clears
+   the cell drops exactly one unit. A second consumer of the same flushing row,
+   including one that runs while the original flusher is paused with `SIGSTOP` and
+   still holds its slot lock, does not drop that unit again. If the original flusher
+   has added the ring unit and has not yet published the cell, the takeover leaves the
+   row and the owner finishes it. A crash after the cell is cleared and before the
+   unit is dropped leaves an extra unit. The dead flusher's activity word names the
+   block as a requeue, and the next slot reclaim or `recover()` folds the extra unit;
+   the empty cell is not a second licence to drop. A spare row publishes its group tag
+   before its cell, so a crash between them is a tagged reserve that the next park
+   finishes, not an anonymous cell that keeps a reference forever. An empty cell whose
+   tag is still flushing is a release in progress and is not adopted as a new hold.
+   Layout stays 11.
 2. reads the activity words of the live slots, scans the free list, every block word and
    every queue, then reads the activity words again; any non-idle or changed word
    returns `kBusy`;
@@ -182,9 +197,12 @@ the park path and hooks `group.before_reconcile`; it does not send `SIGKILL`.
 table (`pending.after_publish`, `pending.after_account`) and after that hold is
 queued again (`pending.after_enqueue`), and while a non-durable close is in
 progress (`group.after_close`, `group.before_reconcile`). It also stops a
-reclaimer at `group.before_sole_close` so a member can join in that window. The
-pending points are not in the generic matrix: its victim has no durable group
-left to park into.
+reclaimer at `group.before_sole_close` so a member can join in that window.
+`pending_concurrency_test` stops a live flusher with the fault hook and `SIGSTOP`
+at `pending.after_enqueue`, `pending.before_enqueue` and `pending.after_cell_clear`,
+and kills a spare-row claim at `pending.after_reserve`. Those names are hook and
+`SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix, whose victim has
+no durable group left to park into.
 
 "gc" is the `collect_garbage()`-only pass. Run `build/crash_matrix_test` to print the counters
 behind each row. `local_repair_test` kills an endpoint while other endpoints keep
@@ -252,6 +270,10 @@ These are known and deliberate; none silently loses capacity.
   region.
 - **Lost wake-ups.** A publisher killed after enqueueing but before waking a reader
   delays that reader until the next publish, `stop()`, or its timeout.
+- **Paused flusher.** A pending row whose flusher is stopped (`SIGSTOP`) but still
+  alive, and has not yet published the ring cell, stays with that flusher. The message
+  is not dropped and is not queued a second time. It moves when the process continues
+  or dies; death is the case slot reclaim and `recover()` already repair.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message
   a dead endpoint was publishing or taking. An at-least-once group puts a message a
   dead member had claimed or was holding back on the group queue; a crash in the middle
