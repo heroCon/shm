@@ -2282,7 +2282,8 @@ class Topic {
       return FlushStep::kDone;
     }
     uint32_t meta = flushing;
-    if (!entry.meta.compare_exchange_strong(meta, detail::make_pending_meta(g, detail::kPendingArmed),
+    if (!entry.meta.compare_exchange_strong(meta,
+                                            detail::make_pending_meta(g, detail::kPendingArmed),
                                             std::memory_order_acq_rel, std::memory_order_relaxed)) {
       return FlushStep::kDone;
     }

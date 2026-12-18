@@ -180,7 +180,8 @@ Child stop_in_take(const shm_pubsub::Options& o, const char* point) {
       g_stop_at = point;
       shm_pubsub::detail::fault_hook() = stop_at;
       Topic::ReadLoan loan;
-      if (s.take(loan) == Status::kOk && loan.size() == 1) taken = static_cast<unsigned char>(loan.data()[0]);
+      if (s.take(loan) == Status::kOk && loan.size() == 1)
+        taken = static_cast<unsigned char>(loan.data()[0]);
       shm_pubsub::detail::fault_hook() = nullptr;
     }
     if (write(fds[1], &taken, 1) != 1) _exit(2);
@@ -198,7 +199,8 @@ bool resume_child(Child& c, unsigned char& taken) {
   const bool got = read(c.fd, &taken, 1) == 1;
   close_child(c);
   int code = 0;
-  const bool exited = waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
   c.pid = -1;
   return got && exited;
 }
@@ -236,8 +238,9 @@ bool settle(Topic& topic, const std::string& expect, const char* label) {
   topic.collect_garbage();
   shm_pubsub::RecoveryReport report;
   const Status status = topic.recover(&report);
-  const bool ok = got == sorted_copy(expect) && status == Status::kOk && report.inconsistencies == 0 &&
-                  topic.snapshot().free_list_consistent && free_blocks(topic) == Topic::kBlockCount;
+  const bool ok = got == sorted_copy(expect) && status == Status::kOk &&
+                  report.inconsistencies == 0 && topic.snapshot().free_list_consistent &&
+                  free_blocks(topic) == Topic::kBlockCount;
   std::printf("  %s: got=\"%s\" expect=\"%s\" recover=%s inconsistencies=%u free=%u/%u\n", label,
               got.c_str(), sorted_copy(expect).c_str(), shm_pubsub::to_string(status),
               report.inconsistencies, free_blocks(topic), Topic::kBlockCount);
