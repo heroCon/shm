@@ -1216,6 +1216,27 @@ pid_t fork_gc(const shm_pubsub::Options& o, const char* point) {
   return pid;
 }
 
+// Stops at each name in order. Used when the requeue must already be inside
+// the activity snapshot before the accountant reads the block.
+pid_t fork_gc_seq(const shm_pubsub::Options& o, const char* first, const char* second,
+                  const char* third) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    g_stops[0] = first;
+    g_stops[1] = second;
+    g_stops[2] = third;
+    g_stops[3] = nullptr;
+    g_stop_i = 0;
+    shm_pubsub::detail::fault_hook() = stop_seq;
+    Duo t(o);
+    t.collect_garbage();
+    _exit(0);
+  }
+  return pid;
+}
+
 pid_t fork_flusher(const shm_pubsub::Options& o, int& read_fd) {
   int fds[2];
   require_exit(pipe(fds) == 0);
@@ -1245,12 +1266,13 @@ pid_t fork_flusher(const shm_pubsub::Options& o, int& read_fd) {
   return pid;
 }
 
-// The review's two-group timeline. A is stopped after it has published G2 and
-// sampled slot activity, before it reads the block word. B then holds a
-// speculative queue unit. A must not arm G2. After B rolls that unit back, a
-// later local reclaim arms both rows and the queue refcount is exactly 2,
-// before recover() runs.
-bool drive_shared_race(const char* label) {
+// Two durable groups share block X. `requeue_before_sample` starts B's
+// speculative unit after A has passed the point where a liveness check used
+// to run, and before A samples activity. A must not close that snapshot.
+// The other interleaving samples first and lets B start before the load.
+// After B rolls the unit back, a local reclaim arms both rows with queue
+// refs exactly 2, before recover() runs.
+bool drive_shared_race(const char* label, bool requeue_before_sample) {
   ScopedName name(label);
   const shm_pubsub::Options o = options_for(name);
   Duo topic(o);
@@ -1279,25 +1301,48 @@ bool drive_shared_race(const char* label) {
   kill_child(h2);
 
   PidGuard accountant;
-  accountant.pid = fork_gc(o, "pending.account_before_load");
-  if (!wait_stop(accountant.pid)) return false;
-  Child sitter = sit<Duo>(o, 1);
+  Child sitter;
   int flusher_fd = -1;
   PidGuard flusher;
-  flusher.pid = fork_flusher(o, flusher_fd);
-  if (!wait_stop(flusher.pid)) {
-    kill_child(sitter);
-    return false;
-  }
-  if (kill(accountant.pid, SIGCONT) != 0) return false;
-  int status = 0;
-  if (waitpid(accountant.pid, &status, 0) != accountant.pid || !WIFEXITED(status) ||
-      WEXITSTATUS(status) != 0) {
+  if (requeue_before_sample) {
+    accountant.pid = fork_gc_seq(o, "pending.account_before_sample", "pending.account_after_sample",
+                                 "pending.account_after_close");
+    if (!wait_stop(accountant.pid)) return false;
+    flusher.pid = fork_flusher(o, flusher_fd);
+    if (!wait_stop(flusher.pid)) return false;
+    if (kill(accountant.pid, SIGCONT) != 0) return false;
+    if (!wait_stop(accountant.pid)) return false;
+    if (kill(accountant.pid, SIGCONT) != 0) return false;
+    int status = 0;
+    if (waitpid(accountant.pid, &status, WUNTRACED) != accountant.pid) {
+      accountant.detach();
+      return false;
+    }
+    if (WIFSTOPPED(status)) {
+      std::fprintf(stderr, "  %s: snapshot closed while the speculative unit was live\n", label);
+      return false;
+    }
     accountant.detach();
-    kill_child(sitter);
-    return false;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+  } else {
+    accountant.pid = fork_gc(o, "pending.account_before_load");
+    if (!wait_stop(accountant.pid)) return false;
+    sitter = sit<Duo>(o, 1);
+    flusher.pid = fork_flusher(o, flusher_fd);
+    if (!wait_stop(flusher.pid)) {
+      kill_child(sitter);
+      return false;
+    }
+    if (kill(accountant.pid, SIGCONT) != 0) return false;
+    int status = 0;
+    if (waitpid(accountant.pid, &status, 0) != accountant.pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+      accountant.detach();
+      kill_child(sitter);
+      return false;
+    }
+    accountant.detach();
   }
-  accountant.detach();
 
   Duo::Snapshot mid = topic.snapshot();
   describe_block(mid, block, "step4");
@@ -1370,7 +1415,7 @@ bool drive_shared_race(const char* label) {
     kill_child(sitter);
     return false;
   }
-  dismiss(sitter);
+  if (sitter.pid > 0) dismiss(sitter);
 
   std::string group1(1, static_cast<char>(taken));
   {
@@ -1421,9 +1466,9 @@ bool drive_shared_race(const char* label) {
   return repair_ok && reused;
 }
 
-bool pending_account_vs_flush() { return drive_shared_race("account_vs_flush"); }
+bool pending_account_vs_flush() { return drive_shared_race("account_vs_flush", true); }
 
-bool pending_shared_block_account_race() { return drive_shared_race("shared_block"); }
+bool pending_shared_block_account_race() { return drive_shared_race("shared_block", false); }
 
 // Both groups parked, no other holder and no speculative unit. Two armed rows
 // are two queue refs. One group's consume must not free the block.
@@ -1538,6 +1583,20 @@ bool crash_collect(const shm_pubsub::Options& o, const char* point) {
 // A crash while parking leaves a Published row. The next reclaim finishes that
 // row instead of redelivering past it. `free_cell` lets a live member drain one
 // backlog letter first. `again` kills the retry at pending.after_account.
+pid_t fork_topic_gc(const shm_pubsub::Options& o, const char* point) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    g_stop_at = point;
+    shm_pubsub::detail::fault_hook() = stop_at;
+    Topic t(o);
+    t.collect_garbage();
+    _exit(0);
+  }
+  return pid;
+}
+
 bool finish_published(const char* label, const char* point, bool free_cell, bool again) {
   ScopedName name(label);
   const shm_pubsub::Options o = options_for(name);
@@ -1605,7 +1664,12 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
       return false;
     }
   }
-  require_exit(topic.collect_garbage() >= 1);
+  PidGuard local_gc;
+  local_gc.pid = fork_topic_gc(o, "pending.before_full_repair");
+  if (!wait_stop(local_gc.pid)) {
+    std::fprintf(stderr, "  %s: local gc did not stop before full repair\n", label);
+    return false;
+  }
   Topic::Snapshot local = topic.snapshot();
   describe_block(local, block, "local_gc");
   bool published_left = false;
@@ -1621,6 +1685,7 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
   } else {
     local_ok = local_ok && local.pending.empty();
   }
+  local_gc.reset();
   if (!local_ok) {
     std::fprintf(stderr, "  %s: local gc left a published row or the wrong refcount\n", label);
     return false;
@@ -1630,7 +1695,6 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
     Topic::Subscriber drain(topic, durable());
     drain.drain([&](const Topic::ReadLoan& loan) { got.push_back(*loan.data()); });
   }
-  topic.collect_garbage();
   Topic::Snapshot drained = topic.snapshot();
   const bool before = sorted_copy(got) == sorted_copy(std::string("A") + backlog) &&
                       drained.pending.empty() && drained.free_list_consistent &&

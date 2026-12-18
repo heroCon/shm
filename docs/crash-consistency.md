@@ -119,12 +119,21 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    on a free subscriber slot it already locks and does not unlock it; with no such
    slot it skips the flush, and step 3 still counts the visible pending rows. While
    that journal is live, `account_block` and `recount_block` refuse, so a speculative
-   unit that is not in a cell yet is not recomputed away. Both functions also sample
-   every slot's activity word before they read the block, and count again if any
-   word changed or a requeue of that block is visible. The equal-count return and
-   the CAS both require that sample. A slot reused by a new owner stores a new
-   activity counter, so the old sample cannot match. A failed CAS retries; it does
-   not treat the sample it just lost as success. A clear compares the word
+   unit that is not in a cell yet is not recomputed away. Both functions open an
+   activity snapshot before the liveness check and close it after the reference
+   scan. The equal-count return and the CAS run only when that snapshot is
+   unchanged and the check inside it saw no requeue of the block. There is no
+   second liveness check after the snapshot closes. A requeue that starts after
+   an earlier check and rolls its temporary unit back after the words are reread
+   would otherwise make both checks false while the scan still counted that unit.
+   A requeue already running when the snapshot opens is seen by the check inside
+   it. A requeue that starts or ends during the scan changes an activity word, so
+   the snapshot does not close. If the block word changes after the close, the
+   CAS fails and the count is retried. `activate()` does not bump the activity
+   counter: it stores the same counter with the operation bits cleared, and the
+   word changes only when the previous owner left a non-idle operation. An idle
+   reused slot holds no speculative unit. A new owner is visible to this check
+   when it begins an operation, which increments the counter. A clear compares the word
    the caller observed. A freshly loaded word is not authorization: if the
    generation, group or phase changed, the caller returns without a CAS.
 
@@ -231,8 +240,11 @@ reclaimer at `group.before_sole_close` so a member can join in that window.
 `pending_concurrency_test` stops a live flusher with the fault hook and `SIGSTOP`
 at `pending.after_enqueue`, `pending.before_enqueue`, `pending.after_flush_return`,
 `pending.after_cell_clear` and `pending.resume_enter`, stops accounting at
-`pending.account_before_load`, stops a local reclaim before full repair at
-`pending.before_full_repair`, and kills a claim at `pending.after_reserve`,
+`pending.account_before_sample`, `pending.account_after_sample` and
+`pending.account_before_load`, and must not reach `pending.account_after_close`
+while another executor still holds a speculative unit. A published-row retry
+stops at `pending.before_full_repair` so the local reclaim is recorded before
+`recover()`. It also kills a claim at `pending.after_reserve`,
 `pending.after_publish` and `pending.after_account`. It also checks that
 `collect_garbage` with no free subscriber slot does not start a flush, that
 `recover` journals before adding a speculative unit, that two armed rows on one

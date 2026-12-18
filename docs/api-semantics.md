@@ -160,10 +160,14 @@ returns that word to empty. A second consumer finishing the same flush, includin
 that runs while the original flusher is stopped but still alive, does not drop it
 again. A stale clear does not match a row that has been reused, so a block that is
 still queued never enters the free list. A flush that cannot lock a slot to journal
-on leaves the row for the next `take` or a later collection. Accounting a block
-samples every slot's activity word first. The sample has to be unchanged, and no
-requeue of that block visible, before an equal count is accepted or a new count
-is installed; a reused slot changes that word, and a failed compare retries.
+on leaves the row for the next `take` or a later collection. Accounting a block opens an activity snapshot, checks for a live requeue of
+that block, scans the references, and reads the activity words again. The equal
+count and the installing CAS both use that closed snapshot, and neither asks
+whether a requeue is live a second time after the snapshot has closed.
+`activate()` does not change the activity counter. It clears a non-idle
+operation left on the slot. A reused idle slot holds no speculative unit; the
+counter changes when the new owner begins an operation. A failed compare
+retries.
 A later reclaim that still sees a published or armed row for the same loan
 finishes that row. It does not deliver a second copy and leave the row with no
 owner. Before the row has been accounted the retry installs its one queue

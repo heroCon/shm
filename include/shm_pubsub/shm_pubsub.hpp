@@ -1578,8 +1578,11 @@ class Topic {
     return last;
   }
 
-  // Returns the slot's activity counter. Counters never restart, so recovery
-  // cannot mistake a reused slot for an untouched one.
+  // Returns the activity counter and does not increment it. The stored word
+  // keeps that counter and clears the operation bits, so it changes only when
+  // the previous owner left a non-idle operation. An idle reused slot holds no
+  // speculative unit. The counter changes when the new owner begins an
+  // operation. Reuse itself is the lifecycle generation, which does change.
   uint64_t activate(uint32_t i) {
     auto& s = slot(i);
     const uint64_t lc = s.lifecycle.load(std::memory_order_acquire);
@@ -2104,12 +2107,14 @@ class Topic {
     return true;
   }
 
-  // Activity words of every slot. A requeue that starts after the opening
-  // check, or a slot reused by a new owner, changes one of these words:
-  // begin_activity and end_activity bump the counter, and activate() stores
-  // an idle word. The equal-count return and the CAS both require the sample
-  // to be unchanged, so a temporary ring unit cannot be mistaken for a
-  // stable pending unit of another group.
+  // Activity words of every slot. The sample opens before the liveness check
+  // and must still match after the reference scan. begin_activity and
+  // end_activity increment the counter, so an operation that starts or ends
+  // inside that window changes the word. activate() does not increment the
+  // counter: it stores the same counter with the operation bits cleared, and
+  // the word changes only when the previous owner left a non-idle operation.
+  // An idle reused slot holds no speculative unit. A new owner is visible
+  // here only once it begins an operation, which increments the counter.
   void sample_activity(uint64_t* out) const {
     for (uint32_t i = 0; i < kSlots; ++i) {
       out[i] = region_->slots[i].activity.load(std::memory_order_acquire);
@@ -2123,22 +2128,28 @@ class Topic {
   }
 
   // Installs queue-units for every queued and parked reference of `id`,
-  // leaving holder bits untouched. Refuses while another live requeue may
-  // still hold a speculative ring unit that is not in a cell yet. The check
-  // is repeated after the scan: a requeue that begins during the count, or a
-  // slot reused under the same index, makes the sample unstable. Neither the
-  // equal-count return nor the CAS commits an unstable sample. A failed CAS
-  // retries; it does not treat the old sample as success.
+  // leaving holder bits untouched. The activity snapshot covers the liveness
+  // check and the scan. A requeue already running when the snapshot opens is
+  // seen by the check. A requeue that starts or ends before the snapshot
+  // closes changes an activity word. Neither the equal-count return nor the
+  // CAS runs unless that snapshot is still intact, and neither consults
+  // liveness again: a requeue that started after an earlier check and rolled
+  // back after the words were reread would otherwise look idle at both
+  // checks while its temporary unit was still in the count. A failed CAS
+  // retries; it does not treat the lost sample as success.
   bool account_block(uint32_t id, uint64_t wait_ns, uint32_t self) {
     const uint64_t deadline = detail::monotonic_ns() + wait_ns;
     for (;;) {
+      if (detail::monotonic_ns() > deadline) return false;
+      SHM_PUBSUB_FAULT_POINT("pending.account_before_sample");
+      uint64_t sample[kSlots];
+      sample_activity(sample);
+      SHM_PUBSUB_FAULT_POINT("pending.account_after_sample");
       if (requeue_live(id, self, false)) {
-        if (detail::monotonic_ns() > deadline) return false;
+        SHM_PUBSUB_FAULT_POINT("pending.account_live_retry");
         std::this_thread::yield();
         continue;
       }
-      uint64_t sample[kSlots];
-      sample_activity(sample);
       SHM_PUBSUB_FAULT_POINT("pending.account_before_load");
       const uint64_t observed = header(id).state.load(std::memory_order_acquire);
       uint32_t refs = 0;
@@ -2153,20 +2164,26 @@ class Topic {
         settled = count_refs(group(g).queue, id, refs);
       }
       if (settled) refs += pending_count(id);
-      const bool stable = settled && activity_unchanged(sample) && !requeue_live(id, self, false);
-      if (stable) {
-        const uint64_t computed = (observed & detail::kHolderMask) |
-                                  (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
-        if (computed == observed) return true;
-        uint64_t expected = observed;
-        // Failure reloads `expected` and this path ignores it, so the failure
-        // order is relaxed rather than acquire.
-        if (header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
-                                                     std::memory_order_relaxed)) {
-          return true;
-        }
+      // Closes the snapshot. A later requeue_live would let the other
+      // executor roll its temporary unit back after this read and before
+      // that check, and the equal count would be wrong.
+      if (!settled || !activity_unchanged(sample)) {
+        std::this_thread::yield();
+        continue;
       }
-      if (detail::monotonic_ns() > deadline) return false;
+      SHM_PUBSUB_FAULT_POINT("pending.account_after_close");
+      const uint64_t computed = (observed & detail::kHolderMask) |
+                                (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
+      if (computed == observed) return true;
+      uint64_t expected = observed;
+      // Failure reloads `expected` and this path ignores it, so the failure
+      // order is relaxed rather than acquire. A requeue that bumped the word
+      // after the snapshot closed makes this CAS fail, and the next pass
+      // samples again.
+      if (header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+        return true;
+      }
       std::this_thread::yield();
     }
   }
@@ -3004,9 +3021,13 @@ class Topic {
   bool recount_block(uint32_t id, uint64_t wait_ns, uint64_t self) {
     const uint64_t deadline = detail::monotonic_ns() + wait_ns;
     for (;;) {
-      if (requeue_live(id, kSlots, false)) return false;
+      if (detail::monotonic_ns() > deadline) return false;
       uint64_t sample[kSlots];
       sample_activity(sample);
+      // Inside the snapshot. A check before the sample misses a requeue that
+      // then runs through the scan, and a check after the snapshot closes
+      // misses that requeue rolling its temporary unit back.
+      if (requeue_live(id, kSlots, false)) return false;
       const uint64_t live = held_elsewhere(self);
       const uint64_t observed = header(id).state.load(std::memory_order_acquire);
       // Zero means released, perhaps not yet pushed: only recover() can tell.
@@ -3023,23 +3044,20 @@ class Topic {
         settled = count_refs(group(g).queue, id, refs);
       }
       if (settled) refs += pending_count(id);
-      // Same gate as account_block. A requeue that starts during this pass,
-      // or a slot reused so its activity counter changes, invalidates both
-      // the equal-count return and the CAS. A failed CAS retries.
-      const bool stable = settled && activity_unchanged(sample) && !requeue_live(id, kSlots, false);
-      if (stable) {
-        const uint64_t computed = (observed & detail::kHolderMask) |
-                                  (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
-        if (computed == observed) return true;
-        uint64_t expected = observed;
-        SHM_PUBSUB_FAULT_POINT("recount.before_cas");
-        if (header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
-                                                     std::memory_order_relaxed)) {
-          if (computed == 0) push_free(id);
-          return true;
-        }
+      if (!settled || !activity_unchanged(sample)) {
+        std::this_thread::yield();
+        continue;
       }
-      if (detail::monotonic_ns() > deadline) return false;
+      const uint64_t computed = (observed & detail::kHolderMask) |
+                                (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
+      if (computed == observed) return true;
+      uint64_t expected = observed;
+      SHM_PUBSUB_FAULT_POINT("recount.before_cas");
+      if (header(id).state.compare_exchange_strong(expected, computed, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+        if (computed == 0) push_free(id);
+        return true;
+      }
       std::this_thread::yield();
     }
   }

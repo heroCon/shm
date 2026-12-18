@@ -29,12 +29,14 @@ see the migration notes below.
   before the drop leaves an extra unit, which the next recount or `recover()`
   folds, so the queued cell keeps the message. A crash during the claim leaves a
   complete published word; the next reclaim finishes it. `account_block` and
-  `recount_block` sample every slot activity word and commit only when that
-  sample is unchanged and no requeue of the block is visible, so another
-  executor's temporary ring reference is not treated as a stable parked
-  reference. The equal-count return, the committing CAS and a failed CAS all
-  use that rule; a reused slot changes the activity word and cannot match the
-  sample. A reclaim that finds an unfinished Published or Armed row for the
+  `recount_block` open one activity snapshot around both the liveness check
+  and the reference scan. The equal-count return and the committing CAS use
+  that closed snapshot and do not check liveness again after it closes, so a
+  requeue cannot start after the first check and roll its temporary unit back
+  before a second check. A failed CAS retries. `activate()` does not bump the
+  activity counter; it clears a non-idle operation. A reused idle slot holds
+  no speculative unit, and the counter changes when the new owner begins an
+  operation. A reclaim that finds an unfinished Published or Armed row for the
   same group, block and cell finishes that row before any direct redelivery.
   Before accounting, the retry installs the one missing queue reference; after
   accounting, the reference is already present and is not added again. The
