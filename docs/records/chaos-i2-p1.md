@@ -53,3 +53,45 @@ for this failure. The B+C implementation must re-run this replay, including
 `chaos_test 2 pubs poll none 12345`, and the loan payload check must stay.
 The TLA+ model assumes a held loan's payload stays stable. It does not explain
 this CI observation.
+
+## Second failure, head 8237e64
+
+Status stays open. Head `8237e64` did not change production code or
+`tests/chaos_test.cpp`. Local passes do not close this.
+
+- Commit: `8237e64dfa65ea885d19e98bafb898c158274daa`
+- Job: https://github.com/heroCon/shm/actions/runs/50468906899/job/155725199047
+- Run: https://github.com/heroCon/shm/actions/runs/50468906899
+- Check: `g++ Debug ubuntu-24.04`
+- Event: pull_request, run attempt 1
+- Started: 2026-12-19 17:07:45 Asia/Shanghai
+- Finished: 2026-12-19 17:08:52 Asia/Shanghai
+- Result: `chaos_mixed_poll` failed. `chaos_test` in the same job passed.
+  The other tests in that job passed.
+
+```
+Replay: chaos_test 3 all poll gc 20261214
+tests/chaos_test.cpp:245: CHECK failed: g->changed_while_held.load() == 0
+readers=poll maintenance=gc: 3s 193 restarts corrupt=0 held=1 exceptions=0 worst_reader_stall=2ms free=64/64 recover=ok works=1
+```
+
+The same commit's other `g++ Debug ubuntu-24.04` job
+(https://github.com/heroCon/shm/actions/runs/50468905345/job/155725194618)
+passed. Both `tla` jobs on this commit passed.
+
+### Environment
+
+From the failed job log, saved beside this note as
+`chaos-i2-gpp-debug-job-155725199047.log`:
+
+- Runner image: ubuntu-24.04, version 20261129.29.1
+- OS: Ubuntu 24.04.5 LTS
+- Region: centralus
+- Compiler: GNU 13.3.0, `-DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=-Werror`
+- Configure: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CXX_FLAGS=-Werror -DSHM_PUBSUB_BUILD_BENCHMARKS=ON`
+- Test command: `ctest --test-dir build --output-on-failure`
+- Checkout: pull request merge ref `148a7a1e35fc3de64ea66ef63551b836565b1235`, which merges `8237e64` into `d5bff62`
+- Failed test: `chaos_mixed_poll`, replay `chaos_test 3 all poll gc 20261214`
+
+Do not delete, skip, or weaken `tests/chaos_test.cpp`. This second observation
+does not close the P1, and a later local pass would not close it either.

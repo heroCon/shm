@@ -272,5 +272,7 @@ reused row, and `recover()` does not return success with a missing block.
 ## Open P1, chaos I2
 
 `docs/records/chaos-i2-p1.md` stays open. The clang++ Debug job log is
-`docs/records/chaos-i2-clang-debug-job-155668739303.log`. Local passes do not
+`docs/records/chaos-i2-clang-debug-job-155668739303.log`. A second failure on
+`8237e64` is recorded with
+`docs/records/chaos-i2-gpp-debug-job-155725199047.log`. Local passes do not
 close it. `tests/chaos_test.cpp` is unchanged.
