@@ -3,8 +3,9 @@
 Baseline: `26ca0933be5be8d196ae25cece9af31ea990b1f8` on `cursor/pending-redelivery-concurrency-7227`.
 This document is the design for that pull request. It does not change the implementation.
 The pull request stays unmerged. Phase 2 modeled the confirmed B+C design.
-The model results are in `docs/recovery-phase2-results.md`. Production code is
-unchanged.
+The follow-up after `b3c4ff0` split the install, the pending clear, and the
+death steps. The model results are in `docs/recovery-phase2-results.md`.
+Production code is unchanged.
 
 The goals stay the same: C++11, Linux, lightweight shared-memory IPC, multi-producer
 multi-consumer, broadcast and work queues, zero-copy loans, no daemon, and recovery
@@ -520,16 +521,27 @@ Full recovery synchronizes with the normal path by the idle window:
 4. Scan. The activity words are the seqlock.
 5. Recheck activity. A change means a normal operation started or finished
    during the scan. Return `kBusy`. Do not rewrite.
-6. Install block words from the scan only when all of these still hold: the
-   block word equals the word sampled in step 3, every live slot's activity
-   word equals the sample, every live slot is idle, and every dead slot has
-   already been reclaimed. A matching block word is not enough. The model
-   returns the word to the sampled value after a take, a release, and a
-   publish, and a CAS of that word commits a stale count. A live endpoint that
-   starts after the recheck changes an activity word. The install then refuses.
-   A refused install means that block was not repaired. The recoverer does not
-   report success.
-7. Release the maintenance lock.
+6. Close admission. A normal endpoint that has not started a new operation
+   sees the closed flag and does not start one. An operation that already
+   started may finish. The normal path pays one acquire load of this flag
+   before a new operation. The maintenance lock itself is not taken on the
+   normal path.
+7. CAS the block word only when all of these still hold: the block word equals
+   the word sampled in step 3, every live slot's activity word equals the
+   sample, every live slot is idle, and every dead slot has already been
+   reclaimed. A matching block word is not enough. A live endpoint may start
+   after the recheck and before admission closes. That start changes an
+   activity word, and the CAS refuses. A refused install means that block was
+   not repaired. The recoverer does not report success.
+8. Update the free list from the installed count.
+9. Clear `repair_pending` only when every owed message is still named and the
+   installed count matches the named queue owners.
+10. Reopen admission and release the maintenance lock.
+
+The recoverer may die between any two of these steps. Death drops the
+maintenance lock. If admission was already closed, it stays closed until the
+next recoverer finishes or returns `kBusy`. The next recoverer scans again. It
+does not resume a half-written install.
 
 Step 6 is the only absolute rewrite. It does not run while step 3 or step 5 sees
 a live operation, including a live slot that is paused in the middle of an
@@ -575,18 +587,22 @@ Safety:
 - **I9.** An at-least-once hold stays on the holder, the pending row, or the
   group queue until a member takes it or the documented dead-letter and
   non-durable discard rules drop it. Recovery may deliver it twice. It does not
-  drop it because a count was ambiguous.
+  drop it because a count was ambiguous. `repair_pending` alone is not the
+  hold. A consumer that takes a message and dies leaves the obligation until
+  the message is requeued or still named by the cell or an armed row.
 - **I10.** `recover()` returns `kOk` only when every required repair was
-  installed and `repair_pending` can be cleared. `kBusy` means the repair did
-  not finish. A skipped block is not success.
+  installed, `repair_pending` is clear, admission is open, and the installed
+  count matches the named owners. `kBusy` means the repair did not finish. A
+  skipped block is not success.
 
 Liveness, stated separately:
 
-- **I6.** After faults stop and a full-recovery window holds, every reclaimable
-  block returns to the free list. The window is: no dead slot left unreclaimed,
-  every live slot idle across the scan, and the maintenance lock held by this
-  caller. If the window does not hold, the call returns `kBusy` and a later call
-  retries.
+- **I6.** Each recovery request finishes: `repair_pending` is cleared, dead
+  slots are reclaimed, and an orphan block returns to the free list. The
+  checked assumption is that, after the request, live slots finish the
+  operation they already started and do not start a new operation or a new
+  pause. If that window does not hold, the call returns `kBusy` and a later
+  call retries.
 - **I7.** A paused process keeps its own slot, its own loans, and its own
   flushing row. It does not hold a mutex on a block. Other endpoints continue to
   publish, take, and release other blocks, and they continue to update the same
@@ -599,7 +615,9 @@ later recovery required:
 
 - A live endpoint drops a unit it owns, and the free-list push that follows a
   zero word.
-- A pending CAS that wins, including the unit drop that belongs to that clear.
+- A pending CAS that wins. The unit drop that belongs to that clear is the
+  next step. A crash between the clear and the drop leaves an extra unit.
+  Local reclaim drops that one unit. It does not drop a second time.
 - Reclaim of a dead slot whose leftover cells, holder bits, and pending rows are
   all named by section 5, and whose live dependencies finish within the reclaim
   wait.

@@ -100,6 +100,9 @@ jobs:
       - run: java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 2 -config spec/RecoveryInstallAct.cfg spec/RecoveryInstall.tla
       - run: java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 2 -config spec/RecoveryBC.cfg spec/RecoveryBC.tla
       - run: java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -workers 2 -config spec/RecoveryBCLive.cfg spec/RecoveryBC.tla
+      - run: java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 1 -config spec/RecoveryFanoutSafe.cfg spec/RecoveryFanout.tla
+      - run: java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -workers 1 -config spec/RecoveryProgress.cfg spec/RecoveryProgress.tla
+      - run: bash spec/check-negative.sh /tmp/tla2tools.jar
 
   bindings:
     name: c python package
