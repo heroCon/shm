@@ -2,7 +2,9 @@
 
 Baseline: `26ca0933be5be8d196ae25cece9af31ea990b1f8` on `cursor/pending-redelivery-concurrency-7227`.
 This document is the design for that pull request. It does not change the implementation.
-The pull request stays unmerged until the design is confirmed.
+The pull request stays unmerged. Phase 2 modeled the confirmed B+C design.
+The model results are in `docs/recovery-phase2-results.md`. Production code is
+unchanged.
 
 The goals stay the same: C++11, Linux, lightweight shared-memory IPC, multi-producer
 multi-consumer, broadcast and work queues, zero-copy loans, no daemon, and recovery
@@ -518,15 +520,28 @@ Full recovery synchronizes with the normal path by the idle window:
 4. Scan. The activity words are the seqlock.
 5. Recheck activity. A change means a normal operation started or finished
    during the scan. Return `kBusy`. Do not rewrite.
-6. Install block words from the scan. A live endpoint that starts after the
-   recheck may change a word. The install is a CAS of the word sampled in the
-   scan. A failed CAS means that block was not repaired. The recoverer does not
+6. Install block words from the scan only when all of these still hold: the
+   block word equals the word sampled in step 3, every live slot's activity
+   word equals the sample, every live slot is idle, and every dead slot has
+   already been reclaimed. A matching block word is not enough. The model
+   returns the word to the sampled value after a take, a release, and a
+   publish, and a CAS of that word commits a stale count. A live endpoint that
+   starts after the recheck changes an activity word. The install then refuses.
+   A refused install means that block was not repaired. The recoverer does not
    report success.
 7. Release the maintenance lock.
 
 Step 6 is the only absolute rewrite. It does not run while step 3 or step 5 sees
-a live operation. A normal update that lands after the recheck makes the CAS
-fail, and the failure is visible in the result. The next call scans again.
+a live operation, including a live slot that is paused in the middle of an
+operation. `SIGSTOP` leaves the slot alive. A paused slot that is not idle makes
+the call return `kBusy`. A slot that dies after the sample also aborts the
+install. The next call reclaims that slot and scans again.
+
+The activity counter must not return to the sampled value during one recovery
+window. `begin_activity` and `end_activity` each increment it. The model treats
+a counter that saturates, or that wraps back to the sample, as hiding the later
+operation. The C++ counter is 32 bits. One recovery window is assumed not to
+wrap it.
 
 `repair_pending` is the handoff from local reclaim to full recovery. Local
 reclaim sets it before it forgets the dead slot, so a crash of the reclaimer
@@ -701,9 +716,10 @@ of this commit.
 layout, the tests, or the public recovery description. The pull request stays
 open and unmerged. Stop for design confirmation.
 
-**Phase 2, after confirmation.** The TLA+ model in section 9. No production
-change until the model checks the properties in that section, or a failed
-property sends the design back.
+**Phase 2, after confirmation.** The TLA+ model in section 9. This round ran
+that model and revised the install rule above. No production change. Stop for
+review. Results, commands, and the properties the model does not cover are in
+`docs/recovery-phase2-results.md`.
 
 **Phase 3, after the model.** Implement the recommended design.
 

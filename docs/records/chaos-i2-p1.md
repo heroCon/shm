@@ -1,0 +1,55 @@
+# P1: chaos_test I2 failure
+
+Status: open. Local passes do not close this.
+
+Invariant I2: payload of an active zero-copy loan is not overwritten.
+
+## Failure
+
+- Commit: `d3cf882cc0cc134f9279d13143b4c15fe35ab584` (docs only, on top of `26ca093`)
+- Job: https://github.com/heroCon/shm/actions/runs/50450952847/job/155668739303
+- Run: https://github.com/heroCon/shm/actions/runs/50450952847
+- Check: `clang++ Debug ubuntu-24.04`
+- Event: push, run attempt 1
+- Started: 2026-12-19 13:50:04 Asia/Shanghai
+- Finished: 2026-12-19 13:51:24 Asia/Shanghai
+- Result: `chaos_test` failed. Other tests in that job passed.
+
+```
+Replay: chaos_test 2 pubs poll none 12345
+tests/chaos_test.cpp:245: CHECK failed: g->changed_while_held.load() == 0
+readers=poll maintenance=none: 2s 137 restarts corrupt=0 held=1 exceptions=0 worst_reader_stall=2ms free=64/64 recover=ok works=1
+```
+
+`changed_while_held` means a reader copied 16 bytes of a loan, took another
+message, yielded, and then saw those bytes or the payload check change while the
+first loan was still held.
+
+The same commit's pull-request job `clang++ Debug ubuntu-24.04`
+(https://github.com/heroCon/shm/actions/runs/50450956402/job/155668748394)
+passed. Commit `26ca093` was green.
+
+## Environment
+
+From the failed job log, saved beside this note as
+`chaos-i2-clang-debug-job-155668739303.log`:
+
+- Runner image: ubuntu-24.04, version 20261129.29.1
+- OS: Ubuntu 24.04.5 LTS
+- Compiler: Clang 18.1.3, `-DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=-Werror`
+- Configure: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS=-Werror -DSHM_PUBSUB_BUILD_BENCHMARKS=ON`
+- Test command: `ctest --test-dir build --output-on-failure`
+- `chaos_test` with no arguments runs `2 pubs poll none 12345`, then `2 pubs wait gc 12345`
+
+## Local replay
+
+clang++ Debug, same replay, 12 runs on `d3cf882` and 12 runs on `26ca093`.
+All 24 passed with `held=0`. Those passes do not close this P1.
+
+## Required follow-up
+
+Do not delete, skip, or weaken `tests/chaos_test.cpp`. Do not patch `ref_epoch`
+for this failure. The B+C implementation must re-run this replay, including
+`chaos_test 2 pubs poll none 12345`, and the loan payload check must stay.
+The TLA+ model assumes a held loan's payload stays stable. It does not explain
+this CI observation.

@@ -1,4 +1,5 @@
 .vscode/
+states/
 build/
 build-*/
 __pycache__/
