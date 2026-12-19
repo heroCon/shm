@@ -154,7 +154,29 @@ place (it is not freed and not counted in `dropped_newest`) until a consumer dra
 a cell. A durable group with no free cell parks the hold in a region table, one row per
 subscriber loan, and frees the dead slot, so a replacement can join without another
 endpoint leaving; the parked message is queued once a cell is free. The same block
-held in two groups is two rows and two queue references. A non-durable group whose reclaimer sees no
+held in two groups is two rows and two queue references. Each row is one word that
+includes a generation, and each of those references is released once, by the CAS that
+returns that word to empty. A second consumer finishing the same flush, including one
+that runs while the original flusher is stopped but still alive, does not drop it
+again. A stale clear does not match a row that has been reused, so a block that is
+still queued never enters the free list. A flush that cannot lock a slot to journal
+on leaves the row for the next `take` or a later collection. Accounting a block opens an activity snapshot, checks for a live requeue of
+that block, scans the references, and reads the activity words again. The equal
+count and the installing CAS both use that closed snapshot, and neither asks
+whether a requeue is live a second time after the snapshot has closed.
+`activate()` does not change the activity counter. It clears a non-idle
+operation left on the slot. A reused idle slot holds no speculative unit; the
+counter changes when the new owner begins an operation. A failed compare
+retries. The block word has its own ref epoch in the header padding, so
+layout 12's region size is unchanged. An absolute repair claims the generation
+it sampled before it writes the word. Restoring the same refcount does not
+restore that generation, and a 24-bit wrap is the bound on a stale claim.
+A later reclaim that still sees a published or armed row for the same loan
+finishes that row. It does not deliver a second copy and leave the row with no
+owner. Before the row has been accounted the retry installs its one queue
+reference; after that, the reference is already present and is not installed
+again.
+A non-durable group whose reclaimer sees no
 live member closes that incarnation instead, and the hold is discarded. A later
 `recover()` counts a parked hold as a reference, so it does not free the block.
 A `kBlock` publisher

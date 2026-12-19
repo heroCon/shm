@@ -1,0 +1,354 @@
+2026-12-19T09:07:45.7997087Z Current runner version: '2.338.2'
+2026-12-19T09:07:45.8016298Z ##[group]Runner Image Provisioner
+2026-12-19T09:07:45.8017269Z Hosted Compute Agent
+2026-12-19T09:07:45.8017635Z Version: 20261111.635
+2026-12-19T09:07:45.8018019Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-19T09:07:45.8018532Z Build Date: 2026-11-11T01:49:01Z
+2026-12-19T09:07:45.8019000Z Worker ID: {f08ed85a-af50-41b8-bc10-81d5e0c4ffc7}
+2026-12-19T09:07:45.8019549Z Region: centralus
+2026-12-19T09:07:45.8019892Z Cloud: Azure
+2026-12-19T09:07:45.8020217Z ##[endgroup]
+2026-12-19T09:07:45.8021090Z ##[group]Operating System
+2026-12-19T09:07:45.8021469Z Ubuntu
+2026-12-19T09:07:45.8021871Z 24.04.5
+2026-12-19T09:07:45.8022205Z LTS
+2026-12-19T09:07:45.8022525Z ##[endgroup]
+2026-12-19T09:07:45.8022955Z ##[group]Runner Image
+2026-12-19T09:07:45.8023353Z Image: ubuntu-24.04
+2026-12-19T09:07:45.8023903Z Version: 20261129.29.1
+2026-12-19T09:07:45.8024701Z Included Software: https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/Ubuntu2404-Readme.md
+2026-12-19T09:07:45.8025603Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu24%2F20261129.29
+2026-12-19T09:07:45.8026228Z ##[endgroup]
+2026-12-19T09:07:45.8026994Z ##[group]GITHUB_TOKEN Permissions
+2026-12-19T09:07:45.8028280Z Contents: read
+2026-12-19T09:07:45.8028693Z Metadata: read
+2026-12-19T09:07:45.8029060Z Packages: read
+2026-12-19T09:07:45.8029445Z ##[endgroup]
+2026-12-19T09:07:45.8030885Z Secret source: Actions
+2026-12-19T09:07:45.8031453Z Cache mode: write
+2026-12-19T09:07:45.8031957Z Prepare workflow directory
+2026-12-19T09:07:45.8288462Z Prepare all required actions
+2026-12-19T09:07:45.8334367Z Getting action download info
+2026-12-19T09:07:46.1088403Z Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+2026-12-19T09:07:46.2774051Z Complete job name: g++ Debug ubuntu-24.04
+2026-12-19T09:07:46.3328306Z ##[group]Run actions/checkout@v4
+2026-12-19T09:07:46.3328737Z with:
+2026-12-19T09:07:46.3328981Z   repository: heroCon/shm
+2026-12-19T09:07:46.3331349Z   token: ***
+2026-12-19T09:07:46.3331586Z   ssh-strict: true
+2026-12-19T09:07:46.3331833Z   ssh-user: git
+2026-12-19T09:07:46.3332084Z   persist-credentials: true
+2026-12-19T09:07:46.3332356Z   clean: true
+2026-12-19T09:07:46.3332608Z   sparse-checkout-cone-mode: true
+2026-12-19T09:07:46.3332895Z   fetch-depth: 1
+2026-12-19T09:07:46.3333134Z   fetch-tags: false
+2026-12-19T09:07:46.3333522Z   show-progress: true
+2026-12-19T09:07:46.3333769Z   lfs: false
+2026-12-19T09:07:46.3334001Z   submodules: false
+2026-12-19T09:07:46.3334255Z   set-safe-directory: true
+2026-12-19T09:07:46.3334556Z   allow-unsafe-pr-checkout: false
+2026-12-19T09:07:46.3334922Z ##[endgroup]
+2026-12-19T09:07:46.5692589Z Syncing repository: heroCon/shm
+2026-12-19T09:07:46.5694071Z ##[group]Getting Git version info
+2026-12-19T09:07:46.5694548Z Working directory is '/home/runner/work/shm/shm'
+2026-12-19T09:07:46.5695174Z [command]/usr/bin/git version
+2026-12-19T09:07:46.5783785Z git version 2.56.1
+2026-12-19T09:07:46.5803147Z ##[endgroup]
+2026-12-19T09:07:46.5813737Z Temporarily overriding HOME='/home/runner/work/_temp/ecf4225a-17a5-4c60-a121-013bf384276d' before making global git config changes
+2026-12-19T09:07:46.5814992Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-19T09:07:46.5815935Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/shm/shm
+2026-12-19T09:07:46.5868582Z Deleting the contents of '/home/runner/work/shm/shm'
+2026-12-19T09:07:46.5873534Z ##[group]Initializing the repository
+2026-12-19T09:07:46.5875688Z [command]/usr/bin/git init /home/runner/work/shm/shm
+2026-12-19T09:07:46.6021591Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-19T09:07:46.6022681Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-19T09:07:46.6023719Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-19T09:07:46.6024403Z hint: call:
+2026-12-19T09:07:46.6025117Z hint:
+2026-12-19T09:07:46.6025572Z hint: 	git config --global init.defaultBranch <name>
+2026-12-19T09:07:46.6026086Z hint:
+2026-12-19T09:07:46.6026608Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-19T09:07:46.6027468Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-19T09:07:46.6028172Z hint:
+2026-12-19T09:07:46.6028525Z hint: 	git branch -m <name>
+2026-12-19T09:07:46.6028941Z hint:
+2026-12-19T09:07:46.6029506Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-19T09:07:46.6030385Z Initialized empty Git repository in /home/runner/work/shm/shm/.git/
+2026-12-19T09:07:46.6042544Z [command]/usr/bin/git remote add origin https://github.com/heroCon/shm
+2026-12-19T09:07:46.6121804Z ##[endgroup]
+2026-12-19T09:07:46.6122601Z ##[group]Disabling automatic garbage collection
+2026-12-19T09:07:46.6125553Z [command]/usr/bin/git config --local gc.auto 0
+2026-12-19T09:07:46.6161343Z ##[endgroup]
+2026-12-19T09:07:46.6162003Z ##[group]Setting up auth
+2026-12-19T09:07:46.6167950Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-19T09:07:46.6226060Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-19T09:07:46.6572831Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-19T09:07:46.6610502Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-19T09:07:46.6818730Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-19T09:07:46.6860412Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-19T09:07:46.7059143Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-19T09:07:46.7105791Z ##[endgroup]
+2026-12-19T09:07:46.7106302Z ##[group]Fetching the repository
+2026-12-19T09:07:46.7122051Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +148a7a1e35fc3de64ea66ef63551b836565b1235:refs/remotes/pull/19/merge
+2026-12-19T09:07:47.0599056Z From https://github.com/heroCon/shm
+2026-12-19T09:07:47.0599707Z  * [new ref]         148a7a1e35fc3de64ea66ef63551b836565b1235 -> pull/19/merge
+2026-12-19T09:07:47.0602787Z ##[endgroup]
+2026-12-19T09:07:47.0603516Z ##[group]Determining the checkout info
+2026-12-19T09:07:47.0605221Z ##[endgroup]
+2026-12-19T09:07:47.0609370Z [command]/usr/bin/git sparse-checkout disable
+2026-12-19T09:07:47.0670396Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-19T09:07:47.0706221Z ##[group]Checking out the ref
+2026-12-19T09:07:47.0709519Z [command]/usr/bin/git checkout --progress --force refs/remotes/pull/19/merge
+2026-12-19T09:07:47.0817239Z Note: switching to 'refs/remotes/pull/19/merge'.
+2026-12-19T09:07:47.0817637Z 
+2026-12-19T09:07:47.0817851Z You are in 'detached HEAD' state. You can look around, make experimental
+2026-12-19T09:07:47.0818343Z changes and commit them, and you can discard any commits you make in this
+2026-12-19T09:07:47.0818822Z state without impacting any branches by switching back to a branch.
+2026-12-19T09:07:47.0819127Z 
+2026-12-19T09:07:47.0819321Z If you want to create a new branch to retain commits you create, you may
+2026-12-19T09:07:47.0819785Z do so (now or later) by using -c with the switch command. Example:
+2026-12-19T09:07:47.0820045Z 
+2026-12-19T09:07:47.0820170Z   git switch -c <new-branch-name>
+2026-12-19T09:07:47.0820352Z 
+2026-12-19T09:07:47.0820526Z Or undo this operation with:
+2026-12-19T09:07:47.0820698Z 
+2026-12-19T09:07:47.0820804Z   git switch -
+2026-12-19T09:07:47.0821179Z 
+2026-12-19T09:07:47.0821400Z Turn off this advice by setting config variable advice.detachedHead to false
+2026-12-19T09:07:47.0821708Z 
+2026-12-19T09:07:47.0822085Z HEAD is now at 148a7a1 Merge 8237e64dfa65ea885d19e98bafb898c158274daa into d5bff62b67802fda5c3a519bf65c9fe2cdfdb736
+2026-12-19T09:07:47.0826686Z ##[endgroup]
+2026-12-19T09:07:47.0873575Z [command]/usr/bin/git log -1 --format=%H
+2026-12-19T09:07:47.0904612Z 148a7a1e35fc3de64ea66ef63551b836565b1235
+2026-12-19T09:07:47.1112670Z ##[group]Run cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CXX_FLAGS=-Werror -DSHM_PUBSUB_BUILD_BENCHMARKS=ON
+2026-12-19T09:07:47.1113875Z [36;1mcmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CXX_FLAGS=-Werror -DSHM_PUBSUB_BUILD_BENCHMARKS=ON[0m
+2026-12-19T09:07:47.1153004Z shell: /usr/bin/bash -e {0}
+2026-12-19T09:07:47.1153310Z ##[endgroup]
+2026-12-19T09:07:47.2793695Z -- The C compiler identification is GNU 13.3.0
+2026-12-19T09:07:47.3851256Z -- The CXX compiler identification is GNU 13.3.0
+2026-12-19T09:07:47.3983051Z -- Detecting C compiler ABI info
+2026-12-19T09:07:47.4619588Z -- Detecting C compiler ABI info - done
+2026-12-19T09:07:47.4733515Z -- Check for working C compiler: /usr/bin/cc - skipped
+2026-12-19T09:07:47.4738350Z -- Detecting C compile features
+2026-12-19T09:07:47.4743981Z -- Detecting C compile features - done
+2026-12-19T09:07:47.4843264Z -- Detecting CXX compiler ABI info
+2026-12-19T09:07:47.5353722Z -- Detecting CXX compiler ABI info - done
+2026-12-19T09:07:47.5467458Z -- Check for working CXX compiler: /usr/bin/g++ - skipped
+2026-12-19T09:07:47.5469819Z -- Detecting CXX compile features
+2026-12-19T09:07:47.5474167Z -- Detecting CXX compile features - done
+2026-12-19T09:07:47.5550963Z -- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+2026-12-19T09:07:47.6194943Z -- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+2026-12-19T09:07:47.6206469Z -- Found Threads: TRUE
+2026-12-19T09:07:47.6330855Z -- Configuring done (0.5s)
+2026-12-19T09:07:47.6700323Z -- Generating done (0.0s)
+2026-12-19T09:07:47.6701356Z -- Build files have been written to: /home/runner/work/shm/shm/build
+2026-12-19T09:07:47.6787915Z ##[group]Run cmake --build build -j2
+2026-12-19T09:07:47.6788377Z [36;1mcmake --build build -j2[0m
+2026-12-19T09:07:47.6886862Z shell: /usr/bin/bash -e {0}
+2026-12-19T09:07:47.6887307Z ##[endgroup]
+2026-12-19T09:07:47.7080419Z [  1%] Building CXX object CMakeFiles/publisher_example.dir/examples/publisher.cpp.o
+2026-12-19T09:07:47.7081495Z [  2%] Building CXX object CMakeFiles/subscriber_example.dir/examples/subscriber.cpp.o
+2026-12-19T09:07:48.5282313Z [  4%] Linking CXX executable publisher_example
+2026-12-19T09:07:48.5456778Z [  5%] Linking CXX executable subscriber_example
+2026-12-19T09:07:48.5797277Z [  5%] Built target publisher_example
+2026-12-19T09:07:48.5866730Z [  6%] Building CXX object CMakeFiles/broadcast_example.dir/examples/broadcast.cpp.o
+2026-12-19T09:07:48.6168468Z [  6%] Built target subscriber_example
+2026-12-19T09:07:48.6237717Z [  8%] Building CXX object CMakeFiles/work_queue_example.dir/examples/work_queue.cpp.o
+2026-12-19T09:07:49.2730396Z [  9%] Linking CXX executable broadcast_example
+2026-12-19T09:07:49.3252901Z [  9%] Built target broadcast_example
+2026-12-19T09:07:49.3328951Z [ 11%] Building CXX object CMakeFiles/wait_set_example.dir/examples/wait_set.cpp.o
+2026-12-19T09:07:49.4410936Z [ 12%] Linking CXX executable work_queue_example
+2026-12-19T09:07:49.5082936Z [ 12%] Built target work_queue_example
+2026-12-19T09:07:49.5172730Z [ 13%] Building CXX object CMakeFiles/shmtop.dir/tools/shmtop.cpp.o
+2026-12-19T09:07:49.9613288Z [ 15%] Linking CXX executable shmtop
+2026-12-19T09:07:50.0132696Z [ 15%] Built target shmtop
+2026-12-19T09:07:50.0201167Z [ 16%] Building CXX object CMakeFiles/free_list_test.dir/tests/free_list_test.cpp.o
+2026-12-19T09:07:50.1551551Z [ 18%] Linking CXX executable wait_set_example
+2026-12-19T09:07:50.2094667Z [ 18%] Built target wait_set_example
+2026-12-19T09:07:50.2161420Z [ 19%] Building CXX object CMakeFiles/mpmc_queue_test.dir/tests/mpmc_queue_test.cpp.o
+2026-12-19T09:07:50.2544882Z [ 20%] Linking CXX executable free_list_test
+2026-12-19T09:07:50.2997029Z [ 20%] Built target free_list_test
+2026-12-19T09:07:50.3060484Z [ 22%] Building CXX object CMakeFiles/semantics_test.dir/tests/semantics_test.cpp.o
+2026-12-19T09:07:50.4161204Z [ 23%] Linking CXX executable mpmc_queue_test
+2026-12-19T09:07:50.4689410Z [ 23%] Built target mpmc_queue_test
+2026-12-19T09:07:50.4752722Z [ 25%] Building CXX object CMakeFiles/multiprocess_test.dir/tests/multiprocess_test.cpp.o
+2026-12-19T09:07:51.3159893Z [ 26%] Linking CXX executable multiprocess_test
+2026-12-19T09:07:51.3686927Z [ 26%] Built target multiprocess_test
+2026-12-19T09:07:51.3752141Z [ 27%] Building CXX object CMakeFiles/fairness_test.dir/tests/fairness_test.cpp.o
+2026-12-19T09:07:52.0873751Z [ 29%] Linking CXX executable semantics_test
+2026-12-19T09:07:52.1547031Z [ 29%] Built target semantics_test
+2026-12-19T09:07:52.1617318Z [ 30%] Building CXX object CMakeFiles/wakeup_test.dir/tests/wakeup_test.cpp.o
+2026-12-19T09:07:52.3364055Z [ 31%] Linking CXX executable fairness_test
+2026-12-19T09:07:52.3929466Z [ 31%] Built target fairness_test
+2026-12-19T09:07:52.3996643Z [ 33%] Building CXX object CMakeFiles/crash_leak_test.dir/tests/crash_leak_test.cpp.o
+2026-12-19T09:07:53.0241974Z [ 34%] Linking CXX executable wakeup_test
+2026-12-19T09:07:53.0728062Z [ 34%] Built target wakeup_test
+2026-12-19T09:07:53.0791336Z [ 36%] Building CXX object CMakeFiles/crash_matrix_test.dir/tests/crash_matrix_test.cpp.o
+2026-12-19T09:07:53.2193282Z [ 37%] Linking CXX executable crash_leak_test
+2026-12-19T09:07:53.2683080Z [ 37%] Built target crash_leak_test
+2026-12-19T09:07:53.2763616Z [ 38%] Building CXX object CMakeFiles/stress_test.dir/tests/stress_test.cpp.o
+2026-12-19T09:07:53.9324683Z [ 40%] Linking CXX executable crash_matrix_test
+2026-12-19T09:07:53.9835854Z [ 40%] Built target crash_matrix_test
+2026-12-19T09:07:53.9921623Z [ 41%] Building CXX object CMakeFiles/wait_set_test.dir/tests/wait_set_test.cpp.o
+2026-12-19T09:07:54.1838711Z [ 43%] Linking CXX executable stress_test
+2026-12-19T09:07:54.2426104Z [ 43%] Built target stress_test
+2026-12-19T09:07:54.2505752Z [ 44%] Building CXX object CMakeFiles/header_collision_test.dir/tests/header_collision_test.cpp.o
+2026-12-19T09:07:54.5053810Z [ 45%] Linking CXX executable header_collision_test
+2026-12-19T09:07:54.5458549Z [ 45%] Built target header_collision_test
+2026-12-19T09:07:54.5549501Z [ 47%] Building CXX object CMakeFiles/membership_test.dir/tests/membership_test.cpp.o
+2026-12-19T09:07:55.1579502Z [ 48%] Linking CXX executable wait_set_test
+2026-12-19T09:07:55.2105694Z [ 48%] Built target wait_set_test
+2026-12-19T09:07:55.2169449Z [ 50%] Building CXX object CMakeFiles/slot_contention_test.dir/tests/slot_contention_test.cpp.o
+2026-12-19T09:07:55.4963874Z [ 51%] Linking CXX executable membership_test
+2026-12-19T09:07:55.5485188Z [ 51%] Built target membership_test
+2026-12-19T09:07:55.5547930Z [ 52%] Building CXX object CMakeFiles/local_repair_test.dir/tests/local_repair_test.cpp.o
+2026-12-19T09:07:55.8832553Z [ 54%] Linking CXX executable slot_contention_test
+2026-12-19T09:07:55.9311179Z [ 54%] Built target slot_contention_test
+2026-12-19T09:07:55.9376742Z [ 55%] Building CXX object CMakeFiles/work_queue_test.dir/tests/work_queue_test.cpp.o
+2026-12-19T09:07:56.8904906Z [ 56%] Linking CXX executable work_queue_test
+2026-12-19T09:07:56.9547740Z [ 56%] Built target work_queue_test
+2026-12-19T09:07:56.9625491Z [ 58%] Building CXX object CMakeFiles/chaos_test.dir/tests/chaos_test.cpp.o
+2026-12-19T09:07:57.3534546Z [ 59%] Linking CXX executable local_repair_test
+2026-12-19T09:07:57.4232399Z [ 59%] Built target local_repair_test
+2026-12-19T09:07:57.4309437Z [ 61%] Building CXX object CMakeFiles/typed_test.dir/tests/typed_test.cpp.o
+2026-12-19T09:07:57.9363542Z [ 62%] Linking CXX executable chaos_test
+2026-12-19T09:07:57.9869690Z [ 62%] Built target chaos_test
+2026-12-19T09:07:57.9932409Z [ 63%] Building CXX object CMakeFiles/io_uring_test.dir/tests/io_uring_test.cpp.o
+2026-12-19T09:07:58.2061819Z [ 65%] Linking CXX executable typed_test
+2026-12-19T09:07:58.2560474Z [ 65%] Built target typed_test
+2026-12-19T09:07:58.2624585Z [ 66%] Building CXX object CMakeFiles/group_epoch_test.dir/tests/group_epoch_test.cpp.o
+2026-12-19T09:07:58.6512314Z [ 68%] Linking CXX executable io_uring_test
+2026-12-19T09:07:58.7053000Z [ 68%] Built target io_uring_test
+2026-12-19T09:07:58.7112742Z [ 69%] Building CXX object CMakeFiles/delivery_regression_test.dir/tests/delivery_regression_test.cpp.o
+2026-12-19T09:07:59.2332035Z [ 70%] Linking CXX executable group_epoch_test
+2026-12-19T09:07:59.2836593Z [ 70%] Built target group_epoch_test
+2026-12-19T09:07:59.2897364Z [ 72%] Building CXX object CMakeFiles/takeover_test.dir/tests/takeover_test.cpp.o
+2026-12-19T09:08:00.0484076Z [ 73%] Linking CXX executable delivery_regression_test
+2026-12-19T09:08:00.1023175Z [ 73%] Built target delivery_regression_test
+2026-12-19T09:08:00.1085743Z [ 75%] Building CXX object CMakeFiles/pending_concurrency_test.dir/tests/pending_concurrency_test.cpp.o
+2026-12-19T09:08:00.7122810Z [ 76%] Linking CXX executable takeover_test
+2026-12-19T09:08:00.7695521Z [ 76%] Built target takeover_test
+2026-12-19T09:08:00.7760424Z [ 77%] Building CXX object CMakeFiles/io_uring_off_test.dir/tests/io_uring_test.cpp.o
+2026-12-19T09:08:01.2445597Z [ 79%] Linking CXX executable io_uring_off_test
+2026-12-19T09:08:01.2890342Z [ 79%] Built target io_uring_off_test
+2026-12-19T09:08:01.2954536Z [ 80%] Building CXX object CMakeFiles/single_include_test.dir/tests/single_include_test.cpp.o
+2026-12-19T09:08:01.9491343Z [ 81%] Linking CXX executable single_include_test
+2026-12-19T09:08:01.9995820Z [ 83%] Linking CXX executable pending_concurrency_test
+2026-12-19T09:08:01.9996296Z [ 81%] Built target single_include_test
+2026-12-19T09:08:02.0056670Z [ 84%] Building CXX object CMakeFiles/latency_benchmark.dir/benchmarks/latency_benchmark.cpp.o
+2026-12-19T09:08:02.0521214Z [ 84%] Built target pending_concurrency_test
+2026-12-19T09:08:02.0587679Z [ 86%] Building CXX object CMakeFiles/throughput_benchmark.dir/benchmarks/throughput_benchmark.cpp.o
+2026-12-19T09:08:02.7363702Z [ 87%] Linking CXX executable latency_benchmark
+2026-12-19T09:08:02.7881928Z [ 87%] Built target latency_benchmark
+2026-12-19T09:08:02.7944847Z [ 88%] Building CXX object CMakeFiles/control_path_benchmark.dir/benchmarks/control_path_benchmark.cpp.o
+2026-12-19T09:08:03.3274353Z [ 90%] Linking CXX executable throughput_benchmark
+2026-12-19T09:08:03.3904449Z [ 90%] Built target throughput_benchmark
+2026-12-19T09:08:03.3973238Z [ 91%] Building CXX object CMakeFiles/uds_benchmark.dir/benchmarks/uds_benchmark.cpp.o
+2026-12-19T09:08:03.5753856Z [ 93%] Linking CXX executable uds_benchmark
+2026-12-19T09:08:03.6228393Z [ 93%] Built target uds_benchmark
+2026-12-19T09:08:03.6295965Z [ 94%] Building CXX object CMakeFiles/shm_pubsub_c.dir/bindings/c/shm_pubsub.cpp.o
+2026-12-19T09:08:04.1805738Z [ 95%] Linking CXX executable control_path_benchmark
+2026-12-19T09:08:04.2416737Z [ 95%] Built target control_path_benchmark
+2026-12-19T09:08:04.4495890Z [ 97%] Linking CXX shared library libshm_pubsub_c.so
+2026-12-19T09:08:04.4976761Z [ 97%] Built target shm_pubsub_c
+2026-12-19T09:08:04.5036691Z [ 98%] Building C object CMakeFiles/c_api_test.dir/bindings/c/test_c.c.o
+2026-12-19T09:08:04.5279007Z [100%] Linking C executable c_api_test
+2026-12-19T09:08:04.5625179Z [100%] Built target c_api_test
+2026-12-19T09:08:04.5781977Z ##[group]Run ctest --test-dir build --output-on-failure
+2026-12-19T09:08:04.5782232Z [36;1mctest --test-dir build --output-on-failure[0m
+2026-12-19T09:08:04.5819350Z shell: /usr/bin/bash -e {0}
+2026-12-19T09:08:04.5819557Z ##[endgroup]
+2026-12-19T09:08:04.9223919Z Internal ctest changing into directory: /home/runner/work/shm/shm/build
+2026-12-19T09:08:04.9879847Z Test project /home/runner/work/shm/shm/build
+2026-12-19T09:08:05.0335682Z       Start  1: free_list_test
+2026-12-19T09:08:05.0466789Z  1/27 Test  #1: free_list_test ...................   Passed    0.01 sec
+2026-12-19T09:08:05.0524851Z       Start  2: mpmc_queue_test
+2026-12-19T09:08:05.0545683Z  2/27 Test  #2: mpmc_queue_test ..................   Passed    0.00 sec
+2026-12-19T09:08:05.0546756Z       Start  3: semantics_test
+2026-12-19T09:08:05.0906629Z  3/27 Test  #3: semantics_test ...................   Passed    0.04 sec
+2026-12-19T09:08:05.0907968Z       Start  4: multiprocess_test
+2026-12-19T09:08:05.1176259Z  4/27 Test  #4: multiprocess_test ................   Passed    0.03 sec
+2026-12-19T09:08:05.1177313Z       Start  5: fairness_test
+2026-12-19T09:08:05.1216537Z  5/27 Test  #5: fairness_test ....................   Passed    0.00 sec
+2026-12-19T09:08:05.1217816Z       Start  6: wakeup_test
+2026-12-19T09:08:05.8525375Z  6/27 Test  #6: wakeup_test ......................   Passed    0.73 sec
+2026-12-19T09:08:05.8538169Z       Start  7: crash_leak_test
+2026-12-19T09:08:05.9295496Z  7/27 Test  #7: crash_leak_test ..................   Passed    0.08 sec
+2026-12-19T09:08:05.9295868Z       Start  8: crash_matrix_test
+2026-12-19T09:08:06.4729548Z  8/27 Test  #8: crash_matrix_test ................   Passed    0.54 sec
+2026-12-19T09:08:06.4778257Z       Start  9: stress_test
+2026-12-19T09:08:07.9847209Z  9/27 Test  #9: stress_test ......................   Passed    1.51 sec
+2026-12-19T09:08:07.9848625Z       Start 10: wait_set_test
+2026-12-19T09:08:08.0687633Z 10/27 Test #10: wait_set_test ....................   Passed    0.08 sec
+2026-12-19T09:08:08.0688384Z       Start 11: header_collision_test
+2026-12-19T09:08:08.0698580Z 11/27 Test #11: header_collision_test ............   Passed    0.00 sec
+2026-12-19T09:08:08.0699625Z       Start 12: membership_test
+2026-12-19T09:08:10.0151423Z 12/27 Test #12: membership_test ..................   Passed    1.94 sec
+2026-12-19T09:08:10.0151858Z       Start 13: slot_contention_test
+2026-12-19T09:08:11.5234676Z 13/27 Test #13: slot_contention_test .............   Passed    1.51 sec
+2026-12-19T09:08:11.5235819Z       Start 14: local_repair_test
+2026-12-19T09:08:12.7716899Z 14/27 Test #14: local_repair_test ................   Passed    1.25 sec
+2026-12-19T09:08:12.7718022Z       Start 15: work_queue_test
+2026-12-19T09:08:12.9382193Z 15/27 Test #15: work_queue_test ..................   Passed    0.17 sec
+2026-12-19T09:08:12.9382731Z       Start 16: chaos_test
+2026-12-19T09:08:17.0206280Z 16/27 Test #16: chaos_test .......................   Passed    4.08 sec
+2026-12-19T09:08:17.0207366Z       Start 17: typed_test
+2026-12-19T09:08:17.1679470Z 17/27 Test #17: typed_test .......................   Passed    0.15 sec
+2026-12-19T09:08:17.1683309Z       Start 18: io_uring_test
+2026-12-19T09:08:17.1703790Z 18/27 Test #18: io_uring_test ....................   Passed    0.00 sec
+2026-12-19T09:08:17.1705201Z       Start 19: group_epoch_test
+2026-12-19T09:08:44.8058198Z 19/27 Test #19: group_epoch_test .................   Passed   27.64 sec
+2026-12-19T09:08:44.8059649Z       Start 20: delivery_regression_test
+2026-12-19T09:08:44.8258989Z 20/27 Test #20: delivery_regression_test .........   Passed    0.02 sec
+2026-12-19T09:08:44.8259686Z       Start 21: takeover_test
+2026-12-19T09:08:45.0436108Z 21/27 Test #21: takeover_test ....................   Passed    0.22 sec
+2026-12-19T09:08:45.0436739Z       Start 22: pending_concurrency_test
+2026-12-19T09:08:45.2764771Z 22/27 Test #22: pending_concurrency_test .........   Passed    0.23 sec
+2026-12-19T09:08:45.2765605Z       Start 23: io_uring_off_test
+2026-12-19T09:08:45.2785752Z 23/27 Test #23: io_uring_off_test ................   Passed    0.00 sec
+2026-12-19T09:08:45.2786474Z       Start 24: single_include_test
+2026-12-19T09:08:45.2807889Z 24/27 Test #24: single_include_test ..............   Passed    0.00 sec
+2026-12-19T09:08:45.2808828Z       Start 25: chaos_mixed_poll
+2026-12-19T09:08:48.2858171Z 25/27 Test #25: chaos_mixed_poll .................***Failed    3.00 sec
+2026-12-19T09:08:48.2858558Z Replay: chaos_test 3 all poll gc 20261214
+2026-12-19T09:08:48.2858999Z /home/runner/work/shm/shm/tests/chaos_test.cpp:245: CHECK failed: g->changed_while_held.load() == 0
+2026-12-19T09:08:48.2859721Z chaos_test: 1 failure(s)
+2026-12-19T09:08:48.2859860Z pub0 restarts=33
+2026-12-19T09:08:48.2859982Z pub1 restarts=43
+2026-12-19T09:08:48.2860109Z private/drop_newest restarts=48
+2026-12-19T09:08:48.2860263Z private/drop_oldest restarts=40
+2026-12-19T09:08:48.2860402Z group restarts=29
+2026-12-19T09:08:48.2860724Z readers=poll maintenance=gc: 3s 193 restarts corrupt=0 held=1 exceptions=0 worst_reader_stall=2ms free=64/64 recover=ok works=1
+2026-12-19T09:08:48.2861027Z 
+2026-12-19T09:08:48.2861163Z       Start 26: chaos_mixed_wait
+2026-12-19T09:08:51.2902674Z 26/27 Test #26: chaos_mixed_wait .................   Passed    3.00 sec
+2026-12-19T09:08:51.2903769Z       Start 27: c_api_test
+2026-12-19T09:08:51.2934583Z 27/27 Test #27: c_api_test .......................   Passed    0.00 sec
+2026-12-19T09:08:51.2938757Z 
+2026-12-19T09:08:51.2938864Z 96% tests passed, 1 tests failed out of 27
+2026-12-19T09:08:51.2939406Z 
+2026-12-19T09:08:51.2939484Z Label Time Summary:
+2026-12-19T09:08:51.2939652Z chaos    =  10.09 sec*proc (3 tests)
+2026-12-19T09:08:51.2939794Z 
+2026-12-19T09:08:51.2939856Z Total Test time (real) =  46.31 sec
+2026-12-19T09:08:51.2939954Z 
+2026-12-19T09:08:51.2940015Z The following tests FAILED:
+2026-12-19T09:08:51.2942480Z 	 25 - chaos_mixed_poll (Failed)                         chaos
+2026-12-19T09:08:51.2942853Z Errors while running CTest
+2026-12-19T09:08:51.3360587Z ##[error]Process completed with exit code 8.
+2026-12-19T09:08:51.3466369Z Post job cleanup.
+2026-12-19T09:08:51.4074381Z [command]/usr/bin/git version
+2026-12-19T09:08:51.4109470Z git version 2.56.1
+2026-12-19T09:08:51.4137115Z Temporarily overriding HOME='/home/runner/work/_temp/a219c51f-0060-46d3-9e07-f6668a09e807' before making global git config changes
+2026-12-19T09:08:51.4138454Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-19T09:08:51.4140659Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/shm/shm
+2026-12-19T09:08:51.4177542Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-19T09:08:51.4233681Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-19T09:08:51.4472399Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-19T09:08:51.4498369Z http.https://github.com/.extraheader
+2026-12-19T09:08:51.4508372Z [command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+2026-12-19T09:08:51.4545788Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-19T09:08:51.4760788Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-19T09:08:51.4801056Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-19T09:08:51.5166947Z Cleaning up orphan processes
+2026-12-19T09:08:51.5450632Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

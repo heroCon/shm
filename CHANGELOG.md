@@ -2,16 +2,63 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 11); 0.3 and earlier 0.4
-processes cannot share a region. Source changes are small: see the migration notes below.
+This release changes the shared-memory layout (layout 12); 0.3 and earlier 0.4
+processes, including layout 11, cannot share a region. Source changes are small:
+see the migration notes below.
 
 ### Fixed
 
+- Two consumers finishing the same pending redelivery could each drop that row's
+  queue reference, so a block still sitting in the group queue was pushed onto the
+  free list. A pending row is now one 64-bit word (layout 12): block, delivery
+  attempt, a 20-bit generation, phase and group. Layout 11 stored the cell and the
+  group tag in two words, so a clearer still holding the old cell could match a
+  reused row with the same block and delivery count; layout 11 regions are rejected.
+  Claiming, arming, flushing and clearing are each one CAS of that word, and the
+  generation is part of the CAS, so a stale operation cannot clear the new row,
+  change its reference count, or bump the redelivery count. Every requeue (`take`,
+  `collect_garbage`, `recover`) publishes a `kOpRequeue` journal on a slot this
+  process holds before it moves the row or adds a speculative ring unit.
+  `collect_garbage` borrows a free subscriber slot and, if none is free, leaves
+  every row untouched; the next `take` on that group, or a later
+  `collect_garbage` or `recover` that can lock a free subscriber slot, continues
+  it. `recover` journals on a free subscriber slot it already locks and skips the
+  flush when it has none. While that journal is live, another process does not
+  recount the speculative unit away. The caller whose CAS returns the word to
+  empty is the only one that drops the pending unit. A crash after that CAS and
+  before the drop leaves an extra unit, which the next recount or `recover()`
+  folds, so the queued cell keeps the message. A crash during the claim leaves a
+  complete published word; the next reclaim finishes it. `account_block` and
+  `recount_block` open one activity snapshot around both the liveness check
+  and the reference scan. The equal-count return and the committing CAS use
+  that closed snapshot and do not check liveness again after it closes, so a
+  requeue cannot start after the first check and roll its temporary unit back
+  before a second check. A failed CAS retries. `activate()` does not bump the
+  activity counter; it clears a non-idle operation. A reused idle slot holds
+  no speculative unit, and the counter changes when the new owner begins an
+  operation. The block word has a ref epoch in the header's existing padding,
+  so layout 12's region size does not change. Every mutation claims that epoch
+  and publishes the next generation on release. `recount_block`,
+  `account_block` and `recover` write the word only after claiming the
+  generation sampled with it, so a `fetch_add` that restores the same refcount
+  cannot make a stale CAS succeed. The generation is 24 bits and wraps after
+  16,777,216 mutations of that block. A crash while the claim is held leaves
+  the word as written. `recount_block`, `account_block` and `recover` steal
+  that claim when it is still the generation they sampled and the owner is
+  gone, then install the recounted count, so the block reaches the free list
+  instead of staying reserved. A later mutation steals the same way. A
+  reclaim that finds an unfinished Published or Armed row for the
+  same group, block and cell finishes that row before any direct redelivery.
+  Before accounting, the retry installs the one missing queue reference; after
+  accounting, the reference is already present and is not added again. The
+  generation is 20 bits and wraps after 1,048,576 claims of the same row. A
+  stale CAS matches only if that operation still holds the old word and the
+  block, attempt and phase also match. The layout is not bumped for that bound.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
   and the replacement was told the endpoint table was full. The hold now moves to a
-  region pending table (layout 11, one row per subscriber loan) and the slot is
+  region pending table (layout 12, one row per subscriber loan) and the slot is
   freed. A later take or `collect_garbage()` queues it once a cell is free. The same
   block held by two groups is two rows; looking the row up by block id alone dropped
   the second group's copy. A crash while the hold is moving is finished by the next

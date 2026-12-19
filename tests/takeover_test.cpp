@@ -580,5 +580,6 @@ int main() {
   crash_during_close<Small>("takeover_close_epoch", "group.before_reconcile:1");
   reject_layout(9, "takeover_layout9");
   reject_layout(10, "takeover_layout10");
+  reject_layout(11, "takeover_layout11");
   return finish("takeover_test");
 }

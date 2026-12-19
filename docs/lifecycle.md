@@ -81,7 +81,9 @@ column before they are reclaimed.
 
 ## Upgrading a region
 
-Layout 11 (0.4) is incompatible with layouts 10 and 9 and with layouts 8, 7 and 6 (0.4
-development builds), layout 5 (0.3) and layout 4 (0.2). Stop every older process, then
-`Topic<>::destroy(name)` or choose a new name. A `Config` change is also a layout change
-for this purpose: the hash check rejects it.
+Layout 12 (0.4) is incompatible with layout 11 and with layouts 10 and 9, layouts 8, 7
+and 6 (0.4 development builds), layout 5 (0.3) and layout 4 (0.2). Layout 12 packs each
+pending row into one word that includes a generation; a layout 11 process would clear a
+reused row. Stop every older process, then `Topic<>::destroy(name)` or choose a new
+name. A `Config` change is also a layout change for this purpose: the hash check
+rejects it.

@@ -1,0 +1,71 @@
+# Phase 2 counterexamples
+
+These traces are the ones that changed the design. Production code was not
+patched.
+
+## CAS install, RecoveryInstall
+
+Command:
+
+```
+java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 2 -config spec/RecoveryInstallCas.cfg spec/RecoveryInstall.tla
+```
+
+`NoStaleCommit` failed. Sample `refs = 2`, computed 1, activity 0. Recheck.
+Take, release, publish. `refs = 2` again, activity 3. Install writes `refs = 1`.
+
+## Generation wrap, RecoveryGen
+
+Command:
+
+```
+java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 1 -config spec/RecoveryGen.cfg spec/RecoveryGen.tla
+```
+
+`NoStaleClear` failed. The observer records generation 1, epoch 1. The row is
+finished and reused twice. Generation is 1 again, epoch 3. The observer clears
+the new row and drops `refs` to 0.
+
+## Earlier RecoveryBC traces
+
+These runs were revised in the model. The design text now requires the revised
+rule.
+
+1. A paused slot was treated as not live. `s1` paused after the refcount
+   increment and before the row was published. Recovery sampled, `s1` finished
+   the park, and install wrote `refs = 0` with the armed row still present.
+2. The activity counter stopped at 6. A flush started after the sample and
+   finished. The recheck saw the same counter. Install wrote 2 after the flush
+   had dropped the count to 1.
+3. A holder died after the sample. Install returned `kOk` and cleared
+   `repair_pending` while the dead holder remained.
+
+## Follow-up after b3c4ff0
+
+These traces changed the model in the review follow-up. Production code was
+not patched.
+
+**Unpublished park unit.** `s1` loaned the block, started a park to `g1`,
+incremented `refs` to 1, and died before the row was published. Discovery and
+`SetPending` ran. Local reclaim dropped the holder. Full recovery scanned no
+queue owner, wrote `refs = 0`, freed the block, and cleared `repair_pending`.
+`owed[g1]` was still set. The revised model publishes that row before the
+holder is dropped, and recovery success requires every owed message to stay
+named.
+
+**Taken holder dropped beside a flushing row.** `s2` took `g1` and died. The
+cell was empty and the row was still flushing. Local reclaim dropped the
+holder because the row was non-empty. The flush then cleared the row. `I9`
+failed: `owed[g1]` remained and no cell, row, or holder named the message.
+A taken holder is now dropped only after a requeue, or while the cell or an
+armed row still names the message.
+
+**Recovery request that never finishes.** `RecoveryBCStuck` sets
+`ForbidDone = TRUE`. The recoverer reaches the clear step and leaves
+`repair_pending` set. TLC reports that the temporal property was violated.
+`NegRecoveryStuck` is the same check on a two-state model.
+
+**Negative controls.** `NegDoubleRelease` drives `refs` to -1. `NegReallocLoan`
+frees a block that still has a live loan and rewrites the payload.
+`RecoveryInstallCas` commits a stale count. `RecoveryGen` clears a reused row
+after the generation wraps. Each of those runs is rejected.
