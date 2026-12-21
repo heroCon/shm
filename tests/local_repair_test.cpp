@@ -296,7 +296,7 @@ void hole_in_private_queue() {
   pid_t reader = spawn_reader(o, g, 0);
   while (g->ready.load() < 1) std::this_thread::yield();
   CHECK(killed_at("queue.after_reserve:5", publish_some, o));
-  check_repair("hole (private queue)", topic, g, &reader, 1, true);
+  check_repair("hole (private queue)", topic, g, &reader, 1, false);
 }
 
 void hole_in_group_queue() {
@@ -309,7 +309,7 @@ void hole_in_group_queue() {
   pid_t readers[2] = {spawn_reader(o, g, 1), spawn_reader(o, g, 1)};
   while (g->ready.load() < 2) std::this_thread::yield();
   CHECK(killed_at("queue.after_reserve:5", publish_some, o));
-  check_repair("hole (group queue)", topic, g, readers, 2, true);
+  check_repair("hole (group queue)", topic, g, readers, 2, false);
 }
 
 void claimed_by_dead_member() {
@@ -385,7 +385,7 @@ void dead_publisher_mid_fanout() {
   pid_t readers[2] = {spawn_reader(o, g, 0), spawn_reader(o, g, 0)};
   while (g->ready.load() < 2) std::this_thread::yield();
   CHECK(killed_at("publish.after_ref:7", publish_some, o));
-  check_repair("publisher mid fan-out", topic, g, readers, 2, true);
+  check_repair("publisher mid fan-out", topic, g, readers, 2, false);
 }
 
 // Nobody calls collect_garbage(): the stalled reader heals the topic.

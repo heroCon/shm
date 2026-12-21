@@ -28,7 +28,13 @@ constexpr uint64_t kMagic = 0x53484d5055425355ULL;
 // the tag packed into the membership word, which is 8 bits when a topic has
 // 55 subscriber slots.
 constexpr uint32_t kLayoutVersion = 12;
+// B+C recovery. Mixed with the ref-epoch protocol of the same layout version,
+// config_hash() no longer matches, so that region is refused.
+constexpr uint64_t kProtocolId = 2;
 constexpr uint32_t kReady = 2;
+// Region::admit. 1 admits a new operation. 0 is the full-recovery window.
+constexpr uint32_t kAdmitOpen = 1;
+constexpr uint32_t kAdmitClosed = 0;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
 // touching subscriber queues a publisher announces them in its own `pinned`
@@ -179,43 +185,21 @@ inline uint32_t activity_block(uint64_t v) { return static_cast<uint32_t>(v) & 0
 // Byte offsets of OFD locks: one byte per slot plus a maintenance byte.
 constexpr uint32_t kMaintenanceByte = 4095;
 
-// Generation of `state`. Every mutation claims the current free word and
-// publishes the next generation when it releases. An absolute CAS (recount,
-// account, recover) may change `state` only after it claims the generation it
-// sampled, so a later fetch_add that restores the same refcount still leaves
-// a different word here and the stale CAS does not run.
-//
-// bits  0-7   owner slot + 1 while the claim is held; 0 when free
-// bits  8-39  activity counter of that owner, so a reused slot is not the owner
-// bits 40-63  generation. Release adds one, wrapping at 2^24. A stale CAS
-//             matches again only after that many mutations of this block.
-//             The field occupies padding the 64-byte header already had, so
-//             layout 12's region size does not change.
-constexpr uint64_t kRefEpochGenMask = 0xffffffULL;
-inline uint64_t ref_epoch_generation(uint64_t epoch) { return epoch >> 40; }
-inline uint32_t ref_epoch_owner_plus(uint64_t epoch) {
-  return static_cast<uint32_t>(epoch & 0xffu);
-}
-inline uint32_t ref_epoch_counter(uint64_t epoch) {
-  return static_cast<uint32_t>((epoch >> 8) & 0xffffffffu);
-}
-inline bool ref_epoch_free(uint64_t epoch) { return ref_epoch_owner_plus(epoch) == 0; }
-inline uint64_t make_ref_epoch(uint64_t generation, uint32_t owner_plus, uint32_t counter) {
-  return ((generation & kRefEpochGenMask) << 40) |
-         ((static_cast<uint64_t>(counter) & 0xffffffffULL) << 8) | (owner_plus & 0xffu);
-}
-
+// B+C does not use a per-block epoch. The bytes stay so the 64-byte header
+// and layout 12's region size do not change. A region written by the previous
+// ref-epoch protocol is refused by kProtocolId in config_hash(), not by
+// reading this field.
 struct alignas(64) BlockHeader {
   std::atomic<uint64_t> state;
   uint32_t size;
   uint32_t publisher;
   uint64_t sequence;
   uint64_t timestamp_ns;
-  std::atomic<uint64_t> ref_epoch;
+  uint64_t reserved;
 };
 static_assert(sizeof(BlockHeader) == 64, "unsupported block header ABI");
-static_assert(offsetof(BlockHeader, ref_epoch) + sizeof(uint64_t) <= sizeof(BlockHeader),
-              "ref_epoch must stay inside the existing block header");
+static_assert(offsetof(BlockHeader, reserved) + sizeof(uint64_t) <= sizeof(BlockHeader),
+              "reserved must stay inside the existing block header");
 
 struct alignas(64) SlotStats {
   std::atomic<uint64_t> published;
@@ -373,7 +357,12 @@ struct Region {
   uint32_t queue_capacity;
   // Set when a reclamation could not rule out a leaked block; the next
   // collect_garbage() or exhausted loan runs recover() and clears it.
+  // repair_pending is not a reference. It does not keep a block allocated.
   std::atomic<uint32_t> repair_pending;
+  // Admission flag in the padding before the free list. Lock-free uint32.
+  // Full recovery stores 0 with seq_cst before it installs a block word, and
+  // stores 1 with seq_cst before it reports success or kBusy.
+  std::atomic<uint32_t> admit;
   alignas(64) LockFreeFreeList<uint32_t, Config::kBlockCount> free_list;
   // Large class; unused (and never initialized) when kLargeBlockCount is 0.
   alignas(64) LockFreeFreeList<uint32_t, (Config::kLargeBlockCount > 0 ? Config::kLargeBlockCount
@@ -385,6 +374,20 @@ struct Region {
   // entry. A dead member parks a hold here, then its slot can be reused while
   // the group queue is still full. Two groups holding one block use two rows.
   PendingRedelivery pending[Config::kMaxSubscribers * loan_entries<Config>()];
+};
+
+// admit occupies the four padding bytes after repair_pending. The free list
+// stays 64-byte aligned, and the region size does not change.
+template <class Config>
+struct RegionLayoutCheck {
+  static_assert(offsetof(Region<Config>, repair_pending) + sizeof(uint32_t) ==
+                    offsetof(Region<Config>, admit),
+                "admit must follow repair_pending");
+  static_assert(offsetof(Region<Config>, admit) + sizeof(uint32_t) <=
+                    offsetof(Region<Config>, free_list),
+                "admit must fit in the padding before the free list");
+  static_assert(offsetof(Region<Config>, free_list) % 64 == 0, "free list alignment");
+  static_assert(ATOMIC_INT_LOCK_FREE == 2, "admit must be lock-free");
 };
 
 inline uint64_t fnv_mix(uint64_t hash, uint64_t value) {
@@ -399,6 +402,7 @@ template <class Config>
 uint64_t config_hash() {
   uint64_t h = 1469598103934665603ULL;
   h = fnv_mix(h, kLayoutVersion);
+  h = fnv_mix(h, kProtocolId);
   h = fnv_mix(h, Config::kBlockCount);
   h = fnv_mix(h, Config::kBlockSize);
   h = fnv_mix(h, Config::kLargeBlockCount);

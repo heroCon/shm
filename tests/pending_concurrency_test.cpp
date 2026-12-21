@@ -1216,27 +1216,6 @@ pid_t fork_gc(const shm_pubsub::Options& o, const char* point) {
   return pid;
 }
 
-// Stops at each name in order. Used when the requeue must already be inside
-// the activity snapshot before the accountant reads the block.
-pid_t fork_gc_seq(const shm_pubsub::Options& o, const char* first, const char* second,
-                  const char* third) {
-  const pid_t pid = fork();
-  require_exit(pid >= 0);
-  if (pid == 0) {
-    prctl(PR_SET_PDEATHSIG, SIGKILL);
-    g_stops[0] = first;
-    g_stops[1] = second;
-    g_stops[2] = third;
-    g_stops[3] = nullptr;
-    g_stop_i = 0;
-    shm_pubsub::detail::fault_hook() = stop_seq;
-    Duo t(o);
-    t.collect_garbage();
-    _exit(0);
-  }
-  return pid;
-}
-
 pid_t fork_flusher(const shm_pubsub::Options& o, int& read_fd) {
   int fds[2];
   require_exit(pipe(fds) == 0);
@@ -1266,12 +1245,12 @@ pid_t fork_flusher(const shm_pubsub::Options& o, int& read_fd) {
   return pid;
 }
 
-// Two durable groups share block X. `requeue_before_sample` starts B's
-// speculative unit after A has passed the point where a liveness check used
-// to run, and before A samples activity. A must not close that snapshot.
-// The other interleaving samples first and lets B start before the load.
-// After B rolls the unit back, a local reclaim arms both rows with queue
-// refs exactly 2, before recover() runs.
+// Two durable groups share block X. Group 2's park is crashed while the row
+// is still Published, so its holder stays. `requeue_before_sample` then lets
+// group 1's flusher add a speculative unit before local GC. The other order
+// runs local GC first. Flushing is not proof that the speculative unit is
+// the row's unit. Local GC must not arm the Published row or drop its holder.
+// Full recovery installs both units, and each group still receives X.
 bool drive_shared_race(const char* label, bool requeue_before_sample) {
   ScopedName name(label);
   const shm_pubsub::Options o = options_for(name);
@@ -1292,112 +1271,91 @@ bool drive_shared_race(const char* label, bool requeue_before_sample) {
   Duo::Snapshot parked = topic.snapshot();
   require_exit(parked.pending.size() == 1);
   const uint32_t block = parked.pending[0].block;
-  const uint32_t gen1 = parked.pending[0].generation;
+  require_exit(parked.pending[0].generation != 0);
   require_exit(parked.pending[0].group == 1);
   require_exit(parked.pending[0].phase == shm_pubsub::detail::kPendingArmed);
   require_exit(parked.blocks[block].queue_refs == 1);
   require_exit(parked.blocks[block].holder_bits != 0);
   require_exit(free_count_of(parked, block) == 0);
   kill_child(h2);
+  {
+    const pid_t pid = fork();
+    require_exit(pid >= 0);
+    if (pid == 0) {
+      prctl(PR_SET_PDEATHSIG, SIGKILL);
+      setenv("SHM_PUBSUB_CRASH_AT", "pending.after_publish:1", 1);
+      Duo t(o);
+      t.collect_garbage();
+      _exit(0);
+    }
+    int status = 0;
+    require_exit(waitpid(pid, &status, 0) == pid);
+    require_exit(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+  }
+  Duo::Snapshot crashed = topic.snapshot();
+  describe_block(crashed, block, "g2_published");
+  uint32_t gen2 = 0;
+  require_exit(row_is(crashed, block, 2, shm_pubsub::detail::kPendingPublished, &gen2) &&
+               gen2 != 0);
+  require_exit(crashed.blocks[block].holder_bits != 0);
+  require_exit(crashed.blocks[block].queue_refs == 1);
+  require_exit(free_count_of(crashed, block) == 0);
 
-  PidGuard accountant;
-  Child sitter;
   int flusher_fd = -1;
   PidGuard flusher;
-  if (requeue_before_sample) {
-    accountant.pid = fork_gc_seq(o, "pending.account_before_sample", "pending.account_after_sample",
-                                 "pending.account_after_close");
-    if (!wait_stop(accountant.pid)) return false;
+  auto stop_flusher = [&]() -> bool {
     flusher.pid = fork_flusher(o, flusher_fd);
-    if (!wait_stop(flusher.pid)) return false;
-    if (kill(accountant.pid, SIGCONT) != 0) return false;
-    if (!wait_stop(accountant.pid)) return false;
-    if (kill(accountant.pid, SIGCONT) != 0) return false;
-    int status = 0;
-    if (waitpid(accountant.pid, &status, WUNTRACED) != accountant.pid) {
-      accountant.detach();
-      return false;
+    return wait_stop(flusher.pid);
+  };
+  auto local_gc = [&]() -> bool {
+    PidGuard local;
+    local.pid = fork_gc(o, "pending.before_full_repair");
+    if (!wait_stop(local.pid)) return false;
+    Duo::Snapshot local_snap = topic.snapshot();
+    describe_block(local_snap, block, "local_gc");
+    uint32_t gen2_now = 0;
+    const bool kept =
+        row_is(local_snap, block, 2, shm_pubsub::detail::kPendingPublished, &gen2_now) &&
+        gen2_now == gen2 && local_snap.blocks[block].holder_bits != 0 &&
+        free_count_of(local_snap, block) == 0 && local_snap.blocks[block].queue_refs >= 1;
+    local.reset();
+    if (!kept) {
+      std::fprintf(stderr, "  %s: local gc armed G2 or dropped its holder\n", label);
     }
-    if (WIFSTOPPED(status)) {
-      std::fprintf(stderr, "  %s: snapshot closed while the speculative unit was live\n", label);
-      return false;
-    }
-    accountant.detach();
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
-  } else {
-    accountant.pid = fork_gc(o, "pending.account_before_load");
-    if (!wait_stop(accountant.pid)) return false;
-    sitter = sit<Duo>(o, 1);
-    flusher.pid = fork_flusher(o, flusher_fd);
-    if (!wait_stop(flusher.pid)) {
-      kill_child(sitter);
-      return false;
-    }
-    if (kill(accountant.pid, SIGCONT) != 0) return false;
-    int status = 0;
-    if (waitpid(accountant.pid, &status, 0) != accountant.pid || !WIFEXITED(status) ||
-        WEXITSTATUS(status) != 0) {
-      accountant.detach();
-      kill_child(sitter);
-      return false;
-    }
-    accountant.detach();
-  }
+    return kept;
+  };
 
-  Duo::Snapshot mid = topic.snapshot();
-  describe_block(mid, block, "step4");
-  uint32_t gen2 = 0;
-  const bool published =
-      row_is(mid, block, 2, shm_pubsub::detail::kPendingPublished, &gen2) && gen2 != 0;
-  const bool flushing = row_is(mid, block, 1, shm_pubsub::detail::kPendingFlushing, nullptr);
-  const bool step4 = published && flushing && mid.blocks[block].queue_refs == 2 &&
-                     mid.blocks[block].holder_bits != 0 && free_count_of(mid, block) == 0;
-  if (!step4) {
-    std::fprintf(stderr, "  %s: A armed G2 or the speculative unit was not visible\n", label);
-    kill_child(sitter);
-    return false;
+  if (requeue_before_sample) {
+    if (!stop_flusher()) return false;
+    Duo::Snapshot mid = topic.snapshot();
+    describe_block(mid, block, "speculative");
+    if (mid.blocks[block].queue_refs != 2 || free_count_of(mid, block) != 0 ||
+        mid.blocks[block].holder_bits == 0) {
+      std::fprintf(stderr, "  %s: speculative unit or G2 holder missing\n", label);
+      return false;
+    }
+    if (!local_gc()) return false;
+  } else {
+    if (!local_gc()) return false;
+    if (!stop_flusher()) return false;
+    Duo::Snapshot mid = topic.snapshot();
+    describe_block(mid, block, "speculative");
+    if (mid.blocks[block].queue_refs != 2 || free_count_of(mid, block) != 0 ||
+        mid.blocks[block].holder_bits == 0) {
+      std::fprintf(stderr, "  %s: speculative unit or G2 holder missing\n", label);
+      return false;
+    }
   }
 
   if (kill(flusher.pid, SIGCONT) != 0) return false;
-  if (!wait_stop(flusher.pid)) {
-    kill_child(sitter);
-    return false;
-  }
+  if (!wait_stop(flusher.pid)) return false;
   Duo::Snapshot rolled = topic.snapshot();
-  describe_block(rolled, block, "step6");
+  describe_block(rolled, block, "rolled");
   uint32_t gen2_again = 0;
-  const bool step6 = row_is(rolled, block, 2, shm_pubsub::detail::kPendingPublished, &gen2_again) &&
-                     gen2_again == gen2 &&
-                     row_is(rolled, block, 1, shm_pubsub::detail::kPendingArmed, nullptr) &&
-                     rolled.blocks[block].queue_refs == 1 &&
-                     rolled.blocks[block].holder_bits != 0 && free_count_of(rolled, block) == 0;
-  if (!step6) {
-    std::fprintf(stderr, "  %s: rollback did not leave one real unit and G2 published\n", label);
-    kill_child(sitter);
-    return false;
-  }
-
-  PidGuard local;
-  local.pid = fork_gc(o, "pending.before_full_repair");
-  if (!wait_stop(local.pid)) {
-    kill_child(sitter);
-    return false;
-  }
-  Duo::Snapshot before_recover = topic.snapshot();
-  describe_block(before_recover, block, "local_gc");
-  uint32_t gen1_now = 0;
-  uint32_t gen2_now = 0;
-  const bool local_ok =
-      row_is(before_recover, block, 1, shm_pubsub::detail::kPendingArmed, &gen1_now) &&
-      row_is(before_recover, block, 2, shm_pubsub::detail::kPendingArmed, &gen2_now) &&
-      gen1_now == gen1 && gen2_now == gen2 && before_recover.blocks[block].queue_refs == 2 &&
-      before_recover.blocks[block].holder_bits == 0 && free_count_of(before_recover, block) == 0 &&
-      before_recover.pending.size() == 2;
-  local.reset();
-  if (!local_ok) {
-    std::fprintf(stderr, "  %s: local gc refs=%u want 2, before recover\n", label,
-                 before_recover.blocks[block].queue_refs);
-    kill_child(sitter);
+  if (!row_is(rolled, block, 2, shm_pubsub::detail::kPendingPublished, &gen2_again) ||
+      gen2_again != gen2 || rolled.blocks[block].holder_bits == 0 ||
+      free_count_of(rolled, block) != 0 || rolled.blocks[block].queue_refs != 1) {
+    std::fprintf(stderr, "  %s: rollback dropped G2's published protection\n", label);
     return false;
   }
 
@@ -1412,10 +1370,22 @@ bool drive_shared_race(const char* label, bool requeue_before_sample) {
   flusher.detach();
   if (!got || !exited || taken == 0 || taken == static_cast<unsigned char>('A')) {
     std::fprintf(stderr, "  %s: flusher took %u\n", label, taken);
-    kill_child(sitter);
     return false;
   }
-  if (sitter.pid > 0) dismiss(sitter);
+
+  shm_pubsub::RecoveryReport report;
+  const Status recovered = topic.recover(&report);
+  Duo::Snapshot installed = topic.snapshot();
+  describe_block(installed, block, "installed");
+  if (recovered != Status::kOk || report.inconsistencies != 0 ||
+      installed.blocks[block].queue_refs != 2 || installed.blocks[block].holder_bits != 0 ||
+      free_count_of(installed, block) != 0) {
+    std::fprintf(stderr, "  %s: full recovery refs=%u holders=%llx recover=%s\n", label,
+                 installed.blocks[block].queue_refs,
+                 static_cast<unsigned long long>(installed.blocks[block].holder_bits),
+                 shm_pubsub::to_string(recovered));
+    return false;
+  }
 
   std::string group1(1, static_cast<char>(taken));
   {
@@ -1426,8 +1396,7 @@ bool drive_shared_race(const char* label, bool requeue_before_sample) {
   describe_block(after_g1, block, "after_g1");
   const bool g1_kept = group1.find('A') != std::string::npos &&
                        after_g1.blocks[block].queue_refs == 1 &&
-                       free_count_of(after_g1, block) == 0 &&
-                       row_is(after_g1, block, 2, shm_pubsub::detail::kPendingArmed, nullptr);
+                       free_count_of(after_g1, block) == 0;
   std::string group2;
   {
     Duo::Subscriber drain(topic, duo_member(2));
@@ -1441,28 +1410,28 @@ bool drive_shared_race(const char* label, bool requeue_before_sample) {
                           drained.blocks[block].holder_bits == 0 &&
                           free_count_of(drained, block) == 1 && drained.free_list_consistent &&
                           drained.free_blocks == Duo::kBlockCount;
-  shm_pubsub::RecoveryReport report;
-  const Status recovered = topic.recover(&report);
+  shm_pubsub::RecoveryReport again;
+  const Status settled = topic.recover(&again);
   Duo::Snapshot after = topic.snapshot();
-  const bool repair_ok = drained_ok && recovered == Status::kOk && report.inconsistencies == 0 &&
-                         report.states_repaired == 0 && free_count_of(after, block) == 1 &&
+  const bool repair_ok = drained_ok && settled == Status::kOk && again.inconsistencies == 0 &&
+                         again.states_repaired == 0 && free_count_of(after, block) == 1 &&
                          after.free_blocks == Duo::kBlockCount && after.pending.empty();
   char next = 0;
   {
-    Duo::Subscriber again(topic, duo_member(1));
+    Duo::Subscriber again_sub(topic, duo_member(1));
     const shm_pubsub::PublishResult z = pub.publish_copy("Z", 1);
     Duo::ReadLoan loan;
     const bool took = z.status == Status::kOk && z.delivered == 1 &&
-                      again.take(loan) == Status::kOk && loan.size() == 1;
+                      again_sub.take(loan) == Status::kOk && loan.size() == 1;
     if (took) next = loan.data()[0];
   }
   topic.collect_garbage();
   const bool reused = next == 'Z' && free_blocks(topic) == Duo::kBlockCount;
   std::printf(
-      "  %s: g1=\"%s\" g2=\"%s\" local_refs=2 recover=%s repaired=%u inconsistencies=%u "
+      "  %s: g1=\"%s\" g2=\"%s\" recover=%s repaired=%u inconsistencies=%u "
       "free=%u/%u next=%c\n",
-      label, group1.c_str(), group2.c_str(), shm_pubsub::to_string(recovered),
-      report.states_repaired, report.inconsistencies, free_blocks(topic), Duo::kBlockCount, next);
+      label, group1.c_str(), group2.c_str(), shm_pubsub::to_string(settled), again.states_repaired,
+      again.inconsistencies, free_blocks(topic), Duo::kBlockCount, next);
   return repair_ok && reused;
 }
 
@@ -1653,16 +1622,23 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
     }
   }
   if (again) {
-    if (!crash_collect(o, "pending.after_account")) return false;
+    // A retry that finds the row still Published cannot tell whether the
+    // unit was added. It must not add a second unit and must not drop the holder.
+    PidGuard retry;
+    retry.pid = fork_topic_gc(o, "pending.before_full_repair");
+    if (!wait_stop(retry.pid)) return false;
     Topic::Snapshot second = topic.snapshot();
-    describe_block(second, block, "second_crash");
+    describe_block(second, block, "second_reclaim");
     if (second.pending.size() != 1 ||
         second.pending[0].phase != shm_pubsub::detail::kPendingPublished ||
-        second.pending[0].generation != generation || second.blocks[block].queue_refs != 1 ||
+        second.pending[0].generation != generation ||
+        second.blocks[block].queue_refs != refs_after_crash ||
         second.blocks[block].holder_bits == 0 || free_count_of(second, block) != 0) {
-      std::fprintf(stderr, "  %s: second takeover did not keep one published unit\n", label);
+      std::fprintf(stderr, "  %s: second takeover added a unit or dropped the holder\n", label);
+      retry.reset();
       return false;
     }
+    retry.reset();
   }
   PidGuard local_gc;
   local_gc.pid = fork_topic_gc(o, "pending.before_full_repair");
@@ -1672,22 +1648,28 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
   }
   Topic::Snapshot local = topic.snapshot();
   describe_block(local, block, "local_gc");
-  bool published_left = false;
-  for (size_t i = 0; i < local.pending.size(); ++i) {
-    if (local.pending[i].phase == shm_pubsub::detail::kPendingPublished) published_left = true;
-  }
-  bool local_ok = !published_left && local.blocks[block].holder_bits == 0 &&
-                  free_count_of(local, block) == 0 && local.blocks[block].queue_refs == 1;
-  if (!free_cell) {
-    uint32_t gen = 0;
-    local_ok = local_ok && row_is(local, block, 1, shm_pubsub::detail::kPendingArmed, &gen) &&
-               gen == generation;
-  } else {
-    local_ok = local_ok && local.pending.empty();
-  }
+  // Local reclaim cannot prove the Published unit. The row stays Published,
+  // the original holder stays, and the block is not free. Flush must not
+  // deliver it.
+  uint32_t gen = 0;
+  const bool local_ok = row_is(local, block, 1, shm_pubsub::detail::kPendingPublished, &gen) &&
+                        gen == generation && local.blocks[block].holder_bits != 0 &&
+                        free_count_of(local, block) == 0 &&
+                        local.blocks[block].queue_refs == refs_after_crash;
   local_gc.reset();
   if (!local_ok) {
-    std::fprintf(stderr, "  %s: local gc left a published row or the wrong refcount\n", label);
+    std::fprintf(stderr, "  %s: local gc dropped the published row or its holder\n", label);
+    return false;
+  }
+  shm_pubsub::RecoveryReport report;
+  const Status recovered = topic.recover(&report);
+  Topic::Snapshot armed = topic.snapshot();
+  describe_block(armed, block, "after_recover");
+  const bool armed_ok = recovered == Status::kOk && report.inconsistencies == 0 &&
+                        armed.blocks[block].queue_refs >= 1 && free_count_of(armed, block) == 0 &&
+                        armed.blocks[block].holder_bits == 0;
+  if (!armed_ok) {
+    std::fprintf(stderr, "  %s: full recovery did not protect the published row\n", label);
     return false;
   }
   std::string got(free_cell ? 1 : 0, consumed);
@@ -1700,8 +1682,8 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
                       drained.pending.empty() && drained.free_list_consistent &&
                       drained.free_blocks == Topic::kBlockCount &&
                       free_count_of(drained, block) == 1;
-  shm_pubsub::RecoveryReport report;
-  const Status recovered = topic.recover(&report);
+  shm_pubsub::RecoveryReport settled_report;
+  const Status settled = topic.recover(&settled_report);
   Topic::Snapshot after = topic.snapshot();
   char next = 0;
   {
@@ -1714,16 +1696,16 @@ bool finish_published(const char* label, const char* point, bool free_cell, bool
     }
   }
   topic.collect_garbage();
-  const bool after_ok = before && recovered == Status::kOk && report.inconsistencies == 0 &&
-                        report.states_repaired == 0 && after.pending.empty() &&
+  const bool after_ok = before && settled == Status::kOk && settled_report.inconsistencies == 0 &&
+                        settled_report.states_repaired == 0 && after.pending.empty() &&
                         after.free_blocks == Topic::kBlockCount && next == 'Z' &&
                         free_blocks(topic) == Topic::kBlockCount;
   std::printf(
       "  %s: got=\"%s\" local_refs=%u before_recover free=%u/%u recover=%s repaired=%u "
       "inconsistencies=%u after free=%u next=%c\n",
       label, got.c_str(), local.blocks[block].queue_refs, drained.free_blocks, Topic::kBlockCount,
-      shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies,
-      free_blocks(topic), next);
+      shm_pubsub::to_string(recovered), settled_report.states_repaired,
+      settled_report.inconsistencies, free_blocks(topic), next);
   return after_ok;
 }
 
@@ -1738,23 +1720,6 @@ bool pending_after_account_queue_available() {
   const bool full = finish_published("accounted_full", "pending.after_account", false, false);
   const bool opened = finish_published("accounted_opened", "pending.after_account", true, false);
   return full && opened;
-}
-
-pid_t fork_gc_topic_seq(const shm_pubsub::Options& o) {
-  const pid_t pid = fork();
-  require_exit(pid >= 0);
-  if (pid == 0) {
-    prctl(PR_SET_PDEATHSIG, SIGKILL);
-    g_stops[0] = "recount.before_cas";
-    g_stops[1] = "pending.before_full_repair";
-    g_stops[2] = nullptr;
-    g_stop_i = 0;
-    shm_pubsub::detail::fault_hook() = stop_seq;
-    Topic t(o);
-    t.collect_garbage();
-    _exit(0);
-  }
-  return pid;
 }
 
 // Dies at pending.before_enqueue, leaving the speculative unit and a Flushing row.
@@ -1795,11 +1760,11 @@ pid_t fork_resume_flush(const shm_pubsub::Options& o) {
   return pid;
 }
 
-// GC has counted one real row against a block whose word still holds a dead
-// executor's speculative unit, and is about to CAS 2→1. A resume then
-// corrects that word and adds its own speculative unit, restoring the same
-// bits. The old CAS must not commit. After the resume rolls back, and before
-// recover(), the Armed row's block is not free and its refcount is one.
+// A dead flusher leaves a speculative unit and a Flushing row. Local GC must
+// not treat Flushing as proof and must not free the block. A later executor
+// may add and roll back its own speculative unit. After that, and before
+// recover(), the block is still not free. Full recovery is what makes the
+// refcount exact.
 bool pending_recount_vs_resume_aba() {
   ScopedName name("recount_vs_resume");
   const shm_pubsub::Options o = options_for(name);
@@ -1837,59 +1802,42 @@ bool pending_recount_vs_resume_aba() {
   }
 
   PidGuard gc;
-  gc.pid = fork_gc_topic_seq(o);
+  gc.pid = fork_topic_gc(o, "pending.before_full_repair");
   if (!wait_stop(gc.pid)) {
-    std::fprintf(stderr, "  recount_aba: recount did not reach before_cas\n");
+    std::fprintf(stderr, "  recount_aba: local gc did not stop before full repair\n");
     return false;
   }
+  Topic::Snapshot local_gc = topic.snapshot();
+  describe_block(local_gc, block, "local_gc");
+  if (free_count_of(local_gc, block) != 0 || local_gc.pending.empty()) {
+    std::fprintf(stderr, "  recount_aba: local gc freed a flushing block\n");
+    gc.reset();
+    return false;
+  }
+  gc.reset();
 
+  // A second executor does not treat Flushing as proof that it may add or
+  // drop a unit. It may finish without stopping. The block must stay allocated.
   PidGuard resume;
   resume.pid = fork_resume_flush(o);
-  if (!wait_stop(resume.pid)) {
-    std::fprintf(stderr, "  recount_aba: resume did not add its speculative unit\n");
+  int resume_status = 0;
+  if (waitpid(resume.pid, &resume_status, WUNTRACED) != resume.pid) {
+    resume.detach();
     return false;
   }
-  Topic::Snapshot bumped = topic.snapshot();
-  describe_block(bumped, block, "speculative_restored");
-  if (bumped.blocks[block].queue_refs != 2 || free_count_of(bumped, block) != 0) {
-    std::fprintf(stderr, "  recount_aba: resume did not restore refs 2\n");
-    return false;
+  if (WIFSTOPPED(resume_status)) {
+    if (kill(resume.pid, SIGCONT) != 0) return false;
+    waitpid(resume.pid, &resume_status, 0);
   }
-
-  if (kill(gc.pid, SIGCONT) != 0) return false;
-  int gc_status = 0;
-  if (waitpid(gc.pid, &gc_status, WUNTRACED) != gc.pid) {
-    gc.detach();
-    return false;
-  }
-  if (WIFSTOPPED(gc_status)) {
-    if (kill(gc.pid, SIGKILL) != 0) return false;
-    waitpid(gc.pid, nullptr, 0);
-    gc.detach();
-  } else {
-    gc.detach();
-    if (!WIFEXITED(gc_status) || WEXITSTATUS(gc_status) != 0) return false;
-  }
-
-  if (kill(resume.pid, SIGCONT) != 0) return false;
-  if (!wait_stop(resume.pid)) {
-    std::fprintf(stderr, "  recount_aba: resume did not roll the speculative unit back\n");
-    return false;
-  }
+  resume.detach();
   Topic::Snapshot local = topic.snapshot();
   describe_block(local, block, "before_recover");
-  uint32_t gen_now = 0;
-  const bool row_ok = row_is(local, block, 1, shm_pubsub::detail::kPendingArmed, &gen_now) &&
-                      gen_now == generation && local.pending.size() == 1;
-  const bool refs_ok = local.blocks[block].queue_refs == 1 &&
-                       local.blocks[block].holder_bits == 0 && free_count_of(local, block) == 0;
-  if (kill(resume.pid, SIGKILL) != 0) return false;
-  waitpid(resume.pid, nullptr, 0);
-  resume.detach();
-  std::printf("  recount_aba: refs=%u free=%u row=%u before recover\n",
-              local.blocks[block].queue_refs, free_count_of(local, block), row_ok ? gen_now : 0);
-  if (!row_ok || !refs_ok) {
-    std::fprintf(stderr, "  recount_aba: pending block is free or the refcount does not match\n");
+  const bool kept = free_count_of(local, block) == 0 && !local.pending.empty() &&
+                    local.blocks[block].queue_refs >= 1;
+  std::printf("  recount_aba: refs=%u free=%u before recover\n", local.blocks[block].queue_refs,
+              free_count_of(local, block));
+  if (!kept) {
+    std::fprintf(stderr, "  recount_aba: pending block is free before recover\n");
     return false;
   }
 
@@ -1897,11 +1845,11 @@ bool pending_recount_vs_resume_aba() {
   const Status recovered = topic.recover(&report);
   Topic::Snapshot after = topic.snapshot();
   const bool repair_ok = recovered == Status::kOk && report.inconsistencies == 0 &&
-                         report.states_repaired == 0 &&
-                         row_is(after, block, 1, shm_pubsub::detail::kPendingArmed, nullptr) &&
-                         after.blocks[block].queue_refs == 1 && free_count_of(after, block) == 0;
-  std::printf("  recount_aba: recover=%s repaired=%u inconsistencies=%u\n",
-              shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies);
+                         after.blocks[block].queue_refs == 1 && free_count_of(after, block) == 0 &&
+                         !after.pending.empty();
+  std::printf("  recount_aba: recover=%s repaired=%u inconsistencies=%u refs=%u\n",
+              shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies,
+              after.blocks[block].queue_refs);
   return repair_ok;
 }
 
