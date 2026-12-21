@@ -69,3 +69,24 @@ armed row still names the message.
 frees a block that still has a live loan and rewrites the payload.
 `RecoveryInstallCas` commits a stale count. `RecoveryGen` clears a reused row
 after the generation wraps. Each of those runs is rejected.
+
+## Convergence after 682af20
+
+These traces changed the model in the admission and observable-recovery round.
+Production code was not patched.
+
+**Admission without a recheck.** `NegAdmit` lets the endpoint load `admit`
+once, publish activity later, and mutate after recovery has closed admission
+and installed. TLC rejects `Safe`.
+
+**Unconfirmed ref drop.** `NegGhostOwn` drops a ref while the pending row still
+names the block and the ghost flag says the speculative add never happened.
+TLC rejects `Named`.
+
+**Local reclaim during install.** After admission closed, local reclaim armed a
+row and dropped a dead holder. The earlier scan no longer matched the named
+owners. Recovery now returns `kBusy` instead of finishing on that stale count.
+
+**Park adopted an armed row.** Local reclaim armed a Published row while the
+live parker was still about to arm it. The live parker now continues when the
+row is already armed.

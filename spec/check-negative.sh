@@ -27,5 +27,7 @@ expect_reject spec/NegReallocLoan.cfg spec/NegReallocLoan.tla "I2"
 expect_reject spec/RecoveryFanout.cfg spec/RecoveryFanout.tla "NotBothPending"
 expect_reject spec/NegRecoveryStuck.cfg spec/NegRecoveryStuck.tla "I6"
 expect_reject spec/RecoveryBCStuck.cfg spec/RecoveryBC.tla "I6"
+expect_reject spec/NegAdmit.cfg spec/NegAdmit.tla "Safe"
+expect_reject spec/NegGhostOwn.cfg spec/NegGhostOwn.tla "Named"
 
 exit "$fail"

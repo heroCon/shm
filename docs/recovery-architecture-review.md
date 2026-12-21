@@ -4,7 +4,9 @@ Baseline: `26ca0933be5be8d196ae25cece9af31ea990b1f8` on `cursor/pending-redelive
 This document is the design for that pull request. It does not change the implementation.
 The pull request stays unmerged. Phase 2 modeled the confirmed B+C design.
 The follow-up after `b3c4ff0` split the install, the pending clear, and the
-death steps. The model results are in `docs/recovery-phase2-results.md`.
+death steps. The convergence after `682af20` splits admission into C++11
+steps and stops local recovery from authorizing a write with ghost state.
+The model results are in `docs/recovery-phase2-results.md`.
 Production code is unchanged.
 
 The goals stay the same: C++11, Linux, lightweight shared-memory IPC, multi-producer
@@ -397,13 +399,15 @@ Local reclaim sees the dead slot's release and sets `repair_pending`. Full
 recovery pushes a block whose rebuilt word is zero and that is not on the free
 list.
 
-**Park.** The row's unit is added before the row is visible as published, or the
-claim CAS is the unique right to add that one unit and the add happens before any
-other executor may treat the row as armed. A crash after the add and before the
-row is an over-count. A crash after the row is visible leaves a row whose unit is
-already in the word. The retry adopts the same group, block, and cell, and does
-not add a second unit. The holder bit is cleared only after the row is armed.
-`account_block` is not called.
+**Park.** One order, used by this document, the model, and the Phase 2 results:
+reserve the row as Published, increment the queue ref, arm the row, then clear
+the holder. The Published CAS is the unique claim. A crash after the reserve and
+before the increment leaves a Published row whose unit may be missing. Local
+reclaim arms that row and does not add or drop a ref. A crash after the increment
+leaves the unit in the word. The holder bit is cleared only after the row is
+armed. `account_block` is not called. If local reclaim cannot tell whether the
+increment happened, it keeps the resource and leaves `repair_pending` set. Full
+recovery installs the count from the named owners.
 
 **Flush.** The executor publishes `kOpRequeue` before the CAS from armed to
 flushing, and before the speculative add. Success leaves the speculative unit with
@@ -511,37 +515,128 @@ counts:
 - It does not CAS a recomputed count over a word that a live endpoint may still
   change.
 
+One acquire load of `admit` is not enough. The required interleaving is: a
+normal endpoint reads `admit` open, pauses before publishing activity, recovery
+closes admission and observes every live slot idle, recovery prepares to install,
+and the endpoint resumes. If that endpoint may then mutate, the install races
+the mutation. The normal path therefore rechecks `admit` after it publishes
+activity. The extra cost, on a new operation only, is one activity publish, one
+`seq_cst` fence, and one second load of `admit`. An operation that is already
+inside its mutation still finishes. The maintenance lock is not taken on the
+normal path.
+
+Normal endpoint, new operation:
+
+```
+// 1. admission check
+if (!admit.load(std::memory_order_acquire)) return busy_or_retry;
+// 2. activity registration
+begin_activity(slot, op, block);          // release store of the activity word
+std::atomic_thread_fence(std::memory_order_seq_cst);
+// 3. admission recheck
+if (!admit.load(std::memory_order_seq_cst)) {
+  end_activity(slot);                     // release store, idle
+  return busy_or_retry;                   // do not mutate
+}
+// 4. shared-state mutation
+//    block-word fetch_add / fetch_and, pending CAS, cell publish
+// 5. activity end
+end_activity(slot);
+```
+
+Already-held loan, while admission is closed:
+
+```
+// Release of a loan this slot already holds is not a new admission.
+// It still publishes activity so recovery sees the slot busy.
+begin_activity(slot, kOpRelease, block);
+drop_holder_bit(slot);
+end_activity(slot);
+```
+
+Full recovery:
+
+```
+repair_pending.store(1, std::memory_order_release);   // before the dangerous window
+admit.store(0, std::memory_order_seq_cst);            // close admission
+std::atomic_thread_fence(std::memory_order_seq_cst);
+for (slot : slots)                                    // one activity word at a time
+  if (!idle_or_reclaimed(slot)) { reopen_and_busy(); }
+word = block.load(std::memory_order_acquire);         // one block word
+if (word != sampled_word) { reopen_and_busy(); }
+block.compare_exchange(sampled_word, installed_word); // CAS of that word only
+```
+
+The recoverer does not read every activity word, every liveness bit, and the
+block word in one atomic step. `RCas` in the model writes the block word only.
+
+Why both sides cannot miss each other, under `seq_cst` for the close, the
+fence, and the recheck: the endpoint stores activity and then loads `admit`;
+the recoverer stores `admit` closed and then loads activity. At least one of
+those loads observes the other store. If the endpoint sees closed, it ends
+activity and does not mutate. If the recoverer sees busy, it returns `kBusy`
+and does not install. Acquire/release alone does not give that store-load
+order. The model check is sequential consistency. It is not a proof of the
+C++11 mapping. The mapping is the order above.
+
+A held loan may be released while admission is closed, by the release sequence
+above. Recovery that has already closed admission sees the busy activity word
+and returns `kBusy`.
+
+`SIGSTOP` of the maintenance executor after admission is closed keeps the
+maintenance OFD lock. `admit` stays closed. New operations cannot start. A
+held loan may still release. Other endpoints do not spin on a block mutex.
+The stall lasts until that executor continues or dies. That is an I7 limit of
+a paused recoverer, separate from a paused data-path slot.
+
+`SIGKILL` of the maintenance executor drops the maintenance lock. The dying
+executor does not write `repair_pending`, `admit`, or a status. `admit` stays
+closed if the close already happened. The next recoverer sees the free lock
+and the closed flag, stores `repair_pending` if it is not already set, and
+scans again. I7 for data-path slots is unchanged: they keep their own locks.
+New operations wait until a later recoverer reopens `admit`.
+
 Full recovery synchronizes with the normal path by the idle window:
 
 1. Take the maintenance lock. One recoverer runs.
-2. Reclaim dead slots. Live slots keep their locks and keep running until the
+2. Store `repair_pending` before admission closes and before any block-word
+   install. A crash is not relied on to write this flag.
+3. Reclaim dead slots. Live slots keep their locks and keep running until the
    scan.
-3. Sample each live slot's activity. A non-idle slot means a normal operation is
-   in progress. Return `kBusy`. Do not rewrite.
-4. Scan. The activity words are the seqlock.
-5. Recheck activity. A change means a normal operation started or finished
+4. Sample each live slot's activity. A non-idle slot means a normal operation
+   is in progress. Return `kBusy`. Do not rewrite.
+5. Scan durable owners only: committed cells and non-empty pending rows. The
+   speculative ghost is not visible. The activity words are the seqlock.
+6. Recheck activity. A change means a normal operation started or finished
    during the scan. Return `kBusy`. Do not rewrite.
-6. Close admission. A normal endpoint that has not started a new operation
-   sees the closed flag and does not start one. An operation that already
-   started may finish. The normal path pays one acquire load of this flag
-   before a new operation. The maintenance lock itself is not taken on the
-   normal path.
-7. CAS the block word only when all of these still hold: the block word equals
-   the word sampled in step 3, every live slot's activity word equals the
-   sample, every live slot is idle, and every dead slot has already been
-   reclaimed. A matching block word is not enough. A live endpoint may start
-   after the recheck and before admission closes. That start changes an
-   activity word, and the CAS refuses. A refused install means that block was
-   not repaired. The recoverer does not report success.
-8. Update the free list from the installed count.
-9. Clear `repair_pending` only when every owed message is still named and the
-   installed count matches the named queue owners.
-10. Reopen admission and release the maintenance lock.
+7. Close admission with the `seq_cst` store above.
+8. Read each activity word separately. A busy live slot, or a dead slot that
+   is not reclaimed, returns `kBusy` and reopens admission.
+9. Load the block word. A mismatch with the sample returns `kBusy`.
+10. CAS that one block word to the scanned count. The CAS does not reload
+    activity.
+11. Update the free list from the installed count. Full recovery itself
+    returns an orphan block to the free list. It does not wait for a later
+    local free.
+12. Clear `repair_pending` only when every owed message is still named and the
+    installed count matches the named queue owners.
+13. Reopen admission and release the maintenance lock.
 
 The recoverer may die between any two of these steps. Death drops the
-maintenance lock. If admission was already closed, it stays closed until the
-next recoverer finishes or returns `kBusy`. The next recoverer scans again. It
-does not resume a half-written install.
+maintenance lock. The dying recoverer does not write `repair_pending`. The flag
+was stored before the dangerous window, or the next recoverer stores it after
+it sees admission still closed. If admission was already closed, it stays
+closed until the next recoverer finishes or returns `kBusy`. The next recoverer
+scans again. It does not resume a half-written install.
+
+Local recovery reads durable shared state only: the dropped slot lock, the
+holder bit, the loan record, the pending row, the cell, the activity word, and
+the requeue journal. It does not read a dead executor's program counter,
+speculative-add flag, or other locals. If it cannot tell whether an increment
+or a decrement already happened, it does not guess and it does not drop a ref.
+It keeps the delivery obligation and the resource, leaves `repair_pending` set,
+and waits for full recovery to recompute after a safe idle window. No new
+shared-memory field is required for that rule. Layout 12 stays.
 
 Step 6 is the only absolute rewrite. It does not run while step 3 or step 5 sees
 a live operation, including a live slot that is paused in the middle of an
@@ -598,11 +693,13 @@ Safety:
 Liveness, stated separately:
 
 - **I6.** Each recovery request finishes: `repair_pending` is cleared, dead
-  slots are reclaimed, and an orphan block returns to the free list. The
-  checked assumption is that, after the request, live slots finish the
-  operation they already started and do not start a new operation or a new
-  pause. If that window does not hold, the call returns `kBusy` and a later
-  call retries.
+  slots are reclaimed, admission is open, and an orphan block returns to the
+  free list. The checked assumption is that, after the request, live slots
+  finish the operation they already started and do not start a new operation
+  or a new pause. Recoverer crashes stop. If that window does not hold,
+  including under sustained load, `recover()` returns `kBusy` and a later call
+  retries. I6 does not require full recovery to finish while live slots keep
+  starting operations.
 - **I7.** A paused process keeps its own slot, its own loans, and its own
   flushing row. It does not hold a mutex on a block. Other endpoints continue to
   publish, take, and release other blocks, and they continue to update the same
