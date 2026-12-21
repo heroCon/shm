@@ -101,11 +101,22 @@ does not close the P1, and a later local pass would not close it either.
 Status stays open. The production protocol no longer uses `ref_epoch`. That
 removal is the B+C change, not a patch aimed at this failure.
 
-On the Phase 3 working tree, g++ Debug, each command was run 20 times:
+The two original CI observations, on `d3cf882` and `8237e64`, were not
+reproduced. Their root cause is still unknown.
+
+On `678bb0f`, a local clang Release replay of `chaos_test 2 pubs poll none
+12345` hit `changed_while_held == 1` together with `free=63/64` after
+`recover=ok`. That hit was the free-list double return fixed in `6f993cb`: a
+live release could push a zero word while full recovery also `force_push`ed
+the same orphan, a later reuse let a publisher overwrite a block a previous
+owner still named, and the following holder release underflowed the block
+word. `6f993cb` keeps one return. That local hit is not the original CI
+observation, and closing that path does not close this P1.
+
+On `6f993cb`, g++ Debug, each command was run 20 times:
 
 - `chaos_test 2 pubs poll none 12345`: 20 passes, `held=0`, `corrupt=0`
 - `chaos_test 3 all poll gc 20261214`: 20 passes, `held=0`, `corrupt=0`
 
-Neither original CI failure reproduced here. The root cause of those two
-observations is still unknown. These local passes do not close the P1.
+These local passes and the green CI on `6f993cb` do not close the P1.
 `changed_while_held` must stay 0.

@@ -70,8 +70,9 @@ queue cells they left behind. It does not need a quiescent topic. It waits, boun
 - a cell that was claimed and not released is released (`cells_released`), and its queue
   reference is dropped unless a dead slot's holder bit shows the claimer already
   converted it;
-- the block a dead publisher was delivering is recounted from the queues and its word
-  is installed by CAS (`blocks_recounted`);
+- a dead publisher or requeuer whose last operation may have left a unit that
+  never reached a queue is not recounted here. Local reclaim sets
+  `repair_pending` and leaves the absolute count to full recovery;
 - a dead member of an at-least-once group has each held block put back on the group
   queue before its holder bit is cleared. A cell that member claimed but did not
   convert is parked onto its holder bit before the cell is released
@@ -185,9 +186,13 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    released (`cells_released`);
 5. clears pin masks left by dead publishers (`pins_cleared`).
 
-Admission stays closed through the install. A new operation that sees `admit`
-closed waits, and if the recoverer died it finishes the window. A held release
-still publishes activity, so a word that changes fails the install CAS.
+Admission stays closed through the install and the orphan sweep. A new
+operation that sees `admit` closed waits, and if the recoverer died it
+finishes the window. A held release still publishes activity. If that release
+brings a word to zero while admission is closed, it does not push; it leaves
+the orphan and sets `repair_pending`. Recovery rechecks that every live slot
+is idle immediately before it pushes orphans, and returns `kOk` only when
+every zero word is free and every free block has a zero word.
 
 ## Fault matrix
 
@@ -231,7 +236,7 @@ later `recover()` to find nothing left to repair.
 | `repair.before_cell_release` | A claimed cell was observed, not yet released | next local repair | 1 2 3 5 + gc |
 | `redeliver.after_enqueue` | A redelivered reference is queued, the holder bit remains | next reclaim (duplicates, then converges) | 1 2 3 5 + gc |
 | `redeliver.after_convert` | Same window, immediately before the holder bit is dropped | next reclaim | 1 2 3 5 + gc |
-| `recount.before_cas` | A dead publisher or requeuer was reclaimed and the slot is not free yet | next reclaim and `recover()` | 1 2 3 5 + gc |
+| `recount.before_cas` | A dead publisher or requeuer was reclaimed, the absolute count was left to full recovery, and the slot is not free yet | next reclaim and `recover()` | 1 2 3 5 + gc |
 | `group.drain_after_release` | A drained cell was released, its reference not dropped | recompute | 1 2 3 5 + gc |
 | `group.before_reconcile` | The group is closing and the incarnation counter has not caught up to the new tag | the next `finish_close` | 1 2 3 5 + gc |
 | `group.after_recheck` | Cell reserved after the incarnation recheck, not yet committed | tombstone fill, recompute | 1 2 3 5 + gc |
@@ -242,8 +247,8 @@ test cover them:
 
 | Fault point | State left by the crash | Repaired by | Test |
 |---|---|---|---|
-| `take.duplicate_marked` | A redelivered copy of a block the taker holds is claimed and the block named, the queue reference not yet dropped | slot reclaim recounts the named block | `duplicate_drop_crash` |
-| `take.duplicate_dropped` | The copy's queue reference is dropped, the cell not yet released | slot reclaim recounts the named block | `duplicate_drop_crash` |
+| `take.duplicate_marked` | A redelivered copy of a block the taker holds is claimed and the block named, the queue reference not yet dropped | slot reclaim keeps the named block off the free list; full recovery installs the count | `duplicate_drop_crash` |
+| `take.duplicate_dropped` | The copy's queue reference is dropped, the cell not yet released | slot reclaim keeps the named block off the free list; full recovery installs the count | `duplicate_drop_crash` |
 
 `duplicate_drop_vs_reclaim` stops a live taker at `take.duplicate_dropped` instead of
 killing it, and uses the hook-only point `repair.waiting_for_writers` to resume it while
@@ -347,10 +352,10 @@ These are known and deliberate; none silently loses capacity.
   or dies; death is the case slot reclaim and `recover()` already repair. A requeue
   that cannot lock a free subscriber slot is left armed until the next `take` or a
   later collection can.
-- **Block ref-epoch wrap.** The generation in a block header's ref epoch is 24
-  bits. It wraps after 16,777,216 mutations of that block. A stale absolute CAS
-  matches again only after that many mutations. The field occupies padding the
-  64-byte header already had, so layout 12's region size does not change.
+- **Block word has no generation.** The last 8 bytes of the 64-byte header stay
+  reserved. A stale install CAS matches again if the holder bits and queue refs
+  return to the sampled word. Full recovery refuses `kOk` unless the later
+  owner rescan still matches.
 - **Generation wrap.** A pending row's generation is 20 bits. It wraps after
   1,048,576 claims of that same row. A stale CAS matches again only when the old
   operation still holds the previous word and the block, delivery attempt and

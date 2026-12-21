@@ -971,8 +971,10 @@ Acceptance for phase 3:
 
 **Phase 4, later.** Repeated crash and takeover, recovery progress under
 sustained load, a full pending table and minimum capacity, a long pause of a
-live process, death during recovery, throughput and P50/P99/P99.9 against
-`d5bff62` and against `26ca093`, CPU and syscall cost, x86_64, ARM64,
-sanitizers, and layout compatibility. This round does not run phase 4.
+live process, death during recovery, syscall cost, ARM64 beyond the CI jobs,
+and layout compatibility beyond the protocol id. Phase 3 recorded throughput,
+P50, P99, P99.9, and CPU against `d5bff62` and `26ca093` on one x86_64 VM.
+That measurement is not a Phase 4 result, and it is not a claim of a
+performance improvement.
 
 The implementation does not start until this design is confirmed.

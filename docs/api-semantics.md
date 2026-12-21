@@ -160,17 +160,16 @@ returns that word to empty. A second consumer finishing the same flush, includin
 that runs while the original flusher is stopped but still alive, does not drop it
 again. A stale clear does not match a row that has been reused, so a block that is
 still queued never enters the free list. A flush that cannot lock a slot to journal
-on leaves the row for the next `take` or a later collection. Accounting a block opens an activity snapshot, checks for a live requeue of
-that block, scans the references, and reads the activity words again. The equal
-count and the installing CAS both use that closed snapshot, and neither asks
-whether a requeue is live a second time after the snapshot has closed.
-`activate()` does not change the activity counter. It clears a non-idle
+on leaves the row for the next `take` or a later collection. Normal refcount changes are relative `fetch_add` or `fetch_sub`. There is no
+online absolute recount and no per-block epoch. Full recovery is the only
+absolute rewrite. It takes the maintenance lock, closes `admit`, rechecks each
+activity word, and CASes one block word from the sampled holder bits and queue
+refs. `activate()` does not change the activity counter. It clears a non-idle
 operation left on the slot. A reused idle slot holds no speculative unit; the
-counter changes when the new owner begins an operation. A failed compare
-retries. The block word has its own ref epoch in the header padding, so
-layout 12's region size is unchanged. An absolute repair claims the generation
-it sampled before it writes the word. Restoring the same refcount does not
-restore that generation, and a 24-bit wrap is the bound on a stale claim.
+counter changes when the new owner begins an operation. The block word has no
+generation. The last 8 bytes of the 64-byte header stay reserved, so layout
+12's region size is unchanged. `kProtocolId` is mixed into `config_hash()`, so
+a region written by the previous ref-epoch protocol is refused.
 A later reclaim that still sees a published or armed row for the same loan
 finishes that row. It does not deliver a second copy and leave the row with no
 owner. Before the row has been accounted the retry installs its one queue
