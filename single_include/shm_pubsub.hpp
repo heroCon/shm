@@ -2935,18 +2935,27 @@ class Topic {
   }
 
   // The caller that observes the word reach zero is the only normal-path
-  // owner allowed to push. A crash after that observation and before the
-  // push leaves a zero word that is not free. Full recovery pushes that
-  // orphan. A completed push marks the index, so a later push of the same
-  // index fails. Concurrent duplicate pushes are refused by keeping this
-  // path inside the activity word and refusing the recovery push while any
-  // live slot is not idle.
+  // owner allowed to push, and only while admission is open. The activity
+  // word is already published. The seq_cst fence and the admit load pair
+  // with recovery's close and its idle check: if recovery has closed
+  // admission and seen this slot idle, this load sees admission closed and
+  // leaves the orphan. A crash after the zero observation and before the
+  // push leaves the same orphan. Full recovery pushes it only while every
+  // live slot is idle. The free list rejects a completed second push. It
+  // does not make two concurrent pushes safe.
+  void push_released(uint32_t id) {
+    SHM_PUBSUB_FAULT_POINT("release.before_push");
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (region_->admit.load(std::memory_order_seq_cst) == detail::kAdmitClosed) {
+      note_repair();
+      return;
+    }
+    push_free(id);
+  }
+
   void release_bits(uint32_t id, uint64_t bits, uint32_t /*actor*/) {
     const uint64_t previous = header(id).state.fetch_sub(bits, std::memory_order_acq_rel);
-    if (previous == bits) {
-      SHM_PUBSUB_FAULT_POINT("release.before_push");
-      push_free(id);
-    }
+    if (previous == bits) push_released(id);
   }
 
   // Clears one holder bit. Pushes only when this CAS itself made the word zero.
@@ -2960,10 +2969,7 @@ class Topic {
         break;
       }
     }
-    if (cleared && state == bit) {
-      SHM_PUBSUB_FAULT_POINT("release.before_push");
-      push_free(id);
-    }
+    if (cleared && state == bit) push_released(id);
     return cleared;
   }
 
@@ -4677,9 +4683,30 @@ class Topic {
         ++rep.slots_reclaimed;
       }
     }
-    // clear_holder may already have pushed a block that reached zero. The
-    // free list rejects a completed second push, but the uniqueness rule is
-    // the idle window: only a zero word that is not already free is pushed.
+    // A release may start after the earlier activity check. Admission is
+    // already closed, so that release drops its holder and leaves a zero
+    // word unpushed. Recheck idle immediately before the free-list update.
+    // A busy live slot can still be inside push_free from before the close.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      const uint64_t now = slot(i).activity.load(std::memory_order_seq_cst);
+      if ((live & (1ULL << i)) != 0) {
+        if (detail::activity_op(now) != detail::kOpIdle) {
+          reopen_admit();
+          return Status::kBusy;
+        }
+      } else if (detail::lifecycle_state(slot(i).lifecycle.load(std::memory_order_acquire)) !=
+                     detail::kSlotFree &&
+                 detail::activity_op(now) != detail::kOpIdle &&
+                 detail::activity_op(now) != detail::kOpReclaim) {
+        reopen_admit();
+        return Status::kBusy;
+      }
+    }
+    // Dead-holder clears ran while admission was closed, so they left any
+    // zero word for this sweep. The free list rejects a completed second
+    // push, but the uniqueness rule is the idle window: only a zero word
+    // that is not already free is pushed.
     for (uint32_t id = 0; id < kBlockIds; ++id) in_free[id] = 0;
     region_->free_list.for_each_free([&](uint32_t id) { in_free[id] = 1; });
     if (kLargeBlockCount) {
@@ -4698,11 +4725,34 @@ class Topic {
       reopen_admit();
       return Status::kBusy;
     }
+    for (uint32_t id = 0; id < kBlockIds; ++id) in_free[id] = 0;
+    bool free_ok = region_->free_list.for_each_free([&](uint32_t id) { in_free[id] = 1; });
+    if (kLargeBlockCount) {
+      free_ok &= region_->large_free_list.for_each_free(
+          [&](uint32_t local) { in_free[kBlockCount + local] = 1; });
+    }
+    if (!free_ok) {
+      reopen_admit();
+      return Status::kCorrupted;
+    }
     for (uint32_t id = 0; id < kBlockIds; ++id) {
       const uint64_t word = header(id).state.load(std::memory_order_acquire);
       const bool free_now = word == 0;
+      if (free_now != (in_free[id] != 0)) {
+        reopen_admit();
+        return Status::kBusy;
+      }
       if (free_now) continue;
       if (detail::queue_refs(word) != final_refs[id]) {
+        reopen_admit();
+        return Status::kBusy;
+      }
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if ((live & (1ULL << i)) == 0) continue;
+      if (detail::activity_op(slot(i).activity.load(std::memory_order_seq_cst)) !=
+          detail::kOpIdle) {
         reopen_admit();
         return Status::kBusy;
       }

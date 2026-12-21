@@ -137,11 +137,16 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    again. One acquire load is not that handshake. A release of a loan the slot
    already holds is not a new admission, and it still publishes activity.
    The caller that observes the block word reach zero is the only normal-path
-   owner that pushes the block. A crash after that observation and before the
-   push leaves a zero word that is not free. Full recovery pushes that orphan
-   only while every live slot is idle. The free list rejects a completed second
-   push. It does not make two concurrent pushes safe, so recovery does not push
-   while a releaser can still be inside `push_free`.
+   owner that pushes the block, and only while admission is open. That caller
+   has already published its activity word. It executes a `seq_cst` fence and
+   loads `admit` again before `push_free`. If admission is closed, it leaves
+   the zero word unpushed and sets `repair_pending`. A crash after the zero
+   observation and before the push leaves the same orphan. Full recovery
+   rechecks that every live slot is idle, then pushes that orphan. The free
+   list rejects a completed second push. It does not make two concurrent
+   pushes safe, so recovery does not push while a releaser can still be
+   inside `push_free`. `recover()` returns `kOk` only when every zero word is
+   on the free list and every free block has a zero word.
 
    A reclaim that finds a Published or Armed row for the same group, block and
    cell finishes that row before it tries a direct redelivery. The cell is the

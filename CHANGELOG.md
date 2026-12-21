@@ -29,7 +29,12 @@ see the migration notes below.
   not arm that row. Normal refcount changes are relative atomics. There is no
   per-block epoch and no online absolute recount. Full recovery is the only
   absolute rewrite. It takes the maintenance lock, closes admission, rechecks
-  each activity word, and CASes one block word. `kProtocolId` is mixed into
+  each activity word, and CASes one block word. A release that brings a block
+  word to zero pushes that block only while admission is open. If recovery has
+  already closed admission, the release leaves the orphan and sets
+  `repair_pending`. Recovery rechecks that every live slot is idle immediately
+  before it returns orphans to the free list, so a live release and recovery
+  cannot both push the same block. `kProtocolId` is mixed into
   the config hash, so a region written by the previous ref-epoch protocol is
   refused. Layout 12's region size does not change. `admit` occupies padding
   before the free list. A reclaim that finds an unfinished Published row for
