@@ -34,10 +34,18 @@ see the migration notes below.
   already closed admission, the release leaves the orphan and sets
   `repair_pending`. Recovery rechecks that every live slot is idle immediately
   before it returns orphans to the free list, so a live release and recovery
-  cannot both push the same block. `kProtocolId` is mixed into
-  the config hash, so a region written by the previous ref-epoch protocol is
-  refused. Layout 12's region size does not change. `admit` occupies padding
-  before the free list. A reclaim that finds an unfinished Published row for
+  cannot both push the same block. `admit` bit 0 closes the window and the
+  other bits are the maintenance generation. A release that brings a block
+  word to zero may push only while the open `admit` word it sampled is still
+  current. A later generation transfers that return to recovery, so a paused
+  release cannot push a block that has already been reused. Flush uses the
+  same admission handshake as a new operation. One Topic runs one full
+  recovery: the Topic mutex covers threads of that Topic, and the maintenance
+  lock covers other processes. Full recovery does not need a free execution
+  slot to finish a closed window. `kProtocolId` is mixed into the config hash,
+  so a region written by the previous ref-epoch protocol, or by the earlier
+  open/closed `admit` encoding, is refused. Layout 12's region size does not
+  change. `admit` occupies padding before the free list. A reclaim that finds an unfinished Published row for
   the same group, block and cell does not add a second unit and does not drop
   the holder. The generation is 20 bits and wraps after 1,048,576 claims of
   the same row. A stale CAS matches only if that operation still holds the old

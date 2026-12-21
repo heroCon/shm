@@ -253,7 +253,28 @@ void check_repair(const char* label, Topic& topic, Shared* g, pid_t* readers, in
   shm_pubsub::RecoveryReport report;
   const size_t reclaimed = topic.collect_garbage(&report);
   CHECK(reclaimed >= 1);
-  if (expect_local) CHECK(!report.full_repair);
+  if (expect_local) {
+    CHECK(!report.full_repair);
+  } else {
+    // B+C local reclaim does not recount an unproved unit. The block stays
+    // protected until full recovery, and that recovery must finish.
+    CHECK(report.full_repair);
+    CHECK(report.full_repair_status == Status::kOk);
+    CHECK(report.inconsistencies == 0u);
+    const Topic::Snapshot snap = topic.snapshot();
+    CHECK(snap.free_list_consistent);
+    for (uint32_t id = 0; id < snap.blocks.size(); ++id) {
+      uint32_t listed = 0;
+      for (size_t i = 0; i < snap.free_ids.size(); ++i) {
+        if (snap.free_ids[i] == id) ++listed;
+      }
+      if (listed != 0) {
+        CHECK(listed == 1);
+        CHECK(snap.blocks[id].queue_refs == 0);
+        CHECK(snap.blocks[id].holder_bits == 0);
+      }
+    }
+  }
   const long before = g->received.load();
   {
     Topic::Publisher pub(topic);

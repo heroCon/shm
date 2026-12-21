@@ -1333,7 +1333,7 @@ class Topic {
           header(id).state.store(0, std::memory_order_relaxed);
         }
         region_->repair_pending.store(0, std::memory_order_relaxed);
-        region_->admit.store(detail::kAdmitOpen, std::memory_order_release);
+        region_->admit.store(detail::kAdmitInitial, std::memory_order_release);
         region_->init_state.store(detail::kReady, std::memory_order_release);
       } else {
         const auto deadline = std::chrono::steady_clock::now() + options_.initialization_timeout;
@@ -1438,7 +1438,7 @@ class Topic {
     // before a caller could observe it. Tests stop here to record the two
     // steps separately. With no hook this is a no-op.
     if ((reclaimed && leak) || region_->repair_pending.load(std::memory_order_acquire) != 0 ||
-        region_->admit.load(std::memory_order_acquire) == detail::kAdmitClosed) {
+        detail::admit_closed(region_->admit.load(std::memory_order_acquire))) {
       SHM_PUBSUB_FAULT_POINT("pending.before_full_repair");
       RecoveryReport full;
       rep.full_repair = true;
@@ -1502,8 +1502,13 @@ class Topic {
     // A retained dead holder is not a busy writer. Full recovery installs
     // without borrowing another slot. Only a live operation that did not
     // finish inside the wait skips the install.
-    const Status status =
-        requeue_pending || actor >= kSlots ? Status::kBusy : repair(live, rep, actor, locked);
+    // Install does not need a free execution slot. `actor` is unused while
+    // leave_group is called with drain false, and release_bits ignores it.
+    // A full live slot table must still be able to finish a closed window.
+    // A leftover closed window stays closed when this attempt returns kBusy
+    // before it has taken the window. Reopening here would publish a partial
+    // install left by a recoverer that died after closing admission.
+    const Status status = requeue_pending ? Status::kBusy : repair(live, rep, actor, locked);
     if (status == Status::kOk) {
       region_->repair_pending.store(0, std::memory_order_release);
       // The install is done and admission is open. Flushing now is optional:
@@ -1675,19 +1680,46 @@ class Topic {
   // New operation. One acquire load is not enough: the endpoint may read
   // admit open, pause, and recovery may close admission before the activity
   // word is published. The recheck is seq_cst after a seq_cst fence.
+  bool admit_is_closed() const {
+    return detail::admit_closed(region_->admit.load(std::memory_order_acquire));
+  }
+
+  // Another process holds the maintenance byte. The same Topic's own fd
+  // cannot see that lock: OFD locks on one open file description do not
+  // exclude each other. probe_fd_ is a second description of the region.
+  bool remote_recoverer_live() const {
+    return probe_fd_ >= 0 && detail::ofd_held_elsewhere(probe_fd_, detail::kMaintenanceByte);
+  }
+
+  // New operation. One acquire load is not enough: the endpoint may read
+  // admit open, pause, and recovery may close admission before the activity
+  // word is published. The recheck is seq_cst after a seq_cst fence.
+  // A closed window is taken over only when no live recoverer holds it.
+  // recover_locked runs under mutex_, the in-process exclusion that the
+  // maintenance OFD lock does not provide between threads of one Topic.
   void begin_admitted(uint32_t i, uint64_t& counter, uint32_t op, uint32_t id) {
     for (;;) {
-      if (region_->admit.load(std::memory_order_acquire) == detail::kAdmitClosed) {
-        // A recoverer that died inside the install window leaves admission
-        // closed. This endpoint's slot lock is on its own descriptor, so
-        // recover() can take the maintenance lock and finish the window.
-        recover_locked(nullptr);
-        std::this_thread::yield();
+      if (admit_is_closed()) {
+        if (remote_recoverer_live()) {
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+          continue;
+        }
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+          continue;
+        }
+        if (admit_is_closed() && !remote_recoverer_live()) {
+          recover_locked(nullptr);
+          if (admit_is_closed()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+          }
+        }
         continue;
       }
       begin_activity(i, counter, op, id);
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      if (region_->admit.load(std::memory_order_seq_cst) != detail::kAdmitClosed) return;
+      if (!detail::admit_closed(region_->admit.load(std::memory_order_seq_cst))) return;
       end_activity(i, counter);
     }
   }
@@ -1702,19 +1734,19 @@ class Topic {
     header(id).state.store(value, std::memory_order_release);
   }
 
-  // The caller that observes the word reach zero is the only normal-path
-  // owner allowed to push, and only while admission is open. The activity
-  // word is already published. The seq_cst fence and the admit load pair
-  // with recovery's close and its idle check: if recovery has closed
-  // admission and seen this slot idle, this load sees admission closed and
-  // leaves the orphan. A crash after the zero observation and before the
-  // push leaves the same orphan. Full recovery pushes it only while every
-  // live slot is idle. The free list rejects a completed second push. It
-  // does not make two concurrent pushes safe.
+  // The caller that observes the word reach zero owns the return for the
+  // admit word sampled after that transition. It may push only while that
+  // same open word is still current. A closed window, or a later generation
+  // after recovery reopened admission, transfers the return to recovery.
+  // The old caller then sets repair_pending and does not push, even if the
+  // block has already been reused. A crash after the zero observation and
+  // before the push leaves the same orphan.
   void push_released(uint32_t id) {
+    const uint32_t window = region_->admit.load(std::memory_order_seq_cst);
     SHM_PUBSUB_FAULT_POINT("release.before_push");
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (region_->admit.load(std::memory_order_seq_cst) == detail::kAdmitClosed) {
+    const uint32_t now = region_->admit.load(std::memory_order_seq_cst);
+    if (detail::admit_closed(window) || now != window) {
       note_repair();
       return;
     }
@@ -2413,7 +2445,7 @@ class Topic {
   // speculative ring unit is added.
   void flush_pending(uint32_t g, uint32_t actor, uint64_t* counter) {
     if (g < 1 || g > kMaxGroups || actor >= kSlots || counter == nullptr) return;
-    if (region_->admit.load(std::memory_order_acquire) == detail::kAdmitClosed) return;
+    if (admit_is_closed()) return;
     bool woke = false;
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
       auto& entry = region_->pending[k];
@@ -2422,7 +2454,14 @@ class Topic {
       const uint32_t phase = detail::pending_phase(state);
       if (phase == detail::kPendingFlushing) {
         const uint32_t id = detail::pending_block(state);
+        SHM_PUBSUB_FAULT_POINT("flush.before_activity");
         begin_activity(actor, *counter, detail::kOpRequeue, id < kBlockIds ? id : detail::kNoBlock);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        SHM_PUBSUB_FAULT_POINT("flush.after_activity");
+        if (detail::admit_closed(region_->admit.load(std::memory_order_seq_cst))) {
+          end_activity(actor, *counter);
+          return;
+        }
         const FlushStep step = resume_flush(entry, g, actor, state);
         end_activity(actor, *counter);
         if (step == FlushStep::kBlocked) return;
@@ -2432,7 +2471,14 @@ class Topic {
       if (phase != detail::kPendingArmed) continue;
       const uint32_t id = detail::pending_block(state);
       if (id >= kBlockIds) continue;
+      SHM_PUBSUB_FAULT_POINT("flush.before_activity");
       begin_activity(actor, *counter, detail::kOpRequeue, id);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      SHM_PUBSUB_FAULT_POINT("flush.after_activity");
+      if (detail::admit_closed(region_->admit.load(std::memory_order_seq_cst))) {
+        end_activity(actor, *counter);
+        return;
+      }
       uint64_t seen = state;
       const uint64_t flushing = detail::pending_with_phase(state, detail::kPendingFlushing);
       if (!entry.state.compare_exchange_strong(seen, flushing, std::memory_order_release,
@@ -3241,7 +3287,17 @@ class Topic {
                                                     std::memory_order_relaxed);
   }
 
-  void reopen_admit() { region_->admit.store(detail::kAdmitOpen, std::memory_order_seq_cst); }
+  void close_admit() {
+    const uint32_t cur = region_->admit.load(std::memory_order_seq_cst);
+    region_->admit.store(detail::admit_closed_word(detail::admit_generation(cur)),
+                         std::memory_order_seq_cst);
+  }
+
+  void reopen_admit() {
+    const uint32_t cur = region_->admit.load(std::memory_order_seq_cst);
+    const uint32_t next = detail::admit_next_generation(detail::admit_generation(cur));
+    region_->admit.store(detail::admit_open_word(next), std::memory_order_seq_cst);
+  }
 
   Status repair(uint64_t live, RecoveryReport& rep, uint32_t actor, const bool* locked) {
     uint64_t activity[kSlots] = {};
@@ -3291,7 +3347,8 @@ class Topic {
     // Close admission, then recheck each activity word. The block-word CAS
     // is a later step and does not repeat this check. A slot may die after
     // the check. Death does not change the block word.
-    region_->admit.store(detail::kAdmitClosed, std::memory_order_seq_cst);
+    close_admit();
+    SHM_PUBSUB_FAULT_POINT("recover.after_admit_close");
     std::atomic_thread_fence(std::memory_order_seq_cst);
     for (uint32_t i = 0; i < kSlots; ++i) {
       const uint64_t now = slot(i).activity.load(std::memory_order_seq_cst);
@@ -3471,6 +3528,7 @@ class Topic {
         return Status::kBusy;
       }
     }
+    SHM_PUBSUB_FAULT_POINT("recover.before_orphan_push");
     // Dead-holder clears ran while admission was closed, so they left any
     // zero word for this sweep. The free list rejects a completed second
     // push, but the uniqueness rule is the idle window: only a zero word
@@ -3510,7 +3568,16 @@ class Topic {
         reopen_admit();
         return Status::kBusy;
       }
-      if (free_now) continue;
+      // A zero word on the free list is not enough. Named owners must also
+      // be zero. Skipping this check lets recover() return kOk while a free
+      // block is still named by a cell or a pending row.
+      if (free_now) {
+        if (final_refs[id] != 0) {
+          reopen_admit();
+          return Status::kBusy;
+        }
+        continue;
+      }
       if (detail::queue_refs(word) != final_refs[id]) {
         reopen_admit();
         return Status::kBusy;

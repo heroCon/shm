@@ -28,13 +28,28 @@ constexpr uint64_t kMagic = 0x53484d5055425355ULL;
 // the tag packed into the membership word, which is 8 bits when a topic has
 // 55 subscriber slots.
 constexpr uint32_t kLayoutVersion = 12;
-// B+C recovery. Mixed with the ref-epoch protocol of the same layout version,
-// config_hash() no longer matches, so that region is refused.
-constexpr uint64_t kProtocolId = 2;
+// B+C recovery with a maintenance generation in admit. A region written by
+// the ref-epoch protocol, or by the earlier open/closed admit encoding, is
+// refused by config_hash().
+constexpr uint64_t kProtocolId = 3;
 constexpr uint32_t kReady = 2;
-// Region::admit. 1 admits a new operation. 0 is the full-recovery window.
-constexpr uint32_t kAdmitOpen = 1;
-constexpr uint32_t kAdmitClosed = 0;
+// Region::admit. Bit 0 set means the full-recovery window is closed. Bits
+// 1..31 are the maintenance generation. An open word is never zero. Closing
+// keeps the generation. Reopening publishes the next generation, so a
+// returner from the previous window cannot push after admission opens again.
+constexpr uint32_t kAdmitClosedBit = 1;
+constexpr uint32_t kAdmitInitial = 2;  // open, generation 1
+
+inline bool admit_closed(uint32_t word) { return (word & kAdmitClosedBit) != 0; }
+inline uint32_t admit_generation(uint32_t word) { return word >> 1; }
+inline uint32_t admit_open_word(uint32_t generation) { return generation << 1; }
+inline uint32_t admit_closed_word(uint32_t generation) {
+  return (generation << 1) | kAdmitClosedBit;
+}
+inline uint32_t admit_next_generation(uint32_t generation) {
+  const uint32_t next = generation + 1;
+  return next == 0 ? 1 : next;
+}
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
 // touching subscriber queues a publisher announces them in its own `pinned`
@@ -359,9 +374,11 @@ struct Region {
   // collect_garbage() or exhausted loan runs recover() and clears it.
   // repair_pending is not a reference. It does not keep a block allocated.
   std::atomic<uint32_t> repair_pending;
-  // Admission flag in the padding before the free list. Lock-free uint32.
-  // Full recovery stores 0 with seq_cst before it installs a block word, and
-  // stores 1 with seq_cst before it reports success or kBusy.
+  // Admission word in the padding before the free list. Lock-free uint32.
+  // Bit 0 is the closed flag. The other bits are the maintenance generation.
+  // Full recovery closes with seq_cst before it installs a block word, and
+  // reopens with the next generation and seq_cst before it reports success
+  // or kBusy.
   std::atomic<uint32_t> admit;
   alignas(64) LockFreeFreeList<uint32_t, Config::kBlockCount> free_list;
   // Large class; unused (and never initialized) when kLargeBlockCount is 0.

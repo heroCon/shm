@@ -169,7 +169,10 @@ operation left on the slot. A reused idle slot holds no speculative unit; the
 counter changes when the new owner begins an operation. The block word has no
 generation. The last 8 bytes of the 64-byte header stay reserved, so layout
 12's region size is unchanged. `kProtocolId` is mixed into `config_hash()`, so
-a region written by the previous ref-epoch protocol is refused.
+a region written by the previous ref-epoch protocol, or by the earlier
+open/closed `admit` encoding, is refused. `admit` carries a maintenance
+generation. A release may return a block only while the open `admit` word it
+sampled after the block word reached zero is still current.
 A later reclaim that still sees a published or armed row for the same loan
 finishes that row. It does not deliver a second copy and leave the row with no
 owner. Before the row has been accounted the retry installs its one queue

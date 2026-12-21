@@ -133,21 +133,39 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    The block word has no generation and no ref epoch. The last 8 bytes of the
    64-byte header stay reserved, so layout 12's region size does not change.
    `kProtocolId` is mixed into `config_hash()`, so a region written by the
-   previous ref-epoch protocol is refused. A new operation loads `admit`,
-   publishes its activity word, executes a `seq_cst` fence, and loads `admit`
-   again. One acquire load is not that handshake. A release of a loan the slot
-   already holds is not a new admission, and it still publishes activity.
-   The caller that observes the block word reach zero is the only normal-path
-   owner that pushes the block, and only while admission is open. That caller
-   has already published its activity word. It executes a `seq_cst` fence and
-   loads `admit` again before `push_free`. If admission is closed, it leaves
-   the zero word unpushed and sets `repair_pending`. A crash after the zero
-   observation and before the push leaves the same orphan. Full recovery
-   rechecks that every live slot is idle, then pushes that orphan. The free
-   list rejects a completed second push. It does not make two concurrent
-   pushes safe, so recovery does not push while a releaser can still be
-   inside `push_free`. `recover()` returns `kOk` only when every zero word is
-   on the free list and every free block has a zero word.
+   previous ref-epoch protocol, or by the earlier open/closed `admit`
+   encoding, is refused. `admit` bit 0 is the closed flag. Bits 1–31 are the
+   maintenance generation. An open word is never zero. Closing keeps the
+   generation. Reopening publishes the next generation.
+
+   While `admit` is closed, a new loan, publish, take, or requeue waits. A
+   flush that can change a reference publishes activity, executes a `seq_cst`
+   fence, and reloads `admit`. If that reload is closed, the flush ends the
+   activity and returns without mutating the row. Flush does not call
+   `recover()`. A release of a loan the slot already holds is not a new
+   admission, and it still publishes activity. Local recovery may drop only a
+   locked dead slot's proved references. Full recovery is the only absolute
+   rewrite.
+
+   One Topic runs one full recovery. In process, every `recover_locked` holds
+   the Topic mutex. Across processes, the maintenance lock is the exclusion.
+   A closed window with a live recoverer is waited out. A closed window whose
+   recoverer died is finished by the next recoverer. Full recovery does not
+   need a free execution slot. A leftover closed window stays closed when a
+   later recoverer finds a live slot busy.
+
+   A new operation loads `admit`, publishes its activity word, executes a
+   `seq_cst` fence, and loads `admit` again. One acquire load is not that
+   handshake. The caller that observes the block word reach zero samples
+   `admit` after that transition. It may push only while that same open word
+   is still current. A closed window, or a later generation after recovery
+   reopened admission, transfers the return to recovery. The old caller sets
+   `repair_pending` and does not push, even if the block has already been
+   reused. A crash after the zero observation and before the push leaves the
+   same orphan. Full recovery rechecks that every live slot is idle, then
+   pushes that orphan. `recover()` returns `kOk` only when every zero word is
+   on the free list, every free block has a zero word, and every free block
+   has no named owner.
 
    A reclaim that finds a Published or Armed row for the same group, block and
    cell finishes that row before it tries a direct redelivery. The cell is the
@@ -189,10 +207,12 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 Admission stays closed through the install and the orphan sweep. A new
 operation that sees `admit` closed waits, and if the recoverer died it
 finishes the window. A held release still publishes activity. If that release
-brings a word to zero while admission is closed, it does not push; it leaves
-the orphan and sets `repair_pending`. Recovery rechecks that every live slot
-is idle immediately before it pushes orphans, and returns `kOk` only when
-every zero word is free and every free block has a zero word.
+brings a word to zero, it pushes only while the open `admit` word it sampled
+is still current. Otherwise it leaves the orphan and sets `repair_pending`.
+Recovery rechecks that every live slot is idle immediately before it pushes
+orphans, and returns `kOk` only when every zero word is free, every free
+block has a zero word, and no free block is still named by a queue cell, a
+holder, or a pending row.
 
 ## Fault matrix
 
@@ -275,8 +295,11 @@ two groups sharing one block keep separate rows, that two armed rows on one
 block are two queue references, and that a stale clear does not match a row
 reused for the same block or for another group. `pending_recount_vs_resume_aba`
 leaves a dead flusher's speculative unit and a Flushing row, lets a later
-executor run, and checks the block is not free before `recover()`. After a
-successful `recover()`, the refcount matches the named owners. Those
+executor run, and checks the target block, group, pending generation, phase,
+holder, reference count, and the child's normal exit before `recover()`. After a
+successful `recover()`, the refcount matches the named owners.
+`recovery_window_test` stops flush, release, and recovery at named points and
+checks the closed window, the return right, and takeover. Those
 names are hook and `SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix,
 whose victim has no durable group left to park into.
 

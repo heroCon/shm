@@ -14,7 +14,13 @@
 
 `take` 和 `collect_garbage` 在改动行或加上推测引用之前，都必须在本进程持有的槽上记下 `kOpRequeue`。`collect_garbage` 借用一个空闲订阅者槽；一个都锁不到时不修改任何待重投行。该组下一次 `take` 用自己的槽继续。完整恢复在安装之前不冲刷。安装成功之后，它可以在自己已经锁住的空闲订阅者槽上冲刷；没有这样的槽时，Armed 行留给下一次 `take`。正常路径只用相对的 `fetch_add` 或 `fetch_sub` 改块字，不做在线绝对重算。`activate()` 不增加活动计数，只把非空闲的操作位清掉；空闲槽被复用时没有推测引用，新主人开始操作才会增加计数。清理只比较调用者当时看到的那个字。重新读出的字不能授权旧操作：代号、组或阶段变了，就直接返回，不做 CAS。
 
-块字没有世代，也没有引用纪元。64 字节块头的最后 8 字节留作保留字段，布局 12 的区域大小不变。`kProtocolId` 混进 `config_hash()`，上一版引用纪元协议写出的区域会被拒绝。新操作先读 `admit`，发布活动字，做一次 `seq_cst` 屏障，再读一次 `admit`。只做一次 acquire 读不够。已经持有的贷款的释放不算一次新的准入，但仍会发布活动字。看到块字降到零的那个调用者，是正常路径上唯一可以把块放回空闲表的主人，并且只在准入开放时入表。该调用者已经发布了活动字。它在 `push_free` 之前做一次 `seq_cst` 屏障，再读一次 `admit`。若准入已关闭，它留下这个尚未入表的零字，并设置 `repair_pending`。这次观察之后、入表之前崩溃，会留下同样的孤儿。完整恢复再次确认每个活槽都空闲，然后推入这个孤儿。空闲表能拒绝一次已经完成的重复入表，但不能让两次并发入表变安全，所以恢复在释放者仍可能正在 `push_free` 时不推入。`recover()` 只在每个零字都在空闲表上、且每个空闲块的字都是零时返回 `kOk`。
+块字没有世代，也没有引用纪元。64 字节块头的最后 8 字节留作保留字段，布局 12 的区域大小不变。`kProtocolId` 混进 `config_hash()`，上一版引用纪元协议、以及更早的开放/关闭 `admit` 编码写出的区域会被拒绝。`admit` 的第 0 位是关闭标志，第 1 到 31 位是维护世代。开放字不为零。关闭时保留世代，重新开放时写入下一代。
+
+`admit` 关闭时，新的贷款、发布、取走和重投等待。会改引用的冲刷先发布活动字，做一次 `seq_cst` 屏障，再读 `admit`。若这次读到关闭，冲刷结束活动并返回，不改那一行。冲刷不调用 `recover()`。已经持有的贷款的释放不算一次新的准入，但仍会发布活动字。局部回收只丢掉已锁死槽上能证明的引用。完整恢复是唯一的绝对重写。
+
+一个 Topic 同时只跑一次完整恢复。进程内每一次 `recover_locked` 都拿着该 Topic 的互斥锁。跨进程由维护锁互斥。窗口关闭且恢复者仍活着时，端点等待。恢复者已死时，下一个恢复者完成这个窗口。完整恢复不需要额外的空闲执行槽。后来的恢复者若看到活槽正忙，留下的关闭窗口保持关闭。
+
+新操作先读 `admit`，发布活动字，做一次 `seq_cst` 屏障，再读一次 `admit`。只做一次 acquire 读不够。看到块字降到零的调用者，在这次变化之后采样 `admit`。只有这个开放字仍然是当前字时，它才能入表。窗口已关闭，或恢复重新开放后世代已变，归还权交给恢复。旧调用者设置 `repair_pending`，不再入表，即使该块已经被复用。这次观察之后、入表之前崩溃，会留下同样的孤儿。完整恢复再次确认每个活槽都空闲，然后推入这个孤儿。`recover()` 只在每个零字都在空闲表上、每个空闲块的字都是零、并且空闲块没有被点名的主人时返回 `kOk`。
 
 回收时如果同一组、同一块、同一格子上已有 Published 或 Armed 行，先处理这一行，再考虑直接重投。格子是记录身份，别的组的行不动。创建 Published 行的那次调用加上一份队列引用，然后武装。之后的回收若看到这一行仍是 Published，不再加引用，不武装，也不清持有位。持有位才是保护。`repair_pending` 不是。`flush_pending` 不推进 Published 行。Armed 行已经能证明，持有位可以清掉。
 
@@ -33,11 +39,11 @@
 
 超时则槽保持 `RECLAIMING`，下次继续。无法归属的泄漏会置 `repair_pending`。`repair_pending` 只表示需要修复，它不保护引用。下一次 `collect_garbage()` 或耗尽的 `loan()` 会跑 `recover()`。
 
-`recover()` 锁住维护字节和每个能锁的槽，先写下 `repair_pending`，再关掉 `admit`。它逐个重查活动字，然后只比较采样到的持有位和队列引用，用一次 CAS 安装一个块字。这次 CAS 不读活动字、日志、存活、待重投行或 `admit`。检查之后槽可以死亡；死亡本身不改块字。若局部回收改了块字，CAS 失败，返回 `kBusy`。若局部回收只停放了一行而块字没变，CAS 仍可能成功；随后的主人重扫会看到不一致，`repair_pending` 保持置位，返回 `kBusy`。Published 行武装之前，持有位留着。推入尚未空闲的零字之前，它再次确认每个活槽都空闲。释放者若在准入关闭后把块字降到零，不入表，并设置 `repair_pending`。只有每个零字都在空闲表上、每个空闲块的字都是零、安装后的计数与点名的主人一致，并且没有行仍是 Published 或 Flushing 时，`recover()` 才返回 `kOk`。
+`recover()` 锁住维护字节和每个能锁的槽，先写下 `repair_pending`，再关掉 `admit` 并保留当前世代。它逐个重查活动字，然后只比较采样到的持有位和队列引用，用一次 CAS 安装一个块字。这次 CAS 不读活动字、日志、存活、待重投行或 `admit`。检查之后槽可以死亡；死亡本身不改块字。若局部回收改了块字，CAS 失败，返回 `kBusy`。若局部回收只停放了一行而块字没变，CAS 仍可能成功；随后的主人重扫会看到不一致，`repair_pending` 保持置位，返回 `kBusy`。Published 行武装之前，持有位留着。推入尚未空闲的零字之前，它再次确认每个活槽都空闲。释放者若把块字降到零，只在它采样到的开放 `admit` 字仍然有效时入表；否则留下孤儿并设置 `repair_pending`。只有每个零字都在空闲表上、每个空闲块的字都是零、空闲块没有被队列格子、持有位或待重投行点名、安装后的计数与点名的主人一致，并且没有行仍是 Published 或 Flushing 时，`recover()` 才返回 `kOk`。成功时写入下一代并重新开放准入。
 
 ## 故障矩阵
 
-`pending_concurrency_test` 用故障钩子和 `SIGSTOP` 把活着的冲刷者停在 `pending.after_enqueue`、`pending.before_enqueue`、`pending.after_flush_return`、`pending.after_enqueue_rollback`、`pending.after_cell_clear` 和 `pending.resume_enter`。已发布行的局部回收停在 `pending.before_full_repair`，确认这一行仍是 Published，持有位还在。重试不会再加一份引用。它还在 `pending.after_reserve`、`pending.after_publish` 和 `pending.after_account` 杀死声明。它还检查没有空闲订阅者槽时 `collect_garbage` 不会开始冲刷，同一块上的两个组各有自己的行，两条 Armed 记录的队列引用恰好是两份，以及过期的清理不会命中被同一块或另一个组复用的行。`pending_recount_vs_resume_aba` 留下死者冲刷的推测引用和 Flushing 行，让后来的执行者跑过，并在 `recover()` 之前确认该块不在空闲表上。成功的 `recover()` 之后，引用计数与点名的主人一致。这些名字只给钩子和 `SHM_PUBSUB_CRASH_AT` 用，不在通用矩阵里。`crash_matrix_test` 在 `SHM_PUBSUB_FAULT_INJECTION` 下编译。`SHM_PUBSUB_CRASH_AT=name:N` 让进程在该点第 N 次命中时收到 `SIGKILL`。普通构建里这个宏是空的。每个点都测命中 1、2、3、5，以及只调用 `collect_garbage()` 的一轮。`local_repair_test` 在其他端点继续运行时杀死一个端点。`chaos_test` 持续杀死发布者，并限制每个读者的最长停顿。
+`pending_concurrency_test` 用故障钩子和 `SIGSTOP` 把活着的冲刷者停在 `pending.after_enqueue`、`pending.before_enqueue`、`pending.after_flush_return`、`pending.after_enqueue_rollback`、`pending.after_cell_clear` 和 `pending.resume_enter`。已发布行的局部回收停在 `pending.before_full_repair`，确认这一行仍是 Published，持有位还在。重试不会再加一份引用。它还在 `pending.after_reserve`、`pending.after_publish` 和 `pending.after_account` 杀死声明。它还检查没有空闲订阅者槽时 `collect_garbage` 不会开始冲刷，同一块上的两个组各有自己的行，两条 Armed 记录的队列引用恰好是两份，以及过期的清理不会命中被同一块或另一个组复用的行。`pending_recount_vs_resume_aba` 留下死者冲刷的推测引用和 Flushing 行，让后来的执行者跑过，并在 `recover()` 之前核对目标块、组、待重投世代、阶段、持有位、引用计数和子进程正常退出。成功的 `recover()` 之后，引用计数与点名的主人一致。`recovery_window_test` 把冲刷、释放和恢复停在命名点上，检查准入关闭、孤儿归还、复用、同一 Topic 上的并发恢复、恢复者在槽表已满时死亡后的接管，以及空闲块没有被点名的主人。这些名字只给钩子和 `SHM_PUBSUB_CRASH_AT` 用，不在通用矩阵里。`crash_matrix_test` 在 `SHM_PUBSUB_FAULT_INJECTION` 下编译。`SHM_PUBSUB_CRASH_AT=name:N` 让进程在该点第 N 次命中时收到 `SIGKILL`。普通构建里这个宏是空的。每个点都测命中 1、2、3、5，以及只调用 `collect_garbage()` 的一轮。`local_repair_test` 在其他端点继续运行时杀死一个端点。`chaos_test` 持续杀死发布者，并限制每个读者的最长停顿。
 
 ## 仍然存在的窗口
 

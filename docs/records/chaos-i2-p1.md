@@ -120,3 +120,19 @@ On `6f993cb`, g++ Debug, each command was run 20 times:
 
 These local passes and the green CI on `6f993cb` do not close the P1.
 `changed_while_held` must stay 0.
+
+## Phase 3 static-review replay
+
+Status stays open. `6f993cb` closed one double-return interleaving. It did
+not close every double-return window. The later static review found a
+release that could resume after recovery reopened admission and push a
+reused block. The maintenance generation in `admit` is the return-right
+fix for that window. It is not a diagnosis of the original CI failures.
+
+On the static-review fix, g++ Debug, each original replay was run once:
+
+- `chaos_test 2 pubs poll none 12345`: pass, `held=0`, `corrupt=0`
+- `chaos_test 3 all poll gc 20261214`: pass, `held=0`, `corrupt=0`
+
+These local passes do not close the P1. The original records for `d3cf882`
+and `8237e64`, and the local anomaly on `678bb0f`, stay open.
