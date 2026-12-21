@@ -1812,9 +1812,10 @@ bool pending_recount_vs_resume_aba() {
   uint32_t local_gen = 0;
   const bool local_ok =
       row_is(local_gc, block, 1, shm_pubsub::detail::kPendingFlushing, &local_gen) &&
-      local_gen == generation && local_gc.pending.size() == 1 && local_gc.pending[0].block == block &&
-      local_gc.pending[0].group == 1 && local_gc.blocks[block].holder_bits == 0 &&
-      local_gc.blocks[block].queue_refs == 2 && free_count_of(local_gc, block) == 0;
+      local_gen == generation && local_gc.pending.size() == 1 &&
+      local_gc.pending[0].block == block && local_gc.pending[0].group == 1 &&
+      local_gc.blocks[block].holder_bits == 0 && local_gc.blocks[block].queue_refs == 2 &&
+      free_count_of(local_gc, block) == 0;
   if (!local_ok) {
     std::fprintf(stderr, "  recount_aba: local gc lost the flushing row or its protection\n");
     gc.reset();
@@ -1845,18 +1846,19 @@ bool pending_recount_vs_resume_aba() {
   Topic::Snapshot local = topic.snapshot();
   describe_block(local, block, "before_recover");
   uint32_t before_gen = 0;
-  const bool kept =
-      row_is(local, block, 1, shm_pubsub::detail::kPendingFlushing, &before_gen) &&
-      before_gen == generation && local.pending.size() == 1 && local.pending[0].block == block &&
-      local.pending[0].group == 1 && local.blocks[block].holder_bits == 0 &&
-      local.blocks[block].queue_refs >= 1 && free_count_of(local, block) == 0;
+  const bool kept = row_is(local, block, 1, shm_pubsub::detail::kPendingFlushing, &before_gen) &&
+                    before_gen == generation && local.pending.size() == 1 &&
+                    local.pending[0].block == block && local.pending[0].group == 1 &&
+                    local.blocks[block].holder_bits == 0 && local.blocks[block].queue_refs >= 1 &&
+                    free_count_of(local, block) == 0;
   std::printf("  recount_aba: refs=%u free=%u before recover\n", local.blocks[block].queue_refs,
               free_count_of(local, block));
   if (!kept) {
-    std::fprintf(stderr,
-                 "  recount_aba: before recover phase mismatch pending=%zu phase=%u gen=%u holders=%llx\n",
-                 local.pending.size(), local.pending.empty() ? 0 : local.pending[0].phase, before_gen,
-                 static_cast<unsigned long long>(local.blocks[block].holder_bits));
+    std::fprintf(
+        stderr,
+        "  recount_aba: before recover phase mismatch pending=%zu phase=%u gen=%u holders=%llx\n",
+        local.pending.size(), local.pending.empty() ? 0 : local.pending[0].phase, before_gen,
+        static_cast<unsigned long long>(local.blocks[block].holder_bits));
     gc.reset();
     return false;
   }
@@ -1871,12 +1873,12 @@ bool pending_recount_vs_resume_aba() {
   const Status recovered = topic.recover(&report);
   Topic::Snapshot after = topic.snapshot();
   uint32_t after_gen = 0;
-  const bool repair_ok =
-      recovered == Status::kOk && report.inconsistencies == 0 &&
-      row_is(after, block, 1, shm_pubsub::detail::kPendingArmed, &after_gen) &&
-      after_gen == generation && after.pending.size() == 1 && after.pending[0].block == block &&
-      after.pending[0].group == 1 && after.blocks[block].holder_bits == 0 &&
-      after.blocks[block].queue_refs == 1 && free_count_of(after, block) == 0;
+  const bool repair_ok = recovered == Status::kOk && report.inconsistencies == 0 &&
+                         row_is(after, block, 1, shm_pubsub::detail::kPendingArmed, &after_gen) &&
+                         after_gen == generation && after.pending.size() == 1 &&
+                         after.pending[0].block == block && after.pending[0].group == 1 &&
+                         after.blocks[block].holder_bits == 0 &&
+                         after.blocks[block].queue_refs == 1 && free_count_of(after, block) == 0;
   std::printf("  recount_aba: recover=%s repaired=%u inconsistencies=%u refs=%u\n",
               shm_pubsub::to_string(recovered), report.states_repaired, report.inconsistencies,
               after.blocks[block].queue_refs);
