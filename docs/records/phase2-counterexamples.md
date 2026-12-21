@@ -90,3 +90,24 @@ owners. Recovery now returns `kBusy` instead of finishing on that stale count.
 **Park adopted an armed row.** Local reclaim armed a Published row while the
 live parker was still about to arm it. The live parker now continues when the
 row is already armed.
+
+## Under-ref round after b30e2db
+
+Production code was not patched.
+
+**Old local arm.** `RecoveryBCUnderref` sets `OldUnderRef = TRUE`. `s1` loans
+the block, publishes Published, and dies before `ParkInc`. `LocalArm` moves
+the row to Armed with `refs = 0` and the holder still set. `UnderRef` fails.
+The safe model leaves that row Published and keeps the holder, so Flush cannot
+take it.
+
+**Taken holder beside a flushing row.** Dropping the holder while the row was
+still Flushing and the cell was empty let `FlushClear` remove the last name.
+A consumer holder is dropped only when the cell is committed or the row is
+Armed.
+
+**Death after the sample.** Recovery sampled a live holder, the holder died,
+and the install wrote `refs = 0`. Local recovery then published a row and full
+recovery armed it. Install now stops if a dead slot is no longer ready, and a
+Published row is armed only when the installed count still matches the named
+owners.

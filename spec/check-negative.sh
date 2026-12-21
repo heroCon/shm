@@ -29,5 +29,6 @@ expect_reject spec/NegRecoveryStuck.cfg spec/NegRecoveryStuck.tla "I6"
 expect_reject spec/RecoveryBCStuck.cfg spec/RecoveryBC.tla "I6"
 expect_reject spec/NegAdmit.cfg spec/NegAdmit.tla "Safe"
 expect_reject spec/NegGhostOwn.cfg spec/NegGhostOwn.tla "Named"
+expect_reject spec/RecoveryBCUnderref.cfg spec/RecoveryBC.tla "UnderRef"
 
 exit "$fail"

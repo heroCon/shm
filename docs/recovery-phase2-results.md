@@ -1,6 +1,6 @@
 # Recovery Phase 2 model results
 
-Convergence after `682af20`. B+C stays.
+Under-ref round after `b30e2db`. B+C stays.
 Production code, tests, and `single_include/shm_pubsub.hpp` are unchanged.
 The pull request stays unmerged. Phase 3 has not started.
 Both chaos I2 failure records stay open.
@@ -22,6 +22,7 @@ block word.
 | `spec/RecoveryBC.cfg` | Safety, including recoverer death and recoverer pause. |
 | `spec/RecoveryBCLive.cfg` | Liveness I6. Recoverer crashes disabled. New operations and new pauses stop while a request is outstanding. |
 | `spec/RecoveryBCStuck.cfg` | Negative control. Recovery completion is forbidden. |
+| `spec/RecoveryBCUnderref.cfg` | Negative control. The previous local arm turns a Published row Armed with no matching ref. |
 | `spec/NegAdmit.tla` | Negative control. The normal path loads `admit` once and does not recheck. |
 | `spec/NegGhostOwn.tla` | Negative control. Local recovery drops a ref from an unconfirmed ghost flag. |
 | `spec/RecoveryFanout.tla` | Two blocks, two groups. The second publish parks one block on both groups. |
@@ -44,22 +45,22 @@ order. The C++11 order is the pseudocode in
 java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 2 -config spec/RecoveryBC.cfg spec/RecoveryBC.tla
 ```
 
-Passed. 81,823,761 states generated, 13,879,028 distinct, depth 93, 4min 27s.
-Invariants: `TypeOK`, `I1`, `I2`, `Named`, `I5`, `I7`, `I7r`, `I8`, `I9`, `I10`.
+Passed. 76,356,007 states generated, 12,622,250 distinct, depth 118, 4min 26s.
+Invariants: `TypeOK`, `I1`, `I2`, `Named`, `UnderRef`, `I5`, `I7`, `I7r`, `I8`, `I9`, `I10`.
 `AllowRecovererCrash = TRUE`. `QuiesceOnRequest = FALSE`.
 
 ```
 java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -workers 2 -config spec/RecoveryBCLive.cfg spec/RecoveryBC.tla
 ```
 
-Passed `I6`. 6,194,980 states generated, 1,475,126 distinct, depth 94, 4min 16s.
+Passed `I6`. 6,370,427 states generated, 1,543,280 distinct, depth 109, 4min 24s.
 `AllowRecovererCrash = FALSE`. `QuiesceOnRequest = TRUE`.
 
 ```
 java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -workers 1 -config spec/RecoveryBCStuck.cfg spec/RecoveryBC.tla
 ```
 
-Failed `I6`. 39,428 states generated, 12,009 distinct, 3s. `ForbidDone = TRUE`,
+Failed `I6`. 39,864 states generated, 12,115 distinct, 3s. `ForbidDone = TRUE`,
 so the recoverer never clears `repair_pending`.
 
 ```
@@ -97,12 +98,54 @@ Each negative control was rejected:
 | `RecoveryBCStuck` | `I6` | rejected |
 | `NegAdmit` | `Safe` | rejected |
 | `NegGhostOwn` | `Named` | rejected |
+| `RecoveryBCUnderref` | `UnderRef` | rejected |
 
 `NegAdmit` is the missing admission recheck. `NegGhostOwn` is a ref drop from
-an unconfirmed ghost flag. `RecoveryFanout` rejecting `NotBothPending` is the
-reachable trace where both groups hold Pending for the same block.
+an unconfirmed ghost flag. `RecoveryBCUnderref` is the previous local arm:
+`s1` loans the block, publishes Published, and dies before the increment.
+`LocalArm` moves the row to Armed with `refs = 0`. TLC rejects `UnderRef`.
+`RecoveryFanout` rejecting `NotBothPending` is the reachable trace where both
+groups hold Pending for the same block.
 
-## What this convergence changed
+## What this under-ref round changed
+
+**Old path blocked.** Local recovery no longer arms a Published row and no
+longer publishes an Armed row. The holder stays. Flush takes only Armed.
+`UnderRef` requires `refs` to cover every committed cell and every Armed or
+Flushing row. The free rule is the block word reaching zero. The negative
+control restores the old arm and TLC rejects `UnderRef` on the main model.
+
+**Crash before the increment.** The row stays Published. The holder stays.
+Full recovery installs the count, arms the row, then drops the dead holder.
+
+**Crash after the increment.** The row is still Published until the live
+parker arms it. Local recovery still cannot prove the increment from the
+activity word, so it leaves Published and the holder. The unit, if present,
+is an overcount or a named Published owner. Full recovery installs the count.
+
+**LocalPark.** A dead consumer loan with no row becomes Published. The holder
+stays. The row is not Armed.
+
+**Flush before full recovery.** An unconfirmed row is Published, so `FlushCas`
+does not take it.
+
+**Last holder.** Local recovery drops a dead holder only when a committed cell
+or an Armed row names the message. A Flushing row is not that proof.
+
+**Refcount zero with a committed cell.** `UnderRef` forbids that state.
+`LocalFree` follows the real rule and frees when the block word is zero, so
+I1 would also fail if a cell still named a freed block.
+
+**Journal.** `journal[s]` names the block. `LocalRearm` rearms only when
+exactly one row for that block is Flushing and no live slot is requeueing it.
+Otherwise it changes no row.
+
+**Success.** `RClear` and `RFinish` read durable state. They do not read `owed`.
+
+**Activity check.** The recoverer samples each activity word and later compares
+the full word. The model records that comparison as `sampledAct` and `changed`.
+
+## What the previous convergence changed
 
 **Admission.** A new operation loads `admit`, publishes activity, rechecks
 `admit`, then mutates, then ends activity. One acquire load is not the
@@ -114,12 +157,13 @@ release still publishes activity.
 own step, then loads the block word, then CASes that word. `RCas` does not
 read activity, liveness, or `admit`.
 
-**Local recovery.** `LocalArm`, `LocalPark`, `LocalDropHolder`, `LocalRearm`,
-and `LocalIdle` read the holder bit, the loan record, the pending row, the
-cell, the activity word, and the requeue journal. They do not read `pc`,
-`spec`, `goal`, `owed`, or `gate`. If a ref increment or decrement cannot be
-confirmed, they do not drop a ref. They leave `repair_pending` set. Full
-recovery recomputes.
+**Local recovery.** `LocalPark`, `LocalDropHolder`, `LocalRearm`, and
+`LocalIdle` read the holder bit, the loan record, the pending row, the cell,
+the activity word, and the requeue journal. They do not read `pc`, `spec`,
+`goal`, `owed`, or `gate`. `LocalArm` is disabled in the safe model. If a ref
+increment or decrement cannot be confirmed, local recovery does not drop a
+ref and does not arm the row. It leaves `repair_pending` set. Full recovery
+recomputes.
 
 **Park order.** Reserve Published, increment the queue ref, arm, clear the
 holder. The architecture doc, the model, and this file use that order.
@@ -145,34 +189,39 @@ and do not start a new one or a new pause. Sustained load may keep
 | `refs` | durable | Queue-ref field of the block word, bits 56–63. |
 | `holder` | durable | Holder bitmap, bits 0–55. |
 | `free`, `payload` | durable | Free-list membership and block payload. |
-| `loanPay`, `loanGroup` | durable | Loan table: copied bytes and the group of a taken message. A publisher loan has no group. |
+| `loanPay` | ghost | I2 copy of the payload the holder read. The loan table does not store payload bytes. Recovery does not read it. |
+| `loanGroup` | durable observation | Slot `group` plus the loan-table cell. A publisher loan has no group. |
 | `cell[g]` | durable | A committed queue cell of that group. |
-| `pending[g]` | durable | Pending row phase and generation. |
-| `journal[s]` | durable | Activity word `kOpRequeue` naming that flush. |
-| `act[s]` | durable | Activity word idle or busy. |
+| `pending[g]` | durable | Pending row phase and generation. The row word also names the block and the group. |
+| `journal[s]` | durable | Activity word `kOpRequeue` and its block field. No group, row index, or generation. |
+| `act[s]` | durable | Activity word idle or busy. The real word also carries the counter, op, and block. |
 | `alive[s]` | durable observation | OFD slot lock. The kernel drops it on death. |
-| `repairPending`, `admit` | durable | `repair_pending` and the admission flag. |
+| `repairPending` | durable | `Region::repair_pending`. |
+| `admit` | durable, design | `uint32_t` in the padding after `repair_pending`, before the free list. Region size stays 16320. |
 | `lock` | durable | Maintenance OFD lock. |
 | `discovered[s]` | derived | A later read that the slot lock is gone. |
 | `paused[s]` | derived | `SIGSTOP`: the lock stays held and the process is not running. |
-| `Reclaimed(s)` | derived | Idle activity, no journal, holder bit clear. |
+| `Ready(s)` | derived | Idle activity, no journal. A dead holder may stay only while it protects a Published row. |
+| `Done(s)` | derived | Ready, and the holder bit is clear. |
 | `DurableOwners` | derived | Committed cells plus non-empty pending rows. |
+| `UnderRef` | invariant | `refs` covers every committed cell and every Armed or Flushing row. |
 | `pc`, `goal`, `genSeen`, `gate` | ghost | Endpoint locals. Invariants may read them. Recovery writes do not. |
 | `spec[g]` | ghost | Whether a live flusher has added the speculative unit. Recovery does not read it. |
 | `owed[g]` | ghost | Delivery obligation for I9. Not a shared-memory field. |
 | `changed[s]` | ghost | Activity differs from the recoverer's sample. The sample itself is recoverer-local. |
-| `rPc`, `sampled`, `sampledHolder`, `computed`, `checked` | ghost | Recoverer locals. |
+| `rPc`, `sampled`, `sampledHolder`, `sampledAct`, `computed`, `checked` | ghost | Recoverer locals. `sampledAct` is the activity word saved at the sample. |
 | `status` | ghost until the call returns | `kOk` / `kBusy`. A dying recoverer does not write it. |
 
-No new shared-memory field is required. Layout 12 stays. The cost of the
-handshake is atomic operations, not space.
+`admit` fits in existing padding. The region size does not change. Layout 12
+can keep its version if phase 3 uses that padding. The handshake cost is
+atomic operations.
 
 ## Verified, assumed, uncovered
 
 Verified in this round, within the models above:
 
-- Safety I1, I2, Named, I5, I7, I7r, I8, I9, and I10 in `RecoveryBC`, including
-  recoverer death and recoverer pause.
+- Safety I1, I2, Named, UnderRef, I5, I7, I7r, I8, I9, and I10 in `RecoveryBC`,
+  including recoverer death and recoverer pause.
 - I6 under the liveness assumptions below.
 - The negative controls listed above are rejected.
 
@@ -180,7 +229,9 @@ Environment assumptions, not proved by the model:
 
 - TLC sequential consistency. The C++11 handshake needs `seq_cst` on the
   admission close, the fence after activity publish, and the admission recheck.
-- The 32-bit activity counter does not wrap during one recovery window.
+- The 32-bit activity counter does not wrap during one recovery window. The
+  model compares the sampled activity state and records a later change. It
+  does not enumerate the 32-bit counter. The C++ check compares the full word.
 - The 20-bit pending generation does not wrap during one stale operation.
 - After a liveness request, live slots finish the operation they already
   started, do not start a new one, and do not start a new pause. A paused
@@ -205,7 +256,7 @@ Still uncovered:
 | --- | --- | --- |
 | I1 | Holds in `RecoveryBC` and `RecoveryFanoutSafe`. | Free-list ABA, more than two blocks. |
 | I2 | Holds in `RecoveryBC`. `NegReallocLoan` shows the invariant catches a free, a rewrite, and a live loan together. | Both open chaos P1 records. |
-| I3 | Holds as `Named` once live slots are idle, dead slots are reclaimed, recovery is idle, and `repair_pending` is clear. | More than one block. |
+| I3 | Holds as `Named` once live slots are idle, dead slots are reclaimed, recovery is idle, and `repair_pending` is clear. `UnderRef` holds on every reachable state: a flushable owner has its queue unit. | More than one block. |
 | I4 | A live owner drops only its own unit. Local recovery does not drop an unconfirmed unit. | Not a separate action invariant. |
 | I5 | Holds. A dead holder keeps the block off the free list. | Two recoverers scanning at once. |
 | I6 | Holds under the liveness assumptions above. `RecoveryBCStuck` and `NegRecoveryStuck` are rejected. | Sustained load. |

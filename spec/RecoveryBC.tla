@@ -10,9 +10,15 @@
 \* check invariants. They do not authorize a recovery write.
 \* TLC checks this module under sequential consistency. That is not a C++11
 \* weak-memory proof. The C++11 order is in docs/recovery-architecture-review.md.
+\*
+\* An unconfirmed park stays Published and keeps the original holder. Local
+\* recovery does not arm that row and does not publish an Armed row with no
+\* matching ref. repair_pending is not protection. OldUnderRef restores the
+\* previous local arm, so the negative control can expose that gap.
+\* The activity journal names the block only. It does not name a group.
 EXTENDS Integers, FiniteSets, TLC
 
-CONSTANTS AllowRecovererCrash, QuiesceOnRequest, ForbidDone
+CONSTANTS AllowRecovererCrash, QuiesceOnRequest, ForbidDone, OldUnderRef
 
 Slots == {"s1", "s2"}
 Groups == {"g1", "g2"}
@@ -28,12 +34,12 @@ VARIABLES
   discovered, paused,
   \* Ghost: endpoint and recoverer locals, plus the delivery obligation.
   pc, goal, genSeen, gate, spec, owed, changed,
-  rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked
+  rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked
 
 vars == <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
           journal, act, alive, repairPending, status, admit, lock, discovered, paused,
           pc, goal, genSeen, gate, spec, owed, changed,
-          rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+          rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 Running(s) == alive[s] /\ ~paused[s]
 RRunning == rAlive /\ ~rPaused
@@ -44,18 +50,53 @@ DurableOwners ==
   Cardinality({g \in Groups : cell[g] = "commit"})
   + Cardinality({g \in Groups : pending[g].phase /= "empty"})
 
-Orphan == ~free /\ refs = 0 /\ holder = {} /\ DurableOwners = 0
+\* The block word is holder bits plus queue refs. The real release pushes the
+\* block when that whole word reaches zero. A committed cell does not keep it
+\* allocated.
+Orphan == ~free /\ refs = 0 /\ holder = {}
 
-\* Reclaimed is read from shared state. It does not read pc, spec, or goal.
-Reclaimed(s) ==
+\* A dead holder may stay only while it is the protection for a Published row
+\* whose ref increment was not confirmed. That row cannot be flushed.
+ParkHold(s) ==
+  /\ ~alive[s]
+  /\ s \in holder
+  /\ \/ /\ loanGroup[s] /= "none"
+        /\ pending[loanGroup[s]].phase = "pub"
+     \/ /\ loanGroup[s] = "none"
+        /\ \E g \in Groups : pending[g].phase = "pub"
+
+\* Ready is read from shared state. It does not read pc, spec, goal, or owed.
+Ready(s) ==
   /\ act[s] = "idle"
   /\ journal[s] = "none"
-  /\ s \notin holder
+  /\ s \notin holder \/ ParkHold(s)
+  /\ ~alive[s] => discovered[s]
+
+Done(s) == Ready(s) /\ s \notin holder
+
+Flushable(g) ==
+  \/ cell[g] = "commit"
+  \/ pending[g].phase \in {"armed", "flush"}
+
+\* A holder still names this group's message, so the block word is not zero
+\* and the unconfirmed park has not entered delivery.
+HeldMsg(g) ==
+  \E s \in holder :
+    \/ loanGroup[s] = g
+    \/ /\ loanGroup[s] = "none"
+       /\ pending[g].phase = "pub"
+
+UnheldFlushable ==
+  Cardinality({g \in Groups : Flushable(g) /\ ~HeldMsg(g)})
+
+Flushing == {g \in Groups : pending[g].phase = "flush"}
+
+LiveJournal == \E s \in Slots : alive[s] /\ journal[s] = "blk"
 
 Outstanding ==
   \/ repairPending
   \/ Orphan
-  \/ \E s \in Slots : ~alive[s] /\ (~discovered[s] \/ ~Reclaimed(s))
+  \/ \E s \in Slots : ~alive[s] /\ (~discovered[s] \/ ~Done(s))
   \/ ~admit
 
 Quiesced == QuiesceOnRequest /\ Outstanding
@@ -97,6 +138,7 @@ Init ==
   /\ rPc = "idle"
   /\ sampled = 0
   /\ sampledHolder = {}
+  /\ sampledAct = [s \in Slots |-> "idle"]
   /\ computed = 0
   /\ checked = [s \in Slots |-> FALSE]
 
@@ -109,7 +151,7 @@ TypeOK ==
   /\ loanGroup \in [Slots -> Groups \cup {"none"}]
   /\ cell \in [Groups -> {"none", "commit"}]
   /\ pending \in [Groups -> [phase: {"empty", "pub", "armed", "flush"}, gen: 0..MaxGen]]
-  /\ journal \in [Slots -> Groups \cup {"none"}]
+  /\ journal \in [Slots -> {"none", "blk"}]
   /\ act \in [Slots -> {"idle", "busy"}]
   /\ alive \in [Slots -> BOOLEAN]
   /\ repairPending \in BOOLEAN
@@ -132,6 +174,7 @@ TypeOK ==
               "closed", "checked", "worded", "cased", "pushed"}
   /\ sampled \in 0..6
   /\ sampledHolder \subseteq Slots
+  /\ sampledAct \in [Slots -> {"idle", "busy"}]
   /\ computed \in 0..6
   /\ checked \in [Slots -> BOOLEAN]
 
@@ -146,10 +189,16 @@ I2 == \A s \in holder : /\ loanPay[s] = payload
 
 Named ==
   /\ \A s \in Slots : alive[s] => IdleAct(s)
-  /\ \A s \in Slots : ~alive[s] => discovered[s] /\ Reclaimed(s)
+  /\ \A s \in Slots : ~alive[s] => discovered[s] /\ Done(s)
   /\ rPc = "idle"
   /\ ~repairPending
   => refs = DurableOwners
+
+\* A committed cell or an armed or flushing row can enter Take or Flush.
+\* Each such owner needs its queue unit. A holder bit does not replace that
+\* unit: Flush can run while the holder is still set. repair_pending is not
+\* protection. A Published row cannot be flushed.
+UnderRef == refs >= Cardinality({g \in Groups : Flushable(g)})
 
 I9 ==
   \A g \in Groups :
@@ -198,7 +247,7 @@ AdmitPeek(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 ActReg(s) ==
   /\ Running(s) /\ gate[s] = "saw"
@@ -208,7 +257,7 @@ ActReg(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, spec, owed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 AdmitConfirm(s) ==
   /\ Running(s) /\ gate[s] = "reg"
@@ -217,7 +266,7 @@ AdmitConfirm(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* Recheck saw admission closed. End activity and do not mutate.
 AdmitAbort(s) ==
@@ -229,7 +278,7 @@ AdmitAbort(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, spec, owed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 ActEnd(s) ==
   /\ Running(s)
@@ -243,7 +292,7 @@ ActEnd(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, spec, owed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 Loan(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "idle" /\ free
@@ -255,7 +304,7 @@ Loan(s) ==
   /\ loanGroup' = [loanGroup EXCEPT ![s] = "none"]
   /\ UNCHANGED <<refs, payload, cell, pending, journal, act, alive, repairPending, status,
                  admit, lock, discovered, paused, goal, genSeen, gate, spec, owed,
-                 changed, rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* Park order, shared with the architecture doc and the Phase 2 results:
 \* reserve Published, increment the queue ref, arm, clear the holder.
@@ -270,7 +319,7 @@ ParkStart(s, g) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, genSeen,
                  gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 ParkInc(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "pInc" /\ refs < 6
@@ -280,7 +329,7 @@ ParkInc(s) ==
   /\ UNCHANGED <<holder, free, payload, loanPay, loanGroup, cell, pending, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, goal,
                  genSeen, gate, spec, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 ParkArm(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "pArm"
@@ -294,7 +343,7 @@ ParkArm(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 ParkClear(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "pClear" /\ s \in holder
@@ -305,7 +354,7 @@ ParkClear(s) ==
   /\ goal' = [goal EXCEPT ![s] = "none"]
   /\ UNCHANGED <<refs, free, payload, cell, pending, journal, act, alive,
                  repairPending, status, admit, lock, discovered, paused, genSeen, gate, spec,
-                 owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
+                 owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct,
                  computed, checked>>
 
 FlushCas(s, g) ==
@@ -313,14 +362,14 @@ FlushCas(s, g) ==
   /\ ~Quiesced
   /\ pending[g].phase = "armed"
   /\ journal[s] = "none"
-  /\ journal' = [journal EXCEPT ![s] = g]
+  /\ journal' = [journal EXCEPT ![s] = "blk"]
   /\ pending' = [pending EXCEPT ![g].phase = "flush"]
   /\ pc' = [pc EXCEPT ![s] = "fInc"]
   /\ goal' = [goal EXCEPT ![s] = g]
   /\ genSeen' = [genSeen EXCEPT ![s] = pending[g].gen]
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, act, alive,
                  repairPending, status, admit, lock, discovered, paused, gate, spec, owed,
-                 changed, rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 FlushInc(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "fInc" /\ refs < 6
@@ -330,7 +379,7 @@ FlushInc(s) ==
   /\ UNCHANGED <<holder, free, payload, loanPay, loanGroup, cell, pending, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, goal,
                  genSeen, gate, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 FlushEnq(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "fEnq"
@@ -344,7 +393,7 @@ FlushEnq(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, pending, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, goal,
                  genSeen, gate, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 FlushFail(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "fEnq"
@@ -352,7 +401,7 @@ FlushFail(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  goal, genSeen, gate, spec, owed, changed, rAlive, rPaused, rPc,
-                 sampled, sampledHolder, computed, checked>>
+                 sampled, sampledHolder, sampledAct, computed, checked>>
 
 FlushDrop(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "fDrop"
@@ -364,7 +413,7 @@ FlushDrop(s) ==
   /\ UNCHANGED <<holder, free, payload, loanPay, loanGroup, cell, pending, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, goal,
                  genSeen, gate, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 FlushRearm(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "fRearm"
@@ -380,7 +429,7 @@ FlushRearm(s) ==
   /\ genSeen' = [genSeen EXCEPT ![s] = 0]
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, act, alive,
                  repairPending, status, admit, lock, discovered, paused, gate, spec, owed,
-                 changed, rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 FlushClear(s) ==
   /\ Running(s) /\ gate[s] = "go" /\ pc[s] = "fClear"
@@ -392,7 +441,7 @@ FlushClear(s) ==
   /\ pc' = [pc EXCEPT ![s] = "fDropOwn"]
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, act, alive,
                  repairPending, status, admit, lock, discovered, paused, goal, genSeen, gate,
-                 spec, owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
+                 spec, owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct,
                  computed, checked>>
 
 FlushDropOwn(s) ==
@@ -403,7 +452,7 @@ FlushDropOwn(s) ==
   /\ genSeen' = [genSeen EXCEPT ![s] = 0]
   /\ UNCHANGED <<holder, free, payload, loanPay, loanGroup, cell, pending, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, gate,
-                 spec, owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
+                 spec, owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct,
                  computed, checked>>
 
 Take(s, g) ==
@@ -419,7 +468,7 @@ Take(s, g) ==
   /\ pc' = [pc EXCEPT ![s] = "held"]
   /\ UNCHANGED <<free, payload, pending, journal, act, alive, repairPending, status, admit,
                  lock, discovered, paused, goal, genSeen, gate, spec, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* A held loan is already owned. Release does not need admit to be open.
 \* It still publishes activity, so a recoverer that has closed admission sees
@@ -433,7 +482,7 @@ RelReg(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, spec, owed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 Release(s) ==
   /\ Running(s) /\ gate[s] = "rel" /\ pc[s] = "held" /\ s \in holder
@@ -444,7 +493,7 @@ Release(s) ==
   /\ pc' = [pc EXCEPT ![s] = "idle"]
   /\ UNCHANGED <<refs, free, payload, cell, pending, journal, act, alive,
                  repairPending, status, admit, lock, discovered, paused, goal, genSeen, gate,
-                 spec, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
+                 spec, changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct,
                  computed, checked>>
 
 Pause(s) ==
@@ -454,7 +503,7 @@ Pause(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered,
                  pc, goal, genSeen, gate, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 Resume(s) ==
   /\ alive[s] /\ paused[s]
@@ -462,7 +511,7 @@ Resume(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered,
                  pc, goal, genSeen, gate, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* Death drops the slot lock. Locals die with the process. The activity word,
 \* the journal, the holder bit, and the loan record stay in shared memory.
@@ -474,7 +523,7 @@ Crash(s) ==
   /\ gate' = [gate EXCEPT ![s] = "none"]
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, repairPending, status, admit, lock, pc, goal, genSeen, spec,
-                 owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
+                 owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct,
                  computed, checked>>
 
 Discover(s) ==
@@ -483,17 +532,17 @@ Discover(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, paused,
                  pc, goal, genSeen, gate, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 SetPending(s) ==
   /\ ~alive[s] /\ discovered[s] /\ ~repairPending
-  /\ ~Reclaimed(s)
+  /\ ~Done(s)
   /\ repairPending' = TRUE
   /\ status' = "none"
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* --------------------------------------------------------------------------
 \* Local recovery. Every guard below is durable shared state: the dropped
@@ -502,9 +551,11 @@ SetPending(s) ==
 \* are not read.
 \* --------------------------------------------------------------------------
 
-\* A published row is already visible. Arm it. Do not add or drop a ref:
-\* the increment may or may not have happened.
+\* OldUnderRef restores the rejected rule: arm a Published row without a
+\* confirmed ref. The safe rule leaves the row Published. Full recovery arms
+\* it only after the installed count includes that row.
 LocalArm(s) ==
+  /\ OldUnderRef
   /\ ~alive[s] /\ discovered[s] /\ repairPending
   /\ s \in holder
   /\ \E g \in Groups :
@@ -514,10 +565,11 @@ LocalArm(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* The loan record names the group, the row is empty, and the cell is empty.
-\* Publish an armed row so the message stays named. Do not add a ref.
+\* The safe rule publishes Published and keeps the holder. It does not add a
+\* ref, and Flush cannot take Published. OldUnderRef publishes Armed instead.
 LocalPark(s) ==
   /\ ~alive[s] /\ discovered[s] /\ repairPending
   /\ s \in holder
@@ -525,16 +577,17 @@ LocalPark(s) ==
   /\ LET g == loanGroup[s] IN
        /\ pending[g].phase = "empty"
        /\ cell[g] = "none"
-       /\ pending' = [pending EXCEPT ![g] = [phase |-> "armed", gen |-> 1]]
+       /\ pending' = [pending EXCEPT ![g] = [phase |-> IF OldUnderRef THEN "armed" ELSE "pub",
+                                            gen |-> 1]]
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed,
-                 rAlive, rPaused, rPc, sampled, sampledHolder, computed, checked>>
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
-\* Drop the dead holder only when the message is already named by a cell or
-\* a non-empty pending row, or when this is a publisher loan and no row or
-\* cell names the block. The holder bit itself is the ownership proof.
-\* A consumer loan whose group is not yet named stays held.
+\* Drop the dead holder only when a committed cell or an armed or flushing
+\* row already names the message. A Published row is not that proof: the
+\* increment may be missing, so the holder stays. OldUnderRef drops the
+\* holder as soon as the row is Armed.
 LocalDropHolder(s) ==
   /\ ~alive[s] /\ discovered[s] /\ repairPending
   /\ s \in holder
@@ -543,37 +596,41 @@ LocalDropHolder(s) ==
             \/ pending[loanGroup[s]].phase = "armed"
        ELSE \/ \E g \in Groups : pending[g].phase \in {"armed", "flush"}
                                \/ cell[g] = "commit"
-            \/ \A g \in Groups : pending[g].phase = "empty" /\ cell[g] = "none"
+            \/ /\ \A g \in Groups : pending[g].phase = "empty" /\ cell[g] = "none"
+               /\ ~OldUnderRef
+            \/ /\ OldUnderRef
+               /\ \A g \in Groups : pending[g].phase = "empty" /\ cell[g] = "none"
   /\ holder' = holder \ {s}
   /\ loanPay' = [loanPay EXCEPT ![s] = 0]
   /\ loanGroup' = [loanGroup EXCEPT ![s] = "none"]
   /\ UNCHANGED <<refs, free, payload, cell, pending, journal, act, alive,
                  repairPending, status, admit, lock, discovered, paused, pc, goal, genSeen,
                  gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
-\* The journal names a flush. Rearm that row if it is still flushing.
-\* Do not drop a speculative ref. The add may not have happened.
+\* The journal names the block, not the group. Rearm only when exactly one
+\* row for that block is flushing and no live slot is inside a requeue.
+\* Otherwise leave every row unchanged. Do not drop a ref.
 LocalRearm(s) ==
   /\ ~alive[s] /\ discovered[s] /\ repairPending
-  /\ journal[s] /= "none"
-  /\ LET g == journal[s] IN
-       /\ pending[g].phase = "flush" =>
-            pending' = [pending EXCEPT ![g].phase = "armed"]
-       /\ pending[g].phase /= "flush" => UNCHANGED pending
+  /\ journal[s] = "blk"
+  /\ LET unique == Cardinality(Flushing) = 1 /\ ~LiveJournal IN
+       /\ unique =>
+            pending' = [g \in Groups |->
+                          IF pending[g].phase = "flush"
+                          THEN [phase |-> "armed", gen |-> pending[g].gen]
+                          ELSE pending[g]]
+       /\ ~unique => UNCHANGED pending
   /\ journal' = [journal EXCEPT ![s] = "none"]
-  /\ spec' = [g \in Groups |-> IF journal[s] = g THEN FALSE ELSE spec[g]]
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, act, alive,
                  repairPending, status, admit, lock, discovered, paused, pc, goal, genSeen,
-                 gate, owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
-                 computed, checked>>
+                 gate, spec, owed, changed, rAlive, rPaused, rPc, sampled, sampledHolder,
+                 sampledAct, computed, checked>>
 
-\* The dead slot has no holder and no journal. Clear the leftover activity
-\* word. Do not drop a ref. A clear that may have happened without a drop is
-\* an extra unit, folded later by full recovery.
+\* Clear the leftover activity word. The holder may stay while it protects a
+\* Published row. Do not drop a ref.
 LocalIdle(s) ==
   /\ ~alive[s] /\ discovered[s] /\ repairPending
-  /\ s \notin holder
   /\ journal[s] = "none"
   /\ act[s] = "busy"
   /\ act' = [act EXCEPT ![s] = "idle"]
@@ -583,8 +640,9 @@ LocalIdle(s) ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, alive, repairPending, status, admit, lock, discovered, paused,
                  gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
+\* Real free rule: the block word reached zero. DurableOwners is not read.
 LocalFree ==
   /\ Orphan
   /\ free' = TRUE
@@ -592,7 +650,7 @@ LocalFree ==
   /\ UNCHANGED <<refs, holder, loanPay, loanGroup, cell, pending, journal, act,
                  alive, repairPending, status, admit, lock, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 \* --------------------------------------------------------------------------
 \* Full recovery. The flag is stored before admission closes and before any
@@ -607,7 +665,7 @@ RLock ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, admit, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPaused,
-                 sampled, sampledHolder, computed, checked>>
+                 sampled, sampledHolder, sampledAct, computed, checked>>
 
 \* Persist repair_pending before the dangerous window. A later crash cannot
 \* be relied on to write this flag.
@@ -618,12 +676,12 @@ RMark ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, status, admit, lock, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 RBusy ==
   /\ RRunning /\ rPc \in {"marked", "closed", "checked", "worded"}
   /\ \/ \E s \in Slots : alive[s] /\ ~IdleAct(s)
-     \/ \E s \in Slots : ~alive[s] /\ (~discovered[s] \/ ~Reclaimed(s))
+     \/ \E s \in Slots : ~alive[s] /\ ~Ready(s)
   /\ admit' = TRUE
   /\ lock' = FALSE
   /\ rPc' = "idle"
@@ -633,14 +691,15 @@ RBusy ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed>>
+                 sampledHolder, sampledAct, computed>>
 
 RSample ==
   /\ RRunning /\ rPc = "marked"
   /\ \A s \in Slots : alive[s] => IdleAct(s)
-  /\ \A s \in Slots : ~alive[s] => discovered[s] /\ Reclaimed(s)
+  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ sampled' = refs
   /\ sampledHolder' = holder
+  /\ sampledAct' = act
   /\ changed' = [s \in Slots |-> FALSE]
   /\ rPc' = "sampled"
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
@@ -655,18 +714,19 @@ RScan ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPaused,
-                 sampled, sampledHolder, checked>>
+                 sampled, sampledHolder, sampledAct, checked>>
 
 RRecheck ==
   /\ RRunning /\ rPc = "scanned"
   /\ \A s \in Slots : ~changed[s]
+  /\ \A s \in Slots : act[s] = sampledAct[s]
   /\ \A s \in Slots : alive[s] => IdleAct(s)
-  /\ \A s \in Slots : ~alive[s] => discovered[s] /\ Reclaimed(s)
+  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ rPc' = "rechecked"
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPaused,
-                 sampled, sampledHolder, computed, checked>>
+                 sampled, sampledHolder, sampledAct, computed, checked>>
 
 RClose ==
   /\ RRunning /\ rPc = "rechecked"
@@ -676,29 +736,37 @@ RClose ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPaused,
-                 sampled, sampledHolder, computed>>
+                 sampled, sampledHolder, sampledAct, computed>>
 
 \* One activity word per step. This is not a multi-word atomic read.
 RCheck(s) ==
   /\ RRunning /\ rPc \in {"closed", "checked"}
   /\ ~checked[s]
-  /\ IdleAct(s) \/ ~alive[s]
+  /\ act[s] = sampledAct[s]
   /\ alive[s] => IdleAct(s)
-  /\ ~alive[s] => discovered[s] /\ Reclaimed(s)
+  /\ ~alive[s] => Ready(s)
   /\ ~changed[s]
   /\ checked' = [checked EXCEPT ![s] = TRUE]
   /\ rPc' = IF \A t \in Slots : t = s \/ checked[t] THEN "checked" ELSE rPc
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPaused,
-                 sampled, sampledHolder, computed>>
+                 sampled, sampledHolder, sampledAct, computed>>
 
 RAbort ==
   /\ RRunning /\ rPc \in {"sampled", "scanned", "rechecked", "closed", "checked",
                           "worded", "cased", "pushed"}
   /\ \/ \E s \in Slots : changed[s]
      \/ \E s \in Slots : alive[s] /\ ~IdleAct(s)
-     \/ \E s \in Slots : ~alive[s] /\ (~discovered[s] \/ ~Reclaimed(s))
+     \/ /\ rPc /= "pushed"
+        /\ \E s \in Slots : ~alive[s] /\ ~Ready(s)
+     \/ /\ rPc = "pushed"
+        /\ \E s \in Slots : ~alive[s] /\ (~discovered[s] \/ act[s] /= "idle"
+                                         \/ journal[s] /= "none")
+     \/ /\ rPc \in {"checked", "worded", "cased"}
+        /\ \E s \in Slots : ~alive[s] /\ ~Ready(s)
+     \/ \E s \in Slots : act[s] /= sampledAct[s] /\ rPc \in {"sampled", "scanned", "rechecked",
+                                                            "closed", "checked", "worded"}
      \/ /\ rPc \in {"cased", "pushed"}
         /\ refs /= DurableOwners
   /\ admit' = TRUE
@@ -710,20 +778,21 @@ RAbort ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed>>
+                 sampledHolder, sampledAct, computed>>
 
 \* Load the block word. Holder bits and queue refs are one word. Activity is
 \* not read here.
 RWord ==
   /\ RRunning /\ rPc = "checked"
   /\ \A s \in Slots : checked[s]
+  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ refs = sampled
   /\ holder = sampledHolder
   /\ rPc' = "worded"
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPaused,
-                 sampled, sampledHolder, computed, checked>>
+                 sampled, sampledHolder, sampledAct, computed, checked>>
 
 RRefuse ==
   /\ RRunning /\ rPc \in {"checked", "worded"}
@@ -738,12 +807,13 @@ RRefuse ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed>>
+                 sampledHolder, sampledAct, computed>>
 
 \* CAS of the sampled block word only. No activity load, no liveness load,
 \* no admit load. A concurrent holder change fails this compare.
 RCas ==
   /\ RRunning /\ rPc = "worded"
+  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ refs = sampled
   /\ holder = sampledHolder
   /\ refs' = computed
@@ -751,30 +821,76 @@ RCas ==
   /\ UNCHANGED <<holder, free, payload, loanPay, loanGroup, cell, pending, journal,
                  act, alive, repairPending, status, admit, lock, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
-NamedOwed ==
-  \A g \in Groups : owed[g] = 0 \/ NamedMsg(g) \/ \E s \in Slots : s \in holder
-
+\* Success reads durable state only. owed is a ghost invariant. It does not
+\* authorize RClear or RFinish.
 Settled ==
   /\ refs = DurableOwners
   /\ ~Orphan
-  /\ NamedOwed
+  /\ \A g \in Groups : pending[g].phase \notin {"pub", "flush"}
   /\ \A s \in Slots : alive[s] => IdleAct(s)
-  /\ \A s \in Slots : ~alive[s] => discovered[s] /\ Reclaimed(s)
+  /\ \A s \in Slots : ~alive[s] => discovered[s] /\ Done(s)
 
 \* Full recovery reclaims an orphan itself. It does not wait for LocalFree.
+\* The push follows the block word reaching zero.
 RPush ==
   /\ RRunning /\ rPc = "cased"
+  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ refs = DurableOwners
-  /\ LET empty == refs = 0 /\ holder = {} /\ DurableOwners = 0 IN
+  /\ LET empty == refs = 0 /\ holder = {} IN
        /\ free' = IF empty THEN TRUE ELSE free
        /\ payload' = IF empty /\ ~free /\ payload < 2 THEN payload + 1 ELSE payload
   /\ rPc' = "pushed"
   /\ UNCHANGED <<refs, holder, loanPay, loanGroup, cell, pending, journal, act,
                  alive, repairPending, status, admit, lock, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
+
+\* The installed count already includes a Published row. Arm it, then the
+\* dead holder can be dropped. Admission stays closed, so Flush cannot run.
+RArmPub(g) ==
+  /\ RRunning /\ rPc = "pushed"
+  /\ refs = DurableOwners
+  /\ pending[g].phase = "pub"
+  /\ pending' = [pending EXCEPT ![g].phase = "armed"]
+  /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, journal,
+                 act, alive, repairPending, status, admit, lock, discovered, paused,
+                 pc, goal, genSeen, gate, spec, owed, changed,
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
+
+\* A flushing row left by a dead executor returns to Armed. The speculative
+\* ref is not dropped here. The installed count already matches the named rows.
+RRearmFlush(g) ==
+  /\ RRunning /\ rPc = "pushed"
+  /\ refs = DurableOwners
+  /\ pending[g].phase = "flush"
+  /\ ~LiveJournal
+  /\ pending' = [pending EXCEPT ![g].phase = "armed"]
+  /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, journal,
+                 act, alive, repairPending, status, admit, lock, discovered, paused,
+                 pc, goal, genSeen, gate, spec, owed, changed,
+                 rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
+
+\* Drop a dead holder only after a committed cell or an armed row names the
+\* message. A Published row is armed first.
+RDropPark(s) ==
+  /\ RRunning /\ rPc = "pushed"
+  /\ refs = DurableOwners
+  /\ ~alive[s] /\ discovered[s] /\ s \in holder
+  /\ IF loanGroup[s] /= "none"
+       THEN \/ cell[loanGroup[s]] = "commit"
+            \/ pending[loanGroup[s]].phase = "armed"
+       ELSE \/ \E g \in Groups : pending[g].phase = "armed"
+                               \/ cell[g] = "commit"
+            \/ \A g \in Groups : pending[g].phase = "empty" /\ cell[g] = "none"
+  /\ holder' = holder \ {s}
+  /\ loanPay' = [loanPay EXCEPT ![s] = 0]
+  /\ loanGroup' = [loanGroup EXCEPT ![s] = "none"]
+  /\ UNCHANGED <<refs, free, payload, cell, pending, journal, act, alive,
+                 repairPending, status, admit, lock, discovered, paused, pc, goal, genSeen,
+                 gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
+                 sampledHolder, sampledAct, computed, checked>>
 
 RClear ==
   /\ RRunning /\ rPc = "pushed"
@@ -784,7 +900,7 @@ RClear ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, status, admit, lock, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 RFinish ==
   /\ RRunning /\ rPc = "pushed"
@@ -798,7 +914,7 @@ RFinish ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
-                 sampledHolder, computed>>
+                 sampledHolder, sampledAct, computed>>
 
 \* SIGSTOP of the recoverer. The OFD lock stays held. Admission stays as it is.
 RPause ==
@@ -808,7 +924,7 @@ RPause ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 RResume ==
   /\ rAlive /\ rPaused
@@ -816,7 +932,7 @@ RResume ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rAlive, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 \* SIGKILL. The kernel drops the maintenance lock. The dying recoverer does
 \* not write repair_pending, admit, or a status. If admission was closed, it
@@ -832,7 +948,7 @@ RCrash ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, sampled,
-                 sampledHolder, computed>>
+                 sampledHolder, sampledAct, computed>>
 
 RRestart ==
   /\ ~rAlive
@@ -840,7 +956,7 @@ RRestart ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, repairPending, status, admit, lock, discovered, paused,
                  pc, goal, genSeen, gate, spec, owed, changed, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 \* After takeover, a closed admission flag is itself the anomaly. The next
 \* recoverer stores repair_pending if the dead recoverer had already marked
@@ -851,7 +967,7 @@ RSeeClosed ==
   /\ UNCHANGED <<refs, holder, free, payload, loanPay, loanGroup, cell, pending,
                  journal, act, alive, status, admit, lock, discovered, paused, pc, goal,
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, rPc, sampled,
-                 sampledHolder, computed, checked>>
+                 sampledHolder, sampledAct, computed, checked>>
 
 Next ==
   \/ \E s \in Slots :
@@ -867,6 +983,8 @@ Next ==
   \/ LocalFree
   \/ RLock \/ RMark \/ RSample \/ RBusy \/ RScan \/ RRecheck \/ RClose \/ RAbort
   \/ RWord \/ RCas \/ RRefuse \/ RPush \/ RClear \/ RFinish
+  \/ \E g \in Groups : RArmPub(g) \/ RRearmFlush(g)
+  \/ \E s \in Slots : RDropPark(s)
   \/ RPause \/ RResume \/ RCrash \/ RRestart \/ RSeeClosed
 
 I6 == [](Outstanding => <> ~Outstanding)
@@ -906,6 +1024,8 @@ FairSpec ==
   /\ WF_vars(RWord)
   /\ WF_vars(RCas)
   /\ WF_vars(RPush)
+  /\ \A g \in Groups : WF_vars(RArmPub(g)) /\ WF_vars(RRearmFlush(g))
+  /\ \A s \in Slots : WF_vars(RDropPark(s))
   /\ WF_vars(RClear)
   /\ WF_vars(RFinish)
   /\ WF_vars(RAbort)

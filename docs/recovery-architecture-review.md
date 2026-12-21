@@ -6,6 +6,9 @@ The pull request stays unmerged. Phase 2 modeled the confirmed B+C design.
 The follow-up after `b3c4ff0` split the install, the pending clear, and the
 death steps. The convergence after `682af20` splits admission into C++11
 steps and stops local recovery from authorizing a write with ghost state.
+The under-ref round after `b30e2db` keeps an unconfirmed park Published and
+held. Local recovery does not arm that row, and it does not publish an Armed
+row with no matching ref. `repair_pending` is not that protection.
 The model results are in `docs/recovery-phase2-results.md`.
 Production code is unchanged.
 
@@ -402,12 +405,20 @@ list.
 **Park.** One order, used by this document, the model, and the Phase 2 results:
 reserve the row as Published, increment the queue ref, arm the row, then clear
 the holder. The Published CAS is the unique claim. A crash after the reserve and
-before the increment leaves a Published row whose unit may be missing. Local
-reclaim arms that row and does not add or drop a ref. A crash after the increment
-leaves the unit in the word. The holder bit is cleared only after the row is
-armed. `account_block` is not called. If local reclaim cannot tell whether the
-increment happened, it keeps the resource and leaves `repair_pending` set. Full
-recovery installs the count from the named owners.
+before the increment leaves a Published row whose unit may be missing. A crash
+after the increment leaves the unit in the word, and the row is still Published
+until the parker arms it. Local reclaim cannot tell those two crashes apart
+from the activity word. It leaves the row Published and leaves the original
+holder set. It does not arm the row, and it does not drop the holder. Flush
+takes only an Armed row, so that Published row cannot enter normal delivery.
+The holder bit keeps the block word non-zero, so a release or a free-list push
+cannot return the block while the unit is unconfirmed. `repair_pending` only
+records that a repair is needed. It does not replace the holder or the ref.
+`account_block` is not called. Full recovery, after the idle window, installs
+the count from the named owners, including the Published row. Only then does
+it arm that row and drop the dead holder. The holder does not block that
+takeover: full recovery is allowed to sample while the dead holder still
+protects the Published row.
 
 **Flush.** The executor publishes `kOpRequeue` before the CAS from armed to
 flushing, and before the speculative add. Success leaves the speculative unit with
@@ -550,9 +561,16 @@ Already-held loan, while admission is closed:
 // Release of a loan this slot already holds is not a new admission.
 // It still publishes activity so recovery sees the slot busy.
 begin_activity(slot, kOpRelease, block);
-drop_holder_bit(slot);
+drop_holder_bit(slot);          // holder bits are in the block word
+if (block_word == 0) push_free(block);
 end_activity(slot);
 ```
+
+The release starts by publishing activity. The holder drop, and the free-list
+push if that drop makes the block word zero, happen while the activity word is
+busy. A recoverer that has already closed admission either sees that busy word
+and returns `kBusy`, or loads a block word that no longer matches the sample.
+The CAS then fails. The recoverer does not install across the release.
 
 Full recovery:
 
@@ -560,8 +578,11 @@ Full recovery:
 repair_pending.store(1, std::memory_order_release);   // before the dangerous window
 admit.store(0, std::memory_order_seq_cst);            // close admission
 std::atomic_thread_fence(std::memory_order_seq_cst);
-for (slot : slots)                                    // one activity word at a time
+for (slot : slots) {                                  // one activity word at a time
+  uint64_t now = activity[slot].load(std::memory_order_seq_cst);
+  if (now != sampled_activity[slot]) { reopen_and_busy(); }  // counter, op, and block
   if (!idle_or_reclaimed(slot)) { reopen_and_busy(); }
+}
 word = block.load(std::memory_order_acquire);         // one block word
 if (word != sampled_word) { reopen_and_busy(); }
 block.compare_exchange(sampled_word, installed_word); // CAS of that word only
@@ -610,17 +631,25 @@ Full recovery synchronizes with the normal path by the idle window:
 6. Recheck activity. A change means a normal operation started or finished
    during the scan. Return `kBusy`. Do not rewrite.
 7. Close admission with the `seq_cst` store above.
-8. Read each activity word separately. A busy live slot, or a dead slot that
-   is not reclaimed, returns `kBusy` and reopens admission.
-9. Load the block word. A mismatch with the sample returns `kBusy`.
+8. Read each activity word separately and compare the full word, counter, op,
+   and block, with the sample. A mismatch, a busy live slot, or a dead slot
+   that is not ready, returns `kBusy` and reopens admission. A dead holder may
+   stay only while it protects a Published row.
+9. Load the block word. A mismatch with the sample returns `kBusy`. A death
+   after the sample also returns `kBusy`. The install does not continue.
 10. CAS that one block word to the scanned count. The CAS does not reload
     activity.
-11. Update the free list from the installed count. Full recovery itself
-    returns an orphan block to the free list. It does not wait for a later
-    local free.
-12. Clear `repair_pending` only when every owed message is still named and the
-    installed count matches the named queue owners.
-13. Reopen admission and release the maintenance lock.
+11. Update the free list from the installed count. The real free rule is the
+    block word reaching zero. Full recovery itself returns that block to the
+    free list. It does not wait for a later local free.
+12. Arm each Published row whose unit is now in the installed count. Return a
+    flushing row to Armed when no live requeue journal names its block. Drop a
+    dead holder only after a committed cell or an Armed row names the message.
+13. Clear `repair_pending` only when the installed count matches the named
+    queue owners, every dead slot is idle with its holder clear, and no row is
+    still Published or Flushing. Success does not read `owed` or any other
+    ghost. `owed` may check an invariant. It does not authorize the clear.
+14. Reopen admission and release the maintenance lock.
 
 The recoverer may die between any two of these steps. Death drops the
 maintenance lock. The dying recoverer does not write `repair_pending`. The flag
@@ -635,8 +664,35 @@ the requeue journal. It does not read a dead executor's program counter,
 speculative-add flag, or other locals. If it cannot tell whether an increment
 or a decrement already happened, it does not guess and it does not drop a ref.
 It keeps the delivery obligation and the resource, leaves `repair_pending` set,
-and waits for full recovery to recompute after a safe idle window. No new
-shared-memory field is required for that rule. Layout 12 stays.
+and waits for full recovery to recompute after a safe idle window.
+
+A dead consumer loan with no row is published as Published, not Armed, and the
+holder stays. An Armed row is created only by the live parker after the
+increment, or by full recovery after the install.
+
+The activity word is `{counter, op, block}`. It has no group, no pending-row
+index, and no generation. `kOpRequeue` names the block. The same block can be
+flushing for more than one group, and `collect_garbage` can journal that flush
+on a borrowed free slot. Local recovery rearms a flushing row only when exactly
+one row names that block, that row is Flushing, and no live slot's activity
+word is `kOpRequeue` for the block. The group is read from that row. If two
+flushing rows name the block, ownership is not unique. Local recovery changes
+no row, drops no ref, and leaves `repair_pending` set. Full recovery rearms
+those rows after the idle window.
+
+`admit` is a `uint32_t` in the four padding bytes after `Region::repair_pending`
+and before the 64-byte-aligned free list. On the current layout those offsets
+are 56 and 64. The region size stays 16320. Layout 12 can keep its version if
+phase 3 places `admit` in that padding and includes it in the region hash.
+No new cache line is required.
+
+The loan table stores the cell and the group epoch. It does not store payload
+bytes. `loanPay` in the model is a ghost copy used by I2. Recovery does not
+read it. `loanGroup` stands for the slot's group and the loan cell.
+
+The normal path returns a block to the free list when the block word reaches
+zero. A committed cell does not keep the block allocated. An under-referenced
+cell or Armed row must therefore be impossible before that free can run.
 
 Step 6 is the only absolute rewrite. It does not run while step 3 or step 5 sees
 a live operation, including a live slot that is paused in the middle of an
