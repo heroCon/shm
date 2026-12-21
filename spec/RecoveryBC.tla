@@ -5,7 +5,8 @@
 \* Admission is a Dekker handshake: a normal endpoint publishes activity and
 \* rechecks admit before it mutates shared state. Recovery closes admit, then
 \* reads each activity word, then loads the block word, then CASes that word.
-\* RCas does not read activity, liveness, or admit.
+\* RCas compares and installs only the holder bits and queue refs in one
+\* block word. The last dead-slot check is a separate step before that CAS.
 \* Local recovery mutates only from durable shared state. Ghost variables may
 \* check invariants. They do not authorize a recovery write.
 \* TLC checks this module under sequential consistency. That is not a C++11
@@ -74,20 +75,11 @@ Ready(s) ==
 
 Done(s) == Ready(s) /\ s \notin holder
 
-Flushable(g) ==
-  \/ cell[g] = "commit"
-  \/ pending[g].phase \in {"armed", "flush"}
-
-\* A holder still names this group's message, so the block word is not zero
-\* and the unconfirmed park has not entered delivery.
-HeldMsg(g) ==
-  \E s \in holder :
-    \/ loanGroup[s] = g
-    \/ /\ loanGroup[s] = "none"
-       /\ pending[g].phase = "pub"
-
-UnheldFlushable ==
-  Cardinality({g \in Groups : Flushable(g) /\ ~HeldMsg(g)})
+\* A committed cell and an Armed or Flushing row are separate owners.
+\* The same group can hold both after enqueue and before the row is cleared.
+DeliverableOwners ==
+  Cardinality({g \in Groups : cell[g] = "commit"})
+  + Cardinality({g \in Groups : pending[g].phase \in {"armed", "flush"}})
 
 Flushing == {g \in Groups : pending[g].phase = "flush"}
 
@@ -194,11 +186,12 @@ Named ==
   /\ ~repairPending
   => refs = DurableOwners
 
-\* A committed cell or an armed or flushing row can enter Take or Flush.
-\* Each such owner needs its queue unit. A holder bit does not replace that
-\* unit: Flush can run while the holder is still set. repair_pending is not
-\* protection. A Published row cannot be flushed.
-UnderRef == refs >= Cardinality({g \in Groups : Flushable(g)})
+\* Each committed cell and each Armed or Flushing row needs its own queue
+\* unit. Counting once per group would accept one ref while both a cell and
+\* a Flushing row name the block. A holder bit does not replace that unit.
+\* repair_pending is not protection. A Published row may stay protected by
+\* the original holder.
+UnderRef == refs >= DeliverableOwners
 
 I9 ==
   \A g \in Groups :
@@ -584,10 +577,10 @@ LocalPark(s) ==
                  pc, goal, genSeen, gate, spec, owed, changed,
                  rAlive, rPaused, rPc, sampled, sampledHolder, sampledAct, computed, checked>>
 
-\* Drop the dead holder only when a committed cell or an armed or flushing
-\* row already names the message. A Published row is not that proof: the
-\* increment may be missing, so the holder stays. OldUnderRef drops the
-\* holder as soon as the row is Armed.
+\* Drop a dead consumer holder only when a committed cell or an Armed row
+\* already names the message. A Flushing row is not that proof. A Published
+\* row is not that proof either: the increment may be missing, so the holder
+\* stays. OldUnderRef drops the holder as soon as the row is Armed.
 LocalDropHolder(s) ==
   /\ ~alive[s] /\ discovered[s] /\ repairPending
   /\ s \in holder
@@ -780,12 +773,11 @@ RAbort ==
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
                  sampledHolder, sampledAct, computed>>
 
-\* Load the block word. Holder bits and queue refs are one word. Activity is
-\* not read here.
+\* Load the block word. Holder bits and queue refs are one word. This load
+\* does not check activity, the journal, or liveness.
 RWord ==
   /\ RRunning /\ rPc = "checked"
   /\ \A s \in Slots : checked[s]
-  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ refs = sampled
   /\ holder = sampledHolder
   /\ rPc' = "worded"
@@ -809,11 +801,12 @@ RRefuse ==
                  genSeen, gate, spec, owed, changed, rAlive, rPaused, sampled,
                  sampledHolder, sampledAct, computed>>
 
-\* CAS of the sampled block word only. No activity load, no liveness load,
-\* no admit load. A concurrent holder change fails this compare.
+\* CAS of the sampled block word only. The compare is the holder bits and
+\* the queue refs in that word. It does not read activity, the journal,
+\* liveness, pending rows, or admit. A slot may die after the last check
+\* and before this CAS. Death itself does not change the block word.
 RCas ==
   /\ RRunning /\ rPc = "worded"
-  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ refs = sampled
   /\ holder = sampledHolder
   /\ refs' = computed
@@ -836,7 +829,6 @@ Settled ==
 \* The push follows the block word reaching zero.
 RPush ==
   /\ RRunning /\ rPc = "cased"
-  /\ \A s \in Slots : ~alive[s] => Ready(s)
   /\ refs = DurableOwners
   /\ LET empty == refs = 0 /\ holder = {} IN
        /\ free' = IF empty THEN TRUE ELSE free

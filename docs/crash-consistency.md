@@ -104,12 +104,13 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    phase and group. Layout 11 stored the cell and the group tag in two words, and a
    layout 11 region is rejected. Claiming, arming, flushing and clearing are each one
    CAS of that word, so the generation takes part in the transition a stale operation
-   would have to match. An armed row owns exactly one queue-unit. Moving it to
-   flushing adds a second, speculative unit for the ring; the CAS that returns the
-   word to empty drops exactly one unit. A failed CAS drops nothing and does not bump
-   the redelivery count. A second consumer of the same flushing row, including one
-   that runs while the original flusher is paused with `SIGSTOP` and still holds its
-   slot lock, does not drop that unit again.
+   would have to match. An armed row owns exactly one queue-unit. The CAS from
+   armed to flushing does not add a ref. Flushing does not mean the speculative
+   unit has already been added. That add is a later step. The CAS that returns
+   the word to empty drops exactly one unit. A failed CAS drops nothing and does
+   not bump the redelivery count. A second consumer of the same flushing row,
+   including one that runs while the original flusher is paused with `SIGSTOP`
+   and still holds its slot lock, does not drop that unit again.
 
    No requeue runs without an executor. `take` journals `kOpRequeue` on its own slot.
    `collect_garbage` borrows a free subscriber slot and, when none can be locked,

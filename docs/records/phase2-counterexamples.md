@@ -108,6 +108,18 @@ Armed.
 
 **Death after the sample.** Recovery sampled a live holder, the holder died,
 and the install wrote `refs = 0`. Local recovery then published a row and full
-recovery armed it. Install now stops if a dead slot is no longer ready, and a
-Published row is armed only when the installed count still matches the named
-owners.
+recovery armed it. A Published row is armed only when the installed count
+still matches the named owners.
+
+## Correction after dcc6825
+
+Production code was not patched.
+
+**One ref for two owners.** After `FlushEnq` and before `FlushClear`, the same
+group has a committed cell and a Flushing row. Counting once per group accepts
+`refs = 1`. `UnderRef` now counts those owners separately.
+
+**Death between the check and the CAS.** `RCas` no longer rechecks `Ready`.
+A slot may die after the last activity check. Death does not change the block
+word. If local recovery changes the named owners, success is refused and the
+call returns `kBusy`.

@@ -9,6 +9,8 @@ steps and stops local recovery from authorizing a write with ghost state.
 The under-ref round after `b30e2db` keeps an unconfirmed park Published and
 held. Local recovery does not arm that row, and it does not publish an Armed
 row with no matching ref. `repair_pending` is not that protection.
+The correction after `dcc6825` counts a committed cell and an Armed or
+Flushing row as separate owners, and keeps `RCas` a single block-word CAS.
 The model results are in `docs/recovery-phase2-results.md`.
 Production code is unchanged.
 
@@ -33,8 +35,9 @@ increment the counter. `begin_activity` and `end_activity` do.
 Each pending row is one 64-bit word: block, delivery attempt, 20-bit generation, phase,
 and group. Phases are empty, published, armed, and flushing. Claiming, arming,
 flushing, and clearing are each one CAS of that word. An armed row owns one queue
-unit. Moving it to flushing adds a second, speculative unit. The CAS that returns the
-word to empty drops exactly one unit. A failed CAS drops nothing.
+unit. The CAS from Armed to Flushing does not add a ref. Flushing does not mean
+the speculative unit has already been added. That add is a later step. The CAS
+that returns the word to empty drops exactly one unit. A failed CAS drops nothing.
 
 Recovery has three layers, and they do not share one owner:
 
@@ -436,9 +439,12 @@ unit. A stale generation fails the CAS and drops nothing. A crash after the
 winning clear and before the drop leaves an extra unit. The cell keeps the
 message. Full recovery folds the extra unit.
 
-**Dead holder.** Reclaim clears the bit that names the dead slot. If that bit was
-the last reference, the block is freed. If an at-least-once hold must be queued
-again, the holder bit stays until the pending row or the cell owns the unit.
+**Dead holder.** An unconfirmed Published row keeps the original holder.
+Local reclaim may clear a dead consumer's bit only when a committed cell or
+an Armed row already names the message. A Flushing row is not that proof.
+If the cleared bit was the last reference, the block is freed. If ref
+ownership cannot be confirmed, local reclaim does not guess. It keeps the
+holder and the resource, and full recovery handles the count.
 
 A block is freed only when the owner that drops the last unit sees the word reach
 zero, or when full recovery rebuilds a zero word for a block that is not free.
@@ -457,8 +463,10 @@ on a resource this slot left behind. It then:
 
 - fills a reserved cell with a tombstone, or releases a claimed cell and drops
   that cell's unit if the dead consumer had not converted it;
-- clears holder bits that name this slot, after any required park;
-- finishes or adopts a pending row this slot left published or armed;
+- parks an unconfirmed loan as Published and keeps the original holder;
+- clears a dead consumer holder only when a committed cell or an Armed row
+  names the message. A Flushing row is not that proof;
+- leaves a Published row Published. It does not arm that row;
 - continues a flushing row only when the previous executor is dead and the
   observed generation still matches.
 
@@ -486,8 +494,9 @@ live activity. Any live slot that is not idle returns `kBusy`. It scans the free
 list, block words, queues, and pending rows, then rechecks activity. A change
 returns `kBusy`. The scan is then the count. Each block word is installed from
 that count. A block whose rebuilt word is zero and that is not free is pushed.
-Holder bits of live slots are kept. Holder bits of dead slots were already
-cleared by reclaim.
+Holder bits of live slots are kept. Full recovery may sample while a dead
+holder still protects a Published row. That holder is dropped only after the
+installed count includes the row and the row is Armed.
 
 **Full recovery finished.** Every block that the scan required to change was
 changed, every zero block that should be free is free, and no unresolved leak
@@ -589,7 +598,25 @@ block.compare_exchange(sampled_word, installed_word); // CAS of that word only
 ```
 
 The recoverer does not read every activity word, every liveness bit, and the
-block word in one atomic step. `RCas` in the model writes the block word only.
+block word in one atomic step. The last dead-slot check is a separate step.
+`RCas` compares and installs only the holder bits and queue refs in that one
+block word. It does not jointly check activity, the journal, liveness, pending
+rows, or `admit`.
+
+A slot may die after that last check and before the CAS. Death drops the slot
+lock. It does not change the block word. If the holder bits and queue refs
+still match the sample, the CAS may succeed. Local reclaim does not take the
+maintenance lock, so it can run while full recovery is between that check and
+the CAS, and after the CAS. Local recovery of the newly dead slot must not
+arm an unconfirmed Published row. It must not drop a consumer holder unless a
+committed cell or an Armed row names the message. Dropping a holder changes
+the block word, so a later CAS fails and the call returns `kBusy`. Parking a
+Published row does not change the block word. If that park, or any other
+local repair, changes the named owners after the scan, the installed count no
+longer matches and the call returns `kBusy`. `repair_pending` stays set. The
+next call scans again. Full recovery does not report success across that
+change. The recoverer may also return `kBusy` if it observes the new death
+before it reports success.
 
 Why both sides cannot miss each other, under `seq_cst` for the close, the
 fence, and the recheck: the endpoint stores activity and then loads `admit`;
@@ -635,10 +662,13 @@ Full recovery synchronizes with the normal path by the idle window:
    and block, with the sample. A mismatch, a busy live slot, or a dead slot
    that is not ready, returns `kBusy` and reopens admission. A dead holder may
    stay only while it protects a Published row.
-9. Load the block word. A mismatch with the sample returns `kBusy`. A death
-   after the sample also returns `kBusy`. The install does not continue.
-10. CAS that one block word to the scanned count. The CAS does not reload
-    activity.
+9. Load the block word. A mismatch with the sample returns `kBusy`. This load
+   does not recheck activity, the journal, or liveness.
+10. CAS that one block word to the scanned count. The compare is the holder
+    bits and the queue refs. The CAS does not jointly check activity, the
+    journal, liveness, pending rows, or `admit`. A slot may die after the
+    last check and before this CAS. Death does not change the block word.
+    If the word still matches, the CAS may succeed.
 11. Update the free list from the installed count. The real free rule is the
     block word reaching zero. Full recovery itself returns that block to the
     free list. It does not wait for a later local free.
@@ -697,8 +727,10 @@ cell or Armed row must therefore be impossible before that free can run.
 Step 6 is the only absolute rewrite. It does not run while step 3 or step 5 sees
 a live operation, including a live slot that is paused in the middle of an
 operation. `SIGSTOP` leaves the slot alive. A paused slot that is not idle makes
-the call return `kBusy`. A slot that dies after the sample also aborts the
-install. The next call reclaims that slot and scans again.
+the call return `kBusy`. A slot that dies after the sample does not by itself
+change the block word. The CAS may still succeed if the word matches. If later
+local recovery changes the named owners, the call returns `kBusy` and the next
+call scans again.
 
 The activity counter must not return to the sampled value during one recovery
 window. `begin_activity` and `end_activity` each increment it. The model treats
@@ -891,6 +923,16 @@ open and unmerged. Stop for design confirmation.
 that model and revised the install rule above. No production change. Stop for
 review. Results, commands, and the properties the model does not cover are in
 `docs/recovery-phase2-results.md`.
+
+**Phase 3 constraints, not this round.** These stay open for the implementation
+round. This correction does not expand the model to cover them.
+
+1. Slot reuse while a dead holder is retained.
+2. Recovery when the queue is full, slots are full, and no extra executor slot exists.
+3. Unique return of a free block between Release and `RPush`.
+4. `admit` atomic initialization, layout assertions, and protocol compatibility.
+5. Real concurrency when several groups redeliver the same block.
+6. Normal-path performance and the `seq_cst` fence cost.
 
 **Phase 3, after the model.** Implement the recommended design.
 

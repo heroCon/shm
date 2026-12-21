@@ -1,6 +1,6 @@
 # Recovery Phase 2 model results
 
-Under-ref round after `b30e2db`. B+C stays.
+Correction after `dcc6825`. B+C stays.
 Production code, tests, and `single_include/shm_pubsub.hpp` are unchanged.
 The pull request stays unmerged. Phase 3 has not started.
 Both chaos I2 failure records stay open.
@@ -45,7 +45,7 @@ order. The C++11 order is the pseudocode in
 java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 2 -config spec/RecoveryBC.cfg spec/RecoveryBC.tla
 ```
 
-Passed. 76,356,007 states generated, 12,622,250 distinct, depth 118, 4min 26s.
+Passed. 76,380,151 states generated, 12,622,250 distinct, depth 118, 4min 23s.
 Invariants: `TypeOK`, `I1`, `I2`, `Named`, `UnderRef`, `I5`, `I7`, `I7r`, `I8`, `I9`, `I10`.
 `AllowRecovererCrash = TRUE`. `QuiesceOnRequest = FALSE`.
 
@@ -53,14 +53,14 @@ Invariants: `TypeOK`, `I1`, `I2`, `Named`, `UnderRef`, `I5`, `I7`, `I7r`, `I8`, 
 java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -workers 2 -config spec/RecoveryBCLive.cfg spec/RecoveryBC.tla
 ```
 
-Passed `I6`. 6,370,427 states generated, 1,543,280 distinct, depth 109, 4min 24s.
+Passed `I6`. 6,388,734 states generated, 1,543,280 distinct, depth 109, 4min 28s.
 `AllowRecovererCrash = FALSE`. `QuiesceOnRequest = TRUE`.
 
 ```
 java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -workers 1 -config spec/RecoveryBCStuck.cfg spec/RecoveryBC.tla
 ```
 
-Failed `I6`. 39,864 states generated, 12,115 distinct, 3s. `ForbidDone = TRUE`,
+Failed `I6`. 39,017 states generated, 11,875 distinct, 3s. `ForbidDone = TRUE`,
 so the recoverer never clears `repair_pending`.
 
 ```
@@ -104,16 +104,20 @@ Each negative control was rejected:
 an unconfirmed ghost flag. `RecoveryBCUnderref` is the previous local arm:
 `s1` loans the block, publishes Published, and dies before the increment.
 `LocalArm` moves the row to Armed with `refs = 0`. TLC rejects `UnderRef`.
-`RecoveryFanout` rejecting `NotBothPending` is the reachable trace where both
-groups hold Pending for the same block.
+The same old path also reaches `cell = commit`, `pending = flush`, and
+`refs = 1`. The new `UnderRef` rejects that state because the cell and the
+Flushing row are separate owners. `RecoveryFanout` rejecting `NotBothPending`
+is the reachable trace where both groups hold Pending for the same block.
 
 ## What this under-ref round changed
 
 **Old path blocked.** Local recovery no longer arms a Published row and no
 longer publishes an Armed row. The holder stays. Flush takes only Armed.
-`UnderRef` requires `refs` to cover every committed cell and every Armed or
-Flushing row. The free rule is the block word reaching zero. The negative
-control restores the old arm and TLC rejects `UnderRef` on the main model.
+`UnderRef` is `refs >= DeliverableOwners`. `DeliverableOwners` counts
+committed cells and Armed or Flushing rows separately, then sums them. The
+same group can own both a cell and a Flushing row, and each needs its own
+ref. The free rule is the block word reaching zero. The negative control
+restores the old arm and TLC rejects `UnderRef` on the main model.
 
 **Crash before the increment.** The row stays Published. The holder stays.
 Full recovery installs the count, arms the row, then drops the dead holder.
@@ -144,6 +148,14 @@ Otherwise it changes no row.
 
 **Activity check.** The recoverer samples each activity word and later compares
 the full word. The model records that comparison as `sampledAct` and `changed`.
+
+**RCas.** The last dead-slot check is `RCheck`, one slot at a time. `RWord`
+loads the block word. `RCas` compares and installs only the holder bits and
+queue refs. A slot may die after `RCheck` and before `RCas`. Death does not
+change the block word. Local reclaim does not take the maintenance lock, so
+it can run in that window. If it drops a holder, the CAS fails. If it changes
+the named owners and the CAS has already installed the scanned count, the
+call returns `kBusy`.
 
 ## What the previous convergence changed
 
@@ -204,7 +216,8 @@ and do not start a new one or a new pause. Sustained load may keep
 | `Ready(s)` | derived | Idle activity, no journal. A dead holder may stay only while it protects a Published row. |
 | `Done(s)` | derived | Ready, and the holder bit is clear. |
 | `DurableOwners` | derived | Committed cells plus non-empty pending rows. |
-| `UnderRef` | invariant | `refs` covers every committed cell and every Armed or Flushing row. |
+| `DeliverableOwners` | derived | Committed cells plus Armed or Flushing rows, counted separately. |
+| `UnderRef` | invariant | `refs >= DeliverableOwners`. A Published row may stay protected by the original holder. |
 | `pc`, `goal`, `genSeen`, `gate` | ghost | Endpoint locals. Invariants may read them. Recovery writes do not. |
 | `spec[g]` | ghost | Whether a live flusher has added the speculative unit. Recovery does not read it. |
 | `owed[g]` | ghost | Delivery obligation for I9. Not a shared-memory field. |
@@ -256,7 +269,7 @@ Still uncovered:
 | --- | --- | --- |
 | I1 | Holds in `RecoveryBC` and `RecoveryFanoutSafe`. | Free-list ABA, more than two blocks. |
 | I2 | Holds in `RecoveryBC`. `NegReallocLoan` shows the invariant catches a free, a rewrite, and a live loan together. | Both open chaos P1 records. |
-| I3 | Holds as `Named` once live slots are idle, dead slots are reclaimed, recovery is idle, and `repair_pending` is clear. `UnderRef` holds on every reachable state: a flushable owner has its queue unit. | More than one block. |
+| I3 | Holds as `Named` once live slots are idle, dead slots are reclaimed, recovery is idle, and `repair_pending` is clear. `UnderRef` holds on every reachable state: `refs` covers each committed cell and each Armed or Flushing row, counted separately. | More than one block. |
 | I4 | A live owner drops only its own unit. Local recovery does not drop an unconfirmed unit. | Not a separate action invariant. |
 | I5 | Holds. A dead holder keeps the block off the free list. | Two recoverers scanning at once. |
 | I6 | Holds under the liveness assumptions above. `RecoveryBCStuck` and `NegRecoveryStuck` are rejected. | Sustained load. |
@@ -277,6 +290,17 @@ assertions already listed in the previous revision of this file:
 - `pending_recount_vs_resume_aba`
 
 Safety assertions that do not depend on an online recount stay.
+
+## Phase 3 constraints
+
+These are not checked in this round. The model was not expanded.
+
+1. Slot reuse while a dead holder is retained.
+2. Recovery when the queue is full, slots are full, and no extra executor slot exists.
+3. Unique return of a free block between Release and `RPush`.
+4. `admit` atomic initialization, layout assertions, and protocol compatibility.
+5. Real concurrency when several groups redeliver the same block.
+6. Normal-path performance and the `seq_cst` fence cost.
 
 ## Open P1, chaos I2
 
