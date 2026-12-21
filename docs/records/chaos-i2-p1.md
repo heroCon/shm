@@ -95,3 +95,17 @@ From the failed job log, saved beside this note as
 
 Do not delete, skip, or weaken `tests/chaos_test.cpp`. This second observation
 does not close the P1, and a later local pass would not close it either.
+
+## Phase 3 replay
+
+Status stays open. The production protocol no longer uses `ref_epoch`. That
+removal is the B+C change, not a patch aimed at this failure.
+
+On the Phase 3 working tree, g++ Debug, each command was run 20 times:
+
+- `chaos_test 2 pubs poll none 12345`: 20 passes, `held=0`, `corrupt=0`
+- `chaos_test 3 all poll gc 20261214`: 20 passes, `held=0`, `corrupt=0`
+
+Neither original CI failure reproduced here. The root cause of those two
+observations is still unknown. These local passes do not close the P1.
+`changed_while_held` must stay 0.

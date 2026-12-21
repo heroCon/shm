@@ -12,7 +12,8 @@ row with no matching ref. `repair_pending` is not that protection.
 The correction after `dcc6825` counts a committed cell and an Armed or
 Flushing row as separate owners, and keeps `RCas` a single block-word CAS.
 The model results are in `docs/recovery-phase2-results.md`.
-Production code is unchanged.
+Phase 3 implements that frozen B+C protocol in the production header.
+Section 1 still describes the pre-change code that the protocol replaces.
 
 The goals stay the same: C++11, Linux, lightweight shared-memory IPC, multi-producer
 multi-consumer, broadcast and work queues, zero-copy loans, no daemon, and recovery
@@ -428,11 +429,13 @@ flushing, and before the speculative add. Success leaves the speculative unit wi
 the new cell and drops the pending unit by the clear CAS. Failure drops the
 speculative unit and returns the row to armed. A second executor that sees the
 same flushing word does not add another unit and does not drop the pending unit.
-If the original executor is alive, including `SIGSTOP`, the row stays with it. If
-that executor is dead, the next executor continues that same flushing word: the
-speculative unit is already in the block, so the takeover enqueues or rolls back
-without a recount. If the takeover cannot prove which of those is true, the row
-stays and `repair_pending` is set.
+If the original executor is alive, including `SIGSTOP`, the row stays with it.
+The journal names the block, not the group, so a second executor cannot prove
+whether the speculative unit was added. It does not enqueue, does not add a
+unit, and does not drop the pending unit. The row stays and `repair_pending`
+is set. After the idle window, full recovery rearms a Flushing row when no
+live journal names the block. The install has already folded any speculative
+unit that no cell and no row owns.
 
 **Clear.** Only the CAS from the observed flushing word to empty drops the pending
 unit. A stale generation fails the CAS and drops nothing. A crash after the
@@ -467,16 +470,22 @@ on a resource this slot left behind. It then:
 - clears a dead consumer holder only when a committed cell or an Armed row
   names the message. A Flushing row is not that proof;
 - leaves a Published row Published. It does not arm that row;
-- continues a flushing row only when the previous executor is dead and the
-  observed generation still matches.
+- leaves a Flushing row Flushing. A second executor does not continue it.
 
 If every leftover reference was named by one of those owners, the slot becomes
 free and the call returns. Other endpoints keep working. This step can finish in
 the same call.
 
-If a leftover unit cannot be assigned, the slot still becomes free only after
-`repair_pending` is stored. The block stays allocated. The call returns. Full
-recovery is required. This is a completed local step and an incomplete repair.
+If a leftover unit cannot be assigned, `repair_pending` is stored and the block
+stays allocated. The call returns. Full recovery is required. This is a
+completed local step and an incomplete repair.
+
+**Slot reuse.** The holder bitmap uses the slot index. While a dead holder bit
+is still set, that slot stays `RECLAIMING`. `acquire_slot` does not reuse it,
+and a new owner does not inherit, clear, or reuse the old holder identity.
+Full recovery already holds the dead slot locks. It installs the Published
+row's unit, arms the row, drops the bit, and then stores the slot `FREE`. It
+does not borrow another free slot to do that.
 
 **Pending takeover.** A live take, or a collector that locked a free subscriber
 slot, flushes armed rows. A flushing row whose executor is alive is left alone.

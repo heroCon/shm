@@ -116,83 +116,73 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
    `collect_garbage` borrows a free subscriber slot and, when none can be locked,
    does not modify a pending row. The next `take` on that group journals on its own
    slot and flushes once a queue cell is free; a later `collect_garbage` or
-   `recover` continues once it can lock a free subscriber slot. `recover` journals
-   on a free subscriber slot it already locks and does not unlock it; with no such
-   slot it skips the flush, and step 3 still counts the visible pending rows. While
-   that journal is live, `account_block` and `recount_block` refuse, so a speculative
-   unit that is not in a cell yet is not recomputed away. Both functions open an
-   activity snapshot before the liveness check and close it after the reference
-   scan. The equal-count return and the CAS run only when that snapshot is
-   unchanged and the check inside it saw no requeue of the block. There is no
-   second liveness check after the snapshot closes. A requeue that starts after
-   an earlier check and rolls its temporary unit back after the words are reread
-   would otherwise make both checks false while the scan still counted that unit.
-   A requeue already running when the snapshot opens is seen by the check inside
-   it. A requeue that starts or ends during the scan changes an activity word, so
-   the snapshot does not close. If the block word changes after the close, the
-   CAS fails and the count is retried. `activate()` does not bump the activity
+   `recover` continues once it can lock a free subscriber slot. Full recovery
+   does not flush before it installs. After a successful install it may flush
+   on a free subscriber slot it already locks. With no such slot the Armed rows
+   stay, and the next `take` flushes them. A live journal does not authorize an
+   absolute rewrite: the normal path changes a block word only by a relative
+   `fetch_add` or `fetch_sub`. `activate()` does not bump the activity
    counter: it stores the same counter with the operation bits cleared, and the
    word changes only when the previous owner left a non-idle operation. An idle
-   reused slot holds no speculative unit. A new owner is visible to this check
-   when it begins an operation, which increments the counter. A clear compares the word
+   reused slot holds no speculative unit. A new owner is visible when it begins
+   an operation, which increments the counter. A clear compares the word
    the caller observed. A freshly loaded word is not authorization: if the
    generation, group or phase changed, the caller returns without a CAS.
 
-   The block word itself has no generation. A collector can close its snapshot,
-   pause before the CAS of 2 to 1, and still hold that expected word while
-   `account_block` corrects the count to 1 and a new speculative `fetch_add`
-   restores 2. The old CAS would then succeed, and the resume's rollback would
-   drop the count to 0 with the Armed row still present. Another activity-word
-   check does not close that: the collector is already past the close, and its
-   operation is `kOpReclaim`, which the requeue check does not treat as live.
-   Each block header keeps a ref epoch in padding the 64-byte header already
-   had, so layout 12's region size does not change. Every mutation claims the
-   free epoch and publishes the next generation on release. `recount_block`,
-   `account_block` and `recover` change the block word only after claiming the
-   generation they sampled with it. A later `fetch_add` that restores the same
-   refcount leaves a different epoch, the stale claim fails, and the CAS is
-   not issued. The generation is 24 bits. It wraps after 16,777,216 mutations
-   of that block, the same class of bound as the 20-bit pending generation. A
-   crash while the claim is held leaves the block word as far as the writer
-   got. The claim is abandoned when that slot's activity counter has moved or
-   its slot lock is gone. `recount_block`, `account_block` and `recover` steal
-   that abandoned word when it is still the generation they sampled, then
-   install the recounted count. They do not replay the dead writer's update.
-   A block left with no references is pushed to the free list. The owner's own
-   file description cannot see its lock, so the check uses a second
-   description of the same region.
+   The block word has no generation and no ref epoch. The last 8 bytes of the
+   64-byte header stay reserved, so layout 12's region size does not change.
+   `kProtocolId` is mixed into `config_hash()`, so a region written by the
+   previous ref-epoch protocol is refused. A new operation loads `admit`,
+   publishes its activity word, executes a `seq_cst` fence, and loads `admit`
+   again. One acquire load is not that handshake. A release of a loan the slot
+   already holds is not a new admission, and it still publishes activity.
+   The caller that observes the block word reach zero is the only normal-path
+   owner that pushes the block. A crash after that observation and before the
+   push leaves a zero word that is not free. Full recovery pushes that orphan
+   only while every live slot is idle. The free list rejects a completed second
+   push. It does not make two concurrent pushes safe, so recovery does not push
+   while a releaser can still be inside `push_free`.
 
    A reclaim that finds a Published or Armed row for the same group, block and
    cell finishes that row before it tries a direct redelivery. The cell is the
-   record identity, so another group's row is left alone. Before `account_block`
-   has installed the row's queue unit, the retry installs that one unit. After it
-   has, the count already matches and a second unit is not added. Either retry is
-   safe across another takeover. A direct redelivery is not allowed to clear the
-   holder and the loan while that row is still unfinished: `flush_pending` does
-   not move a Published row, so the row would be left with no owner.
+   record identity, so another group's row is left alone. The call that creates
+   the Published row adds one queue unit and then arms. A later reclaim that
+   finds the row still Published does not add a unit, does not arm, and does
+   not drop the holder. The holder is the protection. `repair_pending` is not.
+   `flush_pending` does not move a Published row. An Armed row is already
+   proved, so the holder may be cleared.
 
    A crash after the winning clear and before the drop leaves an extra unit. The row
-   is already empty, the ring cell still holds the message, and the next recount or
-   `recover()` folds the extra unit. A crash during the claim leaves one published
-   word (group, cell and generation together); the next reclaim finishes or discards
-   it. A crash of `collect_garbage` between rows leaves `kOpRequeue` on the borrowed
-   free slot until the next `activate` stores an idle word. The block word is
-   repaired from the references that are still visible.
+   is already empty, the ring cell still holds the message, and full recovery
+   folds the extra unit. A crash during the claim leaves one published
+   word (group, cell and generation together); the next reclaim keeps the
+   holder and asks for full recovery. A crash of `collect_garbage` between rows
+   leaves `kOpRequeue` on the borrowed free slot until the next `activate`
+   stores an idle word.
 2. reads the activity words of the live slots, scans the free list, every block word and
    every queue, then reads the activity words again; any non-idle or changed word
    returns `kBusy`;
-3. recomputes each block's word as (observed live holder bits) | ((queue entries +
-   parked holds) << 56)
-   and installs it by CAS only after claiming the ref epoch sampled with that
-   word; a block whose word becomes zero is pushed to the free list
-   (`orphans_freed`), and clears member bits of dead slots (`members_cleared`);
+3. closes `admit` with `seq_cst`, rechecks each activity word, then compares
+   only the sampled holder bits and queue refs of one block word and installs
+   the scanned count with one CAS. The CAS does not read activity, the journal,
+   liveness, pending rows, or `admit`. A slot may die after the last check.
+   Death does not change the block word. If local recovery changes the word,
+   the CAS fails and `recover()` returns `kBusy`. If local recovery parks a row
+   without changing the word, the CAS can succeed; the owner rescan then sees
+   the mismatch, `repair_pending` stays set, and the call returns `kBusy`.
+   Holder bits stay until a Published row is Armed. A zero word that is not
+   already free is pushed (`orphans_freed`). Member bits of dead slots are
+   cleared (`members_cleared`). `recover()` returns `kOk` only when the
+   installed counts match the named owners and no row is still Published or
+   Flushing;
 4. fills cells a dead producer reserved but never committed with a tombstone that
    readers skip (`holes_filled`), and releases cells a dead consumer claimed but never
    released (`cells_released`);
 5. clears pin masks left by dead publishers (`pins_cleared`).
 
-The repairs in steps 3–5 are made by CAS against the snapshot, so they are safe even if
-live endpoints resume immediately after the scan.
+Admission stays closed through the install. A new operation that sees `admit`
+closed waits, and if the recoverer died it finishes the window. A held release
+still publishes activity, so a word that changes fails the install CAS.
 
 ## Fault matrix
 
@@ -236,7 +226,7 @@ later `recover()` to find nothing left to repair.
 | `repair.before_cell_release` | A claimed cell was observed, not yet released | next local repair | 1 2 3 5 + gc |
 | `redeliver.after_enqueue` | A redelivered reference is queued, the holder bit remains | next reclaim (duplicates, then converges) | 1 2 3 5 + gc |
 | `redeliver.after_convert` | Same window, immediately before the holder bit is dropped | next reclaim | 1 2 3 5 + gc |
-| `recount.before_cas` | A recounted word was not yet installed | next recount or `recover()` | 1 2 3 5 + gc |
+| `recount.before_cas` | A dead publisher or requeuer was reclaimed and the slot is not free yet | next reclaim and `recover()` | 1 2 3 5 + gc |
 | `group.drain_after_release` | A drained cell was released, its reference not dropped | recompute | 1 2 3 5 + gc |
 | `group.before_reconcile` | The group is closing and the incarnation counter has not caught up to the new tag | the next `finish_close` | 1 2 3 5 + gc |
 | `group.after_recheck` | Cell reserved after the incarnation recheck, not yet committed | tombstone fill, recompute | 1 2 3 5 + gc |
@@ -266,20 +256,17 @@ reclaimer at `group.before_sole_close` so a member can join in that window.
 `pending_concurrency_test` stops a live flusher with the fault hook and `SIGSTOP`
 at `pending.after_enqueue`, `pending.before_enqueue`, `pending.after_flush_return`,
 `pending.after_enqueue_rollback`, `pending.after_cell_clear` and `pending.resume_enter`,
-stops a recount at `recount.before_cas`, stops accounting at
-`pending.account_before_sample`, `pending.account_after_sample` and
-`pending.account_before_load`, and must not reach `pending.account_after_close`
-while another executor still holds a speculative unit. A published-row retry
-stops at `pending.before_full_repair` so the local reclaim is recorded before
-`recover()`. It also kills a claim at `pending.after_reserve`,
+stops local reclaim at `pending.before_full_repair` so an unconfirmed
+Published row is still Published and still held. A published-row retry
+does not add a second unit. It also kills a claim at `pending.after_reserve`,
 `pending.after_publish` and `pending.after_account`. It also checks that
 `collect_garbage` with no free subscriber slot does not start a flush, that
-`recover` journals before adding a speculative unit, that two armed rows on one
+two groups sharing one block keep separate rows, that two armed rows on one
 block are two queue references, and that a stale clear does not match a row
 reused for the same block or for another group. `pending_recount_vs_resume_aba`
-stops the recount before its CAS, lets a resume restore the same refcount, and
-checks the Armed row's block is not free and its refcount matches before
-`recover()`. Those
+leaves a dead flusher's speculative unit and a Flushing row, lets a later
+executor run, and checks the block is not free before `recover()`. After a
+successful `recover()`, the refcount matches the named owners. Those
 names are hook and `SHM_PUBSUB_CRASH_AT` points; they are not in the generic matrix,
 whose victim has no durable group left to park into.
 

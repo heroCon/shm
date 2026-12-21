@@ -20,40 +20,24 @@ see the migration notes below.
   `collect_garbage`, `recover`) publishes a `kOpRequeue` journal on a slot this
   process holds before it moves the row or adds a speculative ring unit.
   `collect_garbage` borrows a free subscriber slot and, if none is free, leaves
-  every row untouched; the next `take` on that group, or a later
-  `collect_garbage` or `recover` that can lock a free subscriber slot, continues
-  it. `recover` journals on a free subscriber slot it already locks and skips the
-  flush when it has none. While that journal is live, another process does not
-  recount the speculative unit away. The caller whose CAS returns the word to
-  empty is the only one that drops the pending unit. A crash after that CAS and
-  before the drop leaves an extra unit, which the next recount or `recover()`
-  folds, so the queued cell keeps the message. A crash during the claim leaves a
-  complete published word; the next reclaim finishes it. `account_block` and
-  `recount_block` open one activity snapshot around both the liveness check
-  and the reference scan. The equal-count return and the committing CAS use
-  that closed snapshot and do not check liveness again after it closes, so a
-  requeue cannot start after the first check and roll its temporary unit back
-  before a second check. A failed CAS retries. `activate()` does not bump the
-  activity counter; it clears a non-idle operation. A reused idle slot holds
-  no speculative unit, and the counter changes when the new owner begins an
-  operation. The block word has a ref epoch in the header's existing padding,
-  so layout 12's region size does not change. Every mutation claims that epoch
-  and publishes the next generation on release. `recount_block`,
-  `account_block` and `recover` write the word only after claiming the
-  generation sampled with it, so a `fetch_add` that restores the same refcount
-  cannot make a stale CAS succeed. The generation is 24 bits and wraps after
-  16,777,216 mutations of that block. A crash while the claim is held leaves
-  the word as written. `recount_block`, `account_block` and `recover` steal
-  that claim when it is still the generation they sampled and the owner is
-  gone, then install the recounted count, so the block reaches the free list
-  instead of staying reserved. A later mutation steals the same way. A
-  reclaim that finds an unfinished Published or Armed row for the
-  same group, block and cell finishes that row before any direct redelivery.
-  Before accounting, the retry installs the one missing queue reference; after
-  accounting, the reference is already present and is not added again. The
-  generation is 20 bits and wraps after 1,048,576 claims of the same row. A
-  stale CAS matches only if that operation still holds the old word and the
-  block, attempt and phase also match. The layout is not bumped for that bound.
+  every row untouched; the next `take` on that group continues it. Full
+  recovery does not need a free slot to install. The caller whose CAS returns
+  the word to empty is the only one that drops the pending unit. A crash after
+  that CAS and before the drop leaves an extra unit, which full recovery folds,
+  so the queued cell keeps the message. A crash during the claim leaves a
+  complete published word. The next reclaim keeps the original holder and does
+  not arm that row. Normal refcount changes are relative atomics. There is no
+  per-block epoch and no online absolute recount. Full recovery is the only
+  absolute rewrite. It takes the maintenance lock, closes admission, rechecks
+  each activity word, and CASes one block word. `kProtocolId` is mixed into
+  the config hash, so a region written by the previous ref-epoch protocol is
+  refused. Layout 12's region size does not change. `admit` occupies padding
+  before the free list. A reclaim that finds an unfinished Published row for
+  the same group, block and cell does not add a second unit and does not drop
+  the holder. The generation is 20 bits and wraps after 1,048,576 claims of
+  the same row. A stale CAS matches only if that operation still holds the old
+  word and the block, attempt and phase also match. The layout is not bumped
+  for that bound.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
