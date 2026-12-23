@@ -53,7 +53,7 @@ if(SHM_PUBSUB_BUILD_TESTS)
                        wait_set_test header_collision_test membership_test
                        slot_contention_test local_repair_test work_queue_test
                        chaos_test typed_test io_uring_test group_epoch_test
-                       delivery_regression_test takeover_test)
+                       delivery_regression_test takeover_test pending_once_test)
   foreach(test ${SHM_PUBSUB_TESTS})
     add_executable(${test} tests/${test}.cpp)
     shm_pubsub_internal_target(${test})
@@ -66,6 +66,21 @@ if(SHM_PUBSUB_BUILD_TESTS)
   target_compile_definitions(group_epoch_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(delivery_regression_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(takeover_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  target_compile_definitions(pending_once_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  add_test(NAME pending_p1_row_reuse_test COMMAND pending_once_test --known-p1)
+  add_test(NAME pending_p1_takeover_room_test
+           COMMAND pending_once_test --case takeover_after_match_with_room)
+  add_test(NAME pending_p1_takeover_full_test
+           COMMAND pending_once_test --case takeover_after_match_queue_full)
+  set_tests_properties(pending_p1_row_reuse_test pending_p1_takeover_room_test
+                       pending_p1_takeover_full_test
+                       PROPERTIES DISABLED TRUE LABELS "p1-blocker")
+  add_test(NAME pending_p0_4_collect_leak_test
+           COMMAND pending_once_test --case collect_alone_reclaims_cell_clear_crash)
+  add_test(NAME pending_p0_4_live_finish_test
+           COMMAND pending_once_test --case recover_during_live_finish)
+  set_tests_properties(pending_p0_4_collect_leak_test pending_p0_4_live_finish_test
+                       PROPERTIES DISABLED TRUE LABELS "p0-4-blocker")
   # The path taken with UAPI headers older than Linux 6.7, on any build host.
   add_executable(io_uring_off_test tests/io_uring_test.cpp)
   shm_pubsub_internal_target(io_uring_off_test)
