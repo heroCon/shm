@@ -548,12 +548,16 @@ enum Op : uint32_t {
   kOpReclaim,
   kOpLeave,
   kOpRequeue,
+  // A take() that is moving parked holds onto its group queue. A dead owner
+  // may have left a reference no row or cell names, so its reclamation asks
+  // for the full repair.
+  kOpFlush,
 };
 // Diagnostic names for SlotInfo::op, indexed by Op.
 inline const char* op_name(uint32_t op) {
-  static const char* const names[] = {"-",       "loan",    "publish", "take",
-                                      "release", "reclaim", "leave",   "requeue"};
-  static_assert(sizeof(names) / sizeof(names[0]) == kOpRequeue + 1, "one name per Op");
+  static const char* const names[] = {"-",       "loan",  "publish", "take", "release",
+                                      "reclaim", "leave", "requeue", "flush"};
+  static_assert(sizeof(names) / sizeof(names[0]) == kOpFlush + 1, "one name per Op");
   return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
 }
 constexpr uint32_t kNoBlock = 0xffffff;
@@ -568,9 +572,12 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 // onto the group queue. Only the finisher whose CAS clears `cell` may drop that
 // queue reference, so direct cleanup drops one record's reference at most once.
 // This holds only while the row is not reused with the same `cell` value (it
-// has no generation) and no recovery is racing the finisher. It is not
-// exactly-once across crashes: a finisher that dies after the clear leaves the
-// reference for recover().
+// has no generation). The row does not say who is flushing it. A take() names
+// the flush in its slot's activity word (kOpFlush); a maintenance call, which
+// has no slot, holds kFlushByte and a repair_pending request for as long as it
+// flushes. A stopped flusher keeps its slot byte or kFlushByte locked, and
+// recover() leaves everything alone; a dead one has lost the lock, and the word
+// or the request it left behind makes the next collection run recover().
 // The incarnation is not stored: a durable hold stays current, and a
 // non-durable hold is discarded instead of parked.
 constexpr uint32_t kPendingPublished = 1;
@@ -615,7 +622,10 @@ constexpr uint64_t kActivityDropping = 1ULL << 31;
 inline uint32_t activity_op(uint64_t v) { return static_cast<uint32_t>(v >> 24) & 0x7f; }
 inline uint32_t activity_block(uint64_t v) { return static_cast<uint32_t>(v) & 0xffffff; }
 
-// Byte offsets of OFD locks: one byte per slot plus a maintenance byte.
+// Byte offsets of OFD locks: one byte per slot, a maintenance byte held by
+// recover(), and a byte held by whichever maintenance call is flushing parked
+// holds. The kernel drops the lock when its owner dies; a stopped owner keeps it.
+constexpr uint32_t kFlushByte = 4094;
 constexpr uint32_t kMaintenanceByte = 4095;
 
 struct alignas(64) BlockHeader {
@@ -781,8 +791,11 @@ struct Region {
   uint32_t max_subscribers;
   uint32_t max_groups;
   uint32_t queue_capacity;
-  // Set when a reclamation could not rule out a leaked block; the next
-  // collect_garbage() or exhausted loan runs recover() and clears it.
+  // Number of unanswered requests for a full repair; nonzero makes the next
+  // collect_garbage() or exhausted loan run recover(). Raised when a
+  // reclamation could not rule out a leaked block, and for the duration of a
+  // flush or repair that would leave one if its process died. recover() clears
+  // it only if the count still is what it was before the scan.
   std::atomic<uint32_t> repair_pending;
   alignas(64) LockFreeFreeList<uint32_t, Config::kBlockCount> free_list;
   // Large class; unused (and never initialized) when kLargeBlockCount is 0.
@@ -967,7 +980,7 @@ enum class Status {
   kNotSupported,     // the kernel lacks a required feature
   kTimedOut,         // blocking call reached its deadline
   kStopped,          // stop() cancelled a blocking call
-  kBusy,             // recover(): no quiescent window observed; retry later
+  kBusy,             // recover(): no quiescent window, or repair unfinished; retry later
   kDeadLettered,     // requeue(): max_deliveries reached; the message was dropped
 };
 
@@ -1284,7 +1297,7 @@ class Topic {
   static_assert(kSlots <= detail::kMaxHolderBits, "at most 56 endpoints per topic");
   static_assert(kMaxSubscribers + kMaxGroups <= detail::kMaxQueueRefs,
                 "too many queues for the 8-bit queue reference count");
-  static_assert(kSlots < detail::kMaintenanceByte, "lock bytes overlap");
+  static_assert(kSlots < detail::kFlushByte, "lock bytes overlap");
   static_assert(kMaxGroups <= 64, "kMaxGroups must be at most 64");
   static_assert(kQueueCapacity < kBlockCount, "queue capacity must be smaller than the pool");
   static_assert(kMaxLoansPerPublisher >= 1 && kMaxLoansPerSubscriber >= 1,
@@ -1919,7 +1932,10 @@ class Topic {
       // A dead member's hold may be parked off its slot while this queue is
       // full. Move it back once a cell is free, including when the queue
       // looks empty.
-      if (group_) topic_->flush_pending(group_);
+      if (group_) {
+        FlushJournal journal(topic_, slot_, &counter_);
+        topic_->flush_pending(group_, &journal, kHealWaitNs);
+      }
       auto& queue = source();
       // An empty poll writes nothing, so idle busy-polling readers do not
       // keep recover() from observing a quiescent snapshot.
@@ -2297,7 +2313,12 @@ class Topic {
   // room. A durable group parks that hold and frees the slot instead. A
   // non-durable group with no live member closes, discards the hold and the
   // backlog, and frees the slot. The repair needs a window in which no live
-  // endpoint is mid-operation; returns kBusy when it sees none.
+  // endpoint is mid-operation; returns kBusy when it sees none, and when an
+  // endpoint that resumed after the scan kept changing a word that needed
+  // repair. After such an unfinished repair the next collect_garbage() tries
+  // again. kOk means that everything the scan found was repaired. kCorrupted
+  // means the scan found damage recovery cannot undo: an unreadable free list
+  // or queue, or a free block that is still referenced.
   Status recover(RecoveryReport* report = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     return recover_locked(report);
@@ -2479,6 +2500,8 @@ class Topic {
   // Data-path healing must not hold up the caller for long.
   static constexpr uint64_t kHealWaitNs = 1000000;
   static constexpr uint32_t kPoolHealAttempts = 3;
+  // Scans per recover() when a live endpoint changes a word under repair.
+  static constexpr uint32_t kRepairAttempts = 3;
 
   uint64_t heal_interval_ns() const {
     const auto us = options_.self_heal_interval.count();
@@ -2537,9 +2560,9 @@ class Topic {
       if (reclaim_slot(i, &rep, wait_ns, false, &leak, 1ULL << i)) ++reclaimed;
       detail::ofd_lock(fd_, i, F_UNLCK);
     }
-    flush_all_pending();
+    flush_for_collect(wait_ns);
     rep.slots_reclaimed = static_cast<uint32_t>(reclaimed);
-    if ((reclaimed && leak) || region_->repair_pending.load(std::memory_order_relaxed)) {
+    if ((reclaimed && leak) || region_->repair_pending.load(std::memory_order_acquire)) {
       RecoveryReport full;
       rep.full_repair = true;
       rep.full_repair_status = recover_locked(&full, wait_ns);
@@ -2552,9 +2575,55 @@ class Topic {
     return reclaimed;
   }
 
+  // Asks for a full repair and returns the new request count. Release: a
+  // recovery that reads the count also sees the damage it was raised for.
+  uint32_t request_repair() {
+    uint32_t count = region_->repair_pending.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (count == 0) count = region_->repair_pending.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return count;
+  }
+  // Takes back the caller's own request. Only for a caller that holds
+  // kFlushByte, which keeps recover() from clearing the count in between.
+  void withdraw_repair() { region_->repair_pending.fetch_sub(1, std::memory_order_acq_rel); }
+
+  // Flushes parked holds for collect_garbage(). This process may have no
+  // endpoint slot to journal the flush in, so it holds kFlushByte, which tells
+  // recovery that the flusher is alive, and a repair request, which outlives
+  // it if it dies. Skipped while another maintenance call has the byte; members
+  // still flush in take(). Costs a scan of the table and no system call when
+  // nothing is parked.
+  void flush_for_collect(uint64_t wait_ns) {
+    if (!has_flushable()) return;
+    if (detail::ofd_lock(fd_, detail::kFlushByte, F_WRLCK) != 0) return;
+    request_repair();
+    flush_all_pending(wait_ns);
+    withdraw_repair();
+    detail::ofd_lock(fd_, detail::kFlushByte, F_UNLCK);
+  }
+
+  // A live endpoint is flushing. Its temporary or pending reference is in no
+  // row or cell, so recounting the block now would drop it.
+  bool flush_in_progress() const {
+    for (uint32_t i = kMaxPublishers; i < kSlots; ++i) {
+      const uint64_t activity = region_->slots[i].activity.load(std::memory_order_acquire);
+      if (detail::activity_op(activity) == detail::kOpFlush && detail::ofd_held_elsewhere(fd_, i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Status recover_locked(RecoveryReport* report, uint64_t wait_ns = kReclaimWaitNs) {
     RecoveryReport rep;
     if (detail::ofd_lock(fd_, detail::kMaintenanceByte, F_WRLCK) != 0) return Status::kBusy;
+    // Someone else is flushing, running or stopped. Reclaiming a slot below can
+    // already recount a block, so this comes before any change.
+    const bool flush_locked = detail::ofd_lock(fd_, detail::kFlushByte, F_WRLCK) == 0;
+    if (!flush_locked || flush_in_progress()) {
+      if (flush_locked) detail::ofd_lock(fd_, detail::kFlushByte, F_UNLCK);
+      detail::ofd_lock(fd_, detail::kMaintenanceByte, F_UNLCK);
+      return Status::kBusy;
+    }
     bool locked[kSlots];
     uint64_t live = 0;
     uint64_t held_locks = 0;
@@ -2582,9 +2651,31 @@ class Topic {
         requeue_pending = true;
       }
     }
-    if (!requeue_pending) flush_all_pending();
-    const Status status = requeue_pending ? Status::kBusy : repair(live, rep);
-    if (status == Status::kOk) region_->repair_pending.store(0, std::memory_order_relaxed);
+    Status status = Status::kBusy;
+    if (!requeue_pending && !flush_in_progress()) {
+      // Raised before the first write, so a recovery that dies from here on is
+      // repeated, and before the scan, so the count covers exactly the
+      // requests whose damage the scan can see.
+      const uint32_t answered = request_repair();
+      flush_all_pending(wait_ns);
+      bool started = false;
+      for (uint32_t attempt = 0; attempt < kRepairAttempts; ++attempt) {
+        bool applied = false;
+        status = repair(live, rep, applied);
+        started |= applied;
+        // Scan again only when this scan's repairs lost a race.
+        if (status != Status::kBusy || !applied) break;
+      }
+      if (status == Status::kOk) {
+        // A request made since then fails this CAS and stays for the next call.
+        uint32_t expected = answered;
+        region_->repair_pending.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                                        std::memory_order_relaxed);
+      } else if (!started) {
+        withdraw_repair();
+      }
+    }
+    detail::ofd_lock(fd_, detail::kFlushByte, F_UNLCK);
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (locked[i]) detail::ofd_lock(fd_, i, F_UNLCK);
     }
@@ -2791,6 +2882,30 @@ class Topic {
       }
     }
   }
+
+  // Marks a take()'s flush in its slot's activity word from the first row it
+  // touches, so a take() that finds nothing parked writes nothing.
+  class FlushJournal {
+   public:
+    FlushJournal(Topic* topic, uint32_t slot_index, uint64_t* counter)
+        : topic_(topic), slot_(slot_index), counter_(counter) {}
+    ~FlushJournal() {
+      if (open_) topic_->end_activity(slot_, *counter_);
+    }
+    FlushJournal(const FlushJournal&) = delete;
+    FlushJournal& operator=(const FlushJournal&) = delete;
+    void open() {
+      if (open_) return;
+      topic_->begin_activity(slot_, *counter_, detail::kOpFlush, detail::kNoBlock);
+      open_ = true;
+    }
+
+   private:
+    Topic* topic_;
+    uint32_t slot_;
+    uint64_t* counter_;
+    bool open_ = false;
+  };
 
   static uint64_t member_bit(uint32_t slot_index) { return 1ULL << (slot_index - kMaxPublishers); }
   static uint64_t members_of(uint64_t membership) {
@@ -3345,12 +3460,13 @@ class Topic {
     return true;
   }
 
-  bool resume_flush(detail::PendingRedelivery& entry, uint32_t g) {
+  bool resume_flush(detail::PendingRedelivery& entry, uint32_t g, uint64_t wait_ns) {
     const uint32_t cell = entry.cell.load(std::memory_order_acquire);
     if (cell == detail::kNoEntry) {
       // The finisher that cleared the cell is about to drop the reference, or
       // died before it could; the row cannot tell which. Only the stale tag is
-      // cleared here. A reference left by a dead finisher waits for recover().
+      // cleared here. The finisher's activity word or repair request still
+      // records the reference, and recover() returns it if the finisher died.
       uint32_t meta = entry.meta.load(std::memory_order_acquire);
       if (entry.cell.load(std::memory_order_acquire) == detail::kNoEntry) {
         entry.meta.compare_exchange_strong(meta, 0, std::memory_order_release,
@@ -3367,7 +3483,7 @@ class Topic {
     }
     // Not on the ring. A ring-unit added before a failed enqueue is folded
     // back into the pending entry's single unit, then the flush retries.
-    if (id < kBlockIds && !account_block(id, kReclaimWaitNs)) {
+    if (id < kBlockIds && !account_block(id, wait_ns)) {
       uint32_t meta = flushing;
       entry.meta.compare_exchange_strong(meta, detail::make_pending_meta(g, detail::kPendingArmed),
                                          std::memory_order_release, std::memory_order_relaxed);
@@ -3389,7 +3505,9 @@ class Topic {
     return enqueue_pending(entry, g, cell);
   }
 
-  void flush_pending(uint32_t g) {
+  // The caller must be visible to recovery while it flushes: through `journal`
+  // for an endpoint, through kFlushByte and a repair request otherwise.
+  void flush_pending(uint32_t g, FlushJournal* journal, uint64_t wait_ns) {
     if (g < 1 || g > kMaxGroups) return;
     bool woke = false;
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
@@ -3398,13 +3516,15 @@ class Topic {
       if (detail::pending_group(meta) != g) continue;
       const uint32_t phase = detail::pending_phase(meta);
       if (phase == detail::kPendingFlushing) {
-        if (!resume_flush(entry, g)) return;
+        if (journal) journal->open();
+        if (!resume_flush(entry, g, wait_ns)) return;
         woke = true;
         continue;
       }
       if (phase != detail::kPendingArmed) continue;
       const uint32_t cell = entry.cell.load(std::memory_order_acquire);
       if (cell == detail::kNoEntry) continue;
+      if (journal) journal->open();
       if (!entry.meta.compare_exchange_strong(
               meta, detail::make_pending_meta(g, detail::kPendingFlushing),
               std::memory_order_acq_rel)) {
@@ -3419,8 +3539,33 @@ class Topic {
     }
   }
 
-  void flush_all_pending() {
-    for (uint32_t g = 1; g <= kMaxGroups; ++g) flush_pending(g);
+  // For the maintenance calls. The caller holds mutex_ and kFlushByte.
+  void flush_all_pending(uint64_t wait_ns) {
+    flushing_.store(true, std::memory_order_relaxed);
+    // As in begin_activity(): whoever sees a store of the flush sees the flag.
+    std::atomic_thread_fence(std::memory_order_release);
+    for (uint32_t g = 1; g <= kMaxGroups; ++g) flush_pending(g, nullptr, wait_ns);
+    flushing_.store(false, std::memory_order_release);
+  }
+
+  // A maintenance call is flushing without a slot. An endpoint constructor on
+  // another thread shares fd_, whose own lock never conflicts with itself.
+  bool slotless_flush() const {
+    return flushing_.load(std::memory_order_acquire) ||
+           detail::ofd_held_elsewhere(fd_, detail::kFlushByte);
+  }
+
+  bool has_flushable() const {
+    for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
+      const auto& entry = region_->pending[k];
+      const uint32_t phase = detail::pending_phase(entry.meta.load(std::memory_order_acquire));
+      if (phase == detail::kPendingFlushing) return true;
+      if (phase == detail::kPendingArmed &&
+          entry.cell.load(std::memory_order_acquire) != detail::kNoEntry) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Drops armed parked holds for a non-durable group whose incarnation has
@@ -3601,7 +3746,7 @@ class Topic {
     s.stats.held_loans.store(0, std::memory_order_relaxed);
     end_activity(i, counter);
     if (may_leak) {
-      region_->repair_pending.store(1, std::memory_order_relaxed);
+      request_repair();
       if (leak) *leak = true;
     }
     SHM_PUBSUB_FAULT_POINT("reclaim.before_free");
@@ -3688,7 +3833,8 @@ class Topic {
   }
 
   // Waits until every live slot that was inside an operation has moved on,
-  // so anything such a writer had half done before the call is complete.
+  // so anything such a writer had half done before the call is complete. The
+  // same goes for a maintenance call that is flushing without a slot.
   // Reclaimers in their passive phase (kOpReclaim) touch no shared queue.
   bool wait_for_writers(uint64_t wait_ns, uint64_t self) {
     uint64_t seen[kSlots] = {};
@@ -3704,7 +3850,8 @@ class Topic {
       }
     }
     const uint64_t deadline = detail::monotonic_ns() + wait_ns;
-    while (pending) {
+    bool flushing = slotless_flush();
+    while (pending || flushing) {
       SHM_PUBSUB_FAULT_POINT("repair.waiting_for_writers");
       for (uint64_t p = pending; p; p &= p - 1) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(p));
@@ -3713,7 +3860,8 @@ class Topic {
           pending &= ~(1ULL << i);
         }
       }
-      if (!pending) break;
+      if (flushing) flushing = slotless_flush();
+      if (!pending && !flushing) break;
       if (detail::monotonic_ns() > deadline) return false;
       std::this_thread::yield();
     }
@@ -4088,13 +4236,15 @@ class Topic {
     uint64_t mark;  // a dead publisher's eviction mark to undo, or 0
   };
 
-  void scan_queue(Queue& q, std::vector<uint32_t>& refs, std::vector<CellFix>& fixes,
+  // Returns false when the positions make no sense, so that the references
+  // the queue holds cannot be counted.
+  bool scan_queue(Queue& q, std::vector<uint32_t>& refs, std::vector<CellFix>& fixes,
                   RecoveryReport& rep) {
     const uint64_t d = q.dequeue_pos.load(std::memory_order_acquire);
     const uint64_t e = q.enqueue_pos.load(std::memory_order_acquire);
     if (e < d || e - d > kQueueCapacity) {
       ++rep.inconsistencies;
-      return;
+      return false;
     }
     // Every live endpoint is idle, so a mark is a dead publisher's: before
     // the head it marks a claimed cell, at or after it a committed one.
@@ -4125,9 +4275,15 @@ class Topic {
         fixes.push_back(fix);
       }
     }
+    return true;
   }
 
-  Status repair(uint64_t live, RecoveryReport& rep) {
+  // One scan and the repairs it calls for. Sets `applied` once the scan is
+  // accepted and repairs begin. kOk only if every one of them took effect;
+  // kBusy with `applied` set means a live endpoint changed a word after the
+  // scan, so what it needs has to be worked out again.
+  Status repair(uint64_t live, RecoveryReport& rep, bool& applied) {
+    rep.inconsistencies = 0;
     uint64_t activity[kSlots] = {};
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (!(live & (1ULL << i))) continue;
@@ -4152,13 +4308,16 @@ class Topic {
     for (uint32_t id = 0; id < kBlockIds; ++id) {
       states[id] = header(id).state.load(std::memory_order_acquire);
     }
+    bool queues_ok = true;
     for (uint32_t j = kMaxPublishers; j < kSlots; ++j) {
       if (detail::lifecycle_state(slot(j).lifecycle.load(std::memory_order_acquire)) !=
           detail::kSlotFree) {
-        scan_queue(slot(j).queue, refs, fixes, rep);
+        queues_ok &= scan_queue(slot(j).queue, refs, fixes, rep);
       }
     }
-    for (uint32_t g = 1; g <= kMaxGroups; ++g) scan_queue(group(g).queue, refs, fixes, rep);
+    for (uint32_t g = 1; g <= kMaxGroups; ++g) {
+      queues_ok &= scan_queue(group(g).queue, refs, fixes, rep);
+    }
     // One reference per row. Two groups parked on one block contribute two.
     for (uint32_t p = 0; p < kMaxSubscribers * kLoanEntries; ++p) {
       const uint32_t cell = region_->pending[p].cell.load(std::memory_order_acquire);
@@ -4172,7 +4331,11 @@ class Topic {
         return Status::kBusy;
       }
     }
-    if (!list_ok) return Status::kCorrupted;
+    if (!list_ok || !queues_ok) return Status::kCorrupted;
+    applied = true;
+    bool complete = true;
+    bool damaged = false;
+    SHM_PUBSUB_FAULT_POINT("repair.after_snapshot");
 
     // The snapshot above is consistent. Cells and blocks found unowned in it
     // cannot become reachable again, so the repairs below are safe even if
@@ -4185,8 +4348,9 @@ class Topic {
         // A marked cell at or after the head is committed again; a claimed
         // one is released like any claimed cell, its reference uncounted.
         const uint64_t next = fixes[k].pos < d ? fixes[k].pos + kQueueCapacity : fixes[k].pos + 1;
-        if (c.sequence.compare_exchange_strong(expected, next, std::memory_order_acq_rel) &&
-            fixes[k].pos < d) {
+        if (!c.sequence.compare_exchange_strong(expected, next, std::memory_order_acq_rel)) {
+          complete = false;
+        } else if (fixes[k].pos < d) {
           ++rep.cells_released;
         }
         continue;
@@ -4196,6 +4360,8 @@ class Topic {
       const uint64_t next = fixes[k].hole ? fixes[k].pos + 1 : fixes[k].pos + kQueueCapacity;
       if (c.sequence.compare_exchange_strong(expected, next, std::memory_order_acq_rel)) {
         ++(fixes[k].hole ? rep.holes_filled : rep.cells_released);
+      } else {
+        complete = false;
       }
     }
     for (uint32_t p = 0; p < kMaxPublishers; ++p) {
@@ -4219,22 +4385,29 @@ class Topic {
           (observed & holders) | (static_cast<uint64_t>(refs[id]) << detail::kMaxHolderBits);
       if (in_free[id]) {
         if (observed != 0 || refs[id] != 0) ++rep.inconsistencies;
+        // A leftover count alone is harmless: the next loan overwrites the
+        // word. A live reference to a free block cannot be repaired, since the
+        // block cannot be taken out of the list.
+        if ((observed & holders) != 0 || refs[id] != 0) damaged = true;
         continue;
       }
       if (computed == observed && computed != 0) continue;
       uint64_t expected = observed;
       if (!header(id).state.compare_exchange_strong(expected, computed,
                                                     std::memory_order_acq_rel)) {
+        complete = false;
         continue;
       }
       if (computed == 0) {
+        SHM_PUBSUB_FAULT_POINT("repair.before_push");
         push_free(id, true);
         ++rep.orphans_freed;
       } else {
         ++rep.states_repaired;
       }
     }
-    return Status::kOk;
+    if (damaged) return Status::kCorrupted;
+    return complete ? Status::kOk : Status::kBusy;
   }
 
   static Snapshot make_snapshot(const Region& region, const char* blocks, int fd) {
@@ -4312,6 +4485,7 @@ class Topic {
   Region* region_ = nullptr;
   char* blocks_ = nullptr;
   std::mutex mutex_;
+  std::atomic<bool> flushing_{false};
 };
 
 template <class C>

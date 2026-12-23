@@ -7,6 +7,18 @@ processes cannot share a region. Source changes are small: see the migration not
 
 ### Fixed
 
+- `recover()` returned `kOk` and dropped the pending repair request when a live endpoint
+  changed a block word or queue cell between its scan and its repair, so the block stayed
+  lost. It now scans again, at most three times, and otherwise returns `kBusy` and leaves
+  the request for the next `collect_garbage()`. A queue whose positions cannot be read,
+  or a free block that is still referenced, is reported as `kCorrupted`, not `kOk`.
+- A repair request made while another process was inside `recover()` was cleared when that
+  older call finished. `repair_pending` now counts requests, and `recover()` clears it
+  only if no request arrived after its scan began. The layout is unchanged.
+- `recover()` treated a stopped process that was moving a parked hold back to its group
+  queue as idle, and dropped or duplicated the reference it was moving. It now returns
+  `kBusy` until that process continues or dies. If it dies, `collect_garbage()` alone
+  returns the reference; before, only an explicit `recover()` did.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
