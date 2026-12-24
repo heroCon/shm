@@ -2,11 +2,35 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 11); 0.3 and earlier 0.4
-processes cannot share a region. Source changes are small: see the migration notes below.
+This release changes the shared-memory layout (layout 11); 0.3 and earlier
+processes cannot share a region. Earlier 0.4 builds are also layout 11, so they
+attach to it, but they must not be mixed with this release (see below). Source
+changes are small: see the migration notes below.
+
+**Do not mix old and new 0.4 binaries on one region.** The recovery protocol
+changed while `kLayoutVersion` stayed 11: `repair_pending` is now a request
+count instead of a flag, and a flush is recorded with the `kOpFlush` activity
+op and the 4094-byte lock. An older 0.4 binary does not understand either, so
+it can hide its flush from recovery, clear a new request with `store(0)`, or
+collapse a count with `store(1)`. Stop every old 0.4 process before upgrading,
+or create a new region. The version check does not reject the old binary until
+the layout is raised to 12 in the following step.
 
 ### Fixed
 
+- `recover()` returned `kOk` and dropped the pending repair request when a live endpoint
+  changed a block word or queue cell between its scan and its repair, so the block stayed
+  lost. It now scans again, at most three times, and otherwise returns `kBusy` and leaves
+  the request for the next `collect_garbage()`. A queue whose positions cannot be read,
+  or a free block that is still referenced, is reported as `kCorrupted`, not `kOk`.
+- A repair request made while another process was inside `recover()` was cleared when that
+  older call finished. `repair_pending` now counts requests, and `recover()` clears it
+  only if no request arrived after its scan began. The layout stays 11, so old 0.4
+  binaries are not rejected: stop them before upgrading (see the warning above).
+- `recover()` treated a stopped process that was moving a parked hold back to its group
+  queue as idle, and dropped or duplicated the reference it was moving. It now returns
+  `kBusy` until that process continues or dies. If it dies, `collect_garbage()` alone
+  returns the reference; before, only an explicit `recover()` did.
 - A durable at-least-once group whose only consumer died holding a message, with the
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,

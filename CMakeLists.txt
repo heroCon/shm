@@ -80,7 +80,26 @@ if(SHM_PUBSUB_BUILD_TESTS)
   add_test(NAME pending_p0_4_live_finish_test
            COMMAND pending_once_test --case recover_during_live_finish)
   set_tests_properties(pending_p0_4_collect_leak_test pending_p0_4_live_finish_test
-                       PROPERTIES DISABLED TRUE LABELS "p0-4-blocker")
+                       PROPERTIES TIMEOUT 60)
+  # When a recovery is complete: who is still flushing, which repairs took
+  # effect, and which requests it answered.
+  foreach(case recover_keeps_live_take_flush
+               recover_keeps_live_collect_flush
+               collect_alone_after_dead_take_flush
+               collect_alone_after_dead_collect_flush
+               collect_alone_after_dead_recover_flush
+               live_collect_flush_keeps_its_cell
+               recover_repairs_after_lost_cas
+               recover_reports_unfinished_repair
+               request_during_recovery_survives
+               collect_alone_after_dead_recovery
+               recover_reports_referenced_free_block
+               collect_reclaims_dead_publisher_during_live_flush
+               recount_skips_flush_started_after_gate
+               recover_reports_unreadable_queue_positions)
+    add_test(NAME recovery_${case} COMMAND pending_once_test --case ${case})
+    set_tests_properties(recovery_${case} PROPERTIES TIMEOUT 60)
+  endforeach()
   # The path taken with UAPI headers older than Linux 6.7, on any build host.
   add_executable(io_uring_off_test tests/io_uring_test.cpp)
   shm_pubsub_internal_target(io_uring_off_test)

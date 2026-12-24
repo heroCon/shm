@@ -22,7 +22,7 @@ enum class Status {
   kNotSupported,     // the kernel lacks a required feature
   kTimedOut,         // blocking call reached its deadline
   kStopped,          // stop() cancelled a blocking call
-  kBusy,             // recover(): no quiescent window observed; retry later
+  kBusy,             // recover(): no quiescent window, or repair unfinished; retry later
   kDeadLettered,     // requeue(): max_deliveries reached; the message was dropped
 };
 

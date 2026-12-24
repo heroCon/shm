@@ -80,17 +80,38 @@ queue cells they left behind. It does not need a quiescent topic. It waits, boun
   the release retries: the holder bit is already there.
 
 If a wait times out the slot stays `RECLAIMING` and the next pass resumes it. Where a
-dead owner may have leaked a block that this pass cannot attribute, it sets a shared
-`repair_pending` flag before changing the slot from `RECLAIMING` to `FREE`. If the
+dead owner may have leaked a block that this pass cannot attribute, it raises the shared
+`repair_pending` request count before changing the slot from `RECLAIMING` to `FREE`. If the
 reclaimer dies in that window, the next pass still sees the `RECLAIMING` slot and
-finishes it; after the slot is `FREE`, the flag remains until the next
+finishes it; after the slot is `FREE`, the request remains until the next
 `collect_garbage()`, or the next `loan()` that finds the pool empty, runs `recover()`
-and clears it. `collect_garbage()` takes
+and answers it. `collect_garbage()` takes
 an optional `RecoveryReport`; `full_repair` says that fallback ran.
 
-`recover()` is unchanged in shape:
+**Mixed 0.4 builds.** `repair_pending` changed from a flag to a request count, and
+flushes now use the `kOpFlush` activity op and the 4094-byte lock, without a layout
+version change yet (still 11). Do not run old and new 0.4 binaries against the same
+region: an older binary can hide its flush from recovery, clear a new request with
+`store(0)`, or collapse a count with `store(1)`. Stop every old process before
+upgrading, or create a new region.
 
-1. takes the maintenance lock byte, then locks every slot byte it can; those slots are
+**Who is flushing.** Moving a parked hold back to its group queue passes through states
+in which a reference is in no row and no cell. Whoever does it is visible to recovery:
+
+| Flusher | Running or stopped | Dead | Finished |
+|---|---|---|---|
+| `take()` | slot byte locked, activity word says `flush` | byte free, word still says `flush`: reclaiming the slot requests a full repair | word idle |
+| `collect_garbage()`, `recover()` | flush byte (4094) locked, one request raised | byte free, request still counted: the next collection runs `recover()` | request withdrawn or answered, byte free |
+
+A `take()` that finds nothing parked writes nothing for this, and a collection that finds
+nothing parked makes no extra system call. This does not stop another `take()` or
+`collect_garbage()` from taking over a stopped `take()`'s row; the row has no generation
+or executor field.
+
+`recover()`:
+
+1. takes the maintenance lock byte. If anyone else is flushing it returns `kBusy` without
+   changing anything. Then it locks every slot byte it can; those slots are
    dead and are reclaimed. A durable at-least-once hold that does not fit in the group
    queue is parked in `Region::pending` (layout 11, one row per subscriber loan) and
    the slot is freed; the block word keeps a queue-unit for that entry, which step 3
@@ -109,7 +130,13 @@ an optional `RecoveryReport`; `full_repair` says that fallback ran.
 4. fills cells a dead producer reserved but never committed with a tombstone that
    readers skip (`holes_filled`), and releases cells a dead consumer claimed but never
    released (`cells_released`);
-5. clears pin masks left by dead publishers (`pins_cleared`).
+5. clears pin masks left by dead publishers (`pins_cleared`);
+6. if a CAS in steps 3 or 4 failed, because a live endpoint resumed and changed the word,
+   scans again from step 2, at most three scans in all. If a repair is still outstanding
+   it returns `kBusy` and leaves its request, so the next `collect_garbage()` repeats the
+   repair. `kOk` means every repair the scan called for took effect. Only then is
+   `repair_pending` cleared, by a CAS from the count read before the scan, so a request
+   made since stays.
 
 The repairs in steps 3–5 are made by CAS against the snapshot, so they are safe even if
 live endpoints resume immediately after the scan.
@@ -249,7 +276,22 @@ These are known and deliberate; none silently loses capacity.
   commit with a single CAS, and the crash points around them are covered above. If the
   list is found structurally damaged anyway (for example by a stray write into shared
   memory), `recover()` reports `kCorrupted` and does not try to rebuild it; recreate the
-  region.
+  region. The same status reports queue positions that make no sense and a free block
+  that is still referenced.
+- **Recount and a flush that starts after the gate.** `recount_in_flight()` checks
+  for a live `take()` flush or a slotless maintenance flush (`kFlushByte`) before
+  calling `recount_block()`, and `recount_block()` checks again after reading the
+  parked rows and queues and before its CAS. If a flusher's temporary unit was in
+  the block word before the recount's `observed` load, that acquire load orders the
+  flusher's activity store or lock before the recheck, which therefore sees the
+  active flush; if the temporary unit is added after the recheck, it changes the
+  word and fails the CAS. The recount also reads parked rows before queue cells
+  and only installs a lower count. A flush that starts and finishes entirely
+  inside one scan can still be seen half-moved between a row and its queue cell;
+  that can leave an over-count (a block held with no live reference), which a
+  later `recover()` clears, rather than freeing a block that is still queued.
+  Separately, another `take()` or `collect_garbage()` can take over a stopped
+  `take()`'s row (`pending_matches()` has no executor or generation field).
 - **Lost wake-ups.** A publisher killed after enqueueing but before waking a reader
   delays that reader until the next publish, `stop()`, or its timeout.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message

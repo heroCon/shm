@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include "test_util.hpp"
@@ -163,9 +164,12 @@ Child arm_holder(const shm_pubsub::Options& o, const SubscriberOptions& w = dura
   return c;
 }
 
-// Stops in a collect_garbage() of its own process at `point`. After SIGCONT it
-// writes one byte and exits.
-Child stop_in_collect(const shm_pubsub::Options& o, const char* point) {
+// Stops in a collect_garbage() or recover() of its own process, which has no
+// endpoint, at `point`. After SIGCONT it writes one byte and exits: 1, or 2 when
+// recover() did not return kOk.
+enum Maintenance { kCollect, kRecover };
+
+Child stop_in_maintenance(const shm_pubsub::Options& o, const char* point, Maintenance call) {
   int fds[2];
   require_exit(pipe(fds) == 0);
   const pid_t pid = fork();
@@ -174,12 +178,16 @@ Child stop_in_collect(const shm_pubsub::Options& o, const char* point) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     close(fds[0]);
     close_inherited_fds(fds[1]);
-    const unsigned char done = 1;
+    unsigned char done = 1;
     {
       Topic t(o);
       g_stop_at = point;
       shm_pubsub::detail::fault_hook() = stop_at;
-      t.collect_garbage();
+      if (call == kCollect) {
+        t.collect_garbage();
+      } else if (t.recover() != Status::kOk) {
+        done = 2;
+      }
       shm_pubsub::detail::fault_hook() = nullptr;
     }
     if (write(fds[1], &done, 1) != 1) _exit(2);
@@ -190,6 +198,10 @@ Child stop_in_collect(const shm_pubsub::Options& o, const char* point) {
   c.pid = pid;
   c.fd = fds[0];
   return c;
+}
+
+Child stop_in_collect(const shm_pubsub::Options& o, const char* point) {
+  return stop_in_maintenance(o, point, kCollect);
 }
 
 // The mapped region itself, for the words no public call reports.
@@ -328,6 +340,80 @@ Child stop_in_take(const shm_pubsub::Options& o, const char* point) {
       shm_pubsub::detail::fault_hook() = nullptr;
     }
     if (write(fds[1], &taken, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  return c;
+}
+
+// Joins a durable group, says it is ready, waits for 'g', then takes one
+// message and stops inside take() at `point`. After SIGCONT it writes the
+// payload byte (0 when none was taken) and exits.
+Child take_on_signal(const shm_pubsub::Options& o, const char* point) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    unsigned char taken = 0;
+    {
+      Topic t(o);
+      Topic::Subscriber s(t, durable());
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(2);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(3);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      Topic::ReadLoan loan;
+      if (s.take(loan) == Status::kOk && loan.size() == 1) {
+        taken = static_cast<unsigned char>(loan.data()[0]);
+      }
+      shm_pubsub::detail::fault_hook() = nullptr;
+    }
+    if (write(fds[1], &taken, 1) != 1) _exit(4);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
+  return c;
+}
+
+// Stops inside publish() at `point`. After SIGCONT it finishes publishing and
+// writes one byte and exits.
+Child stop_in_publish(const shm_pubsub::Options& o, char payload, const char* point) {
+  int fds[2];
+  require_exit(pipe(fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    {
+      Topic t(o);
+      Topic::Publisher p(t);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      Topic::WriteLoan loan;
+      if (p.loan(1, loan) == Status::kOk) {
+        loan.data()[0] = payload;
+        p.publish(std::move(loan));
+      }
+      shm_pubsub::detail::fault_hook() = nullptr;
+    }
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(2);
     _exit(0);
   }
   close(fds[1]);
@@ -1010,10 +1096,8 @@ bool takeover_after_match_queue_full() {
   return settle(topic, expect, "match/full") && ok;
 }
 
-// Known P0-4 blockers: a flush is not journaled.
-
-// Nothing tells collect_garbage() that the dead finisher owed a reference, so
-// it does not ask for the full repair that would find it.
+// The dead finisher's activity word tells its reclamation that it may have owed
+// a reference, so collect_garbage() asks for the full repair that finds it.
 bool collect_alone_reclaims_cell_clear_crash() {
   ScopedName name("pending_collect_only");
   const shm_pubsub::Options o = options_for(name);
@@ -1036,8 +1120,8 @@ bool collect_alone_reclaims_cell_clear_crash() {
   return refs_are(raw, a, 0, 0, 1, "after collect_garbage");
 }
 
-// recover() sees a live finisher stopped between the clear and the release as
-// idle and folds the reference it is about to drop.
+// recover() must not take a live finisher stopped between the clear and the
+// release for idle and fold the reference it is about to drop.
 bool recover_during_live_finish() {
   ScopedName name("pending_live_finish");
   const shm_pubsub::Options o = options_for(name);
@@ -1061,6 +1145,466 @@ bool recover_during_live_finish() {
   if (taken != 0) erase_letter(expect, static_cast<char>(taken));
   ok &= refs_are(raw, a, 1, 0, 0, "still queued");
   return settle(topic, expect, "live_finish") && ok;
+}
+
+// Every point at which a flusher can stop, in order.
+const char* const kFlushPoints[] = {"pending.before_temp_ref", "pending.before_enqueue",
+                                    "pending.after_match",     "queue.after_reserve",
+                                    "pending.after_enqueue",   "pending.after_cell_clear"};
+
+// A parked, one free queue cell, and nothing else outstanding: B is consumed.
+struct ParkedRoom {
+  explicit ParkedRoom(const char* tag)
+      : name(tag), o(options_for(name)), topic(o), pub(topic), raw(o) {
+    std::string expect;
+    std::string backlog;
+    park_a(o, topic, pub, expect, backlog);
+    a = raw.parked_block();
+    consumer.reset(new Topic::Subscriber(topic, durable()));
+    Topic::ReadLoan loan;
+    require_exit(take_one(*consumer, loan) == 'B');
+  }
+  uint32_t requests() { return raw.region().repair_pending.load(); }
+
+  ScopedName name;
+  shm_pubsub::Options o;
+  Topic topic;
+  Topic::Publisher pub;
+  Raw raw;
+  uint32_t a = 0;
+  std::unique_ptr<Topic::Subscriber> consumer;
+};
+
+bool expect_true(bool ok, const char* where, const char* what) {
+  if (!ok) std::fprintf(stderr, "  %s: %s\n", where, what);
+  return ok;
+}
+
+// A stopped flusher is alive: recover() reports kBusy and changes neither the
+// block nor the row, whichever reference the flusher is moving. Once resumed it
+// finishes, every message arrives once, and nothing is left to repair.
+bool recover_keeps_live_flush(bool in_take) {
+  bool all = true;
+  for (const char* point : kFlushPoints) {
+    ParkedRoom s("pending_live_flush");
+    Child flusher = in_take ? stop_in_take(s.o, point) : stop_in_collect(s.o, point);
+    require_exit(wait_stopped(flusher));
+    const uint64_t state = s.raw.state(s.a);
+    const bool parked = s.raw.row() != nullptr;
+    const uint32_t tagged = s.raw.tagged_rows();
+    bool ok = expect_true(s.topic.recover() == Status::kBusy, point, "recover() was not busy");
+    ok &= expect_true(s.raw.state(s.a) == state, point, "recover() changed the block");
+    ok &= expect_true((s.raw.row() != nullptr) == parked && s.raw.tagged_rows() == tagged, point,
+                      "recover() changed the row");
+    unsigned char byte = 0;
+    ok &= expect_true(resume_child(flusher, byte), point, "flusher did not finish");
+    std::string got = drain_all(*s.consumer);
+    if (in_take) got.insert(got.begin(), static_cast<char>(byte));
+    ok &= expect_true(got == "CDEA", point, got.c_str());
+    ok &= refs_are(s.raw, s.a, 0, 0, 1, point);
+    ok &= recover_fixes(s.topic, 0, 0, point);
+    ok &= expect_true(s.requests() == 0, point, "a repair request was left behind");
+    ok &= free_blocks(s.topic) == Topic::kBlockCount;
+    all &= ok;
+  }
+  return all;
+}
+bool recover_keeps_live_take_flush() { return recover_keeps_live_flush(true); }
+bool recover_keeps_live_collect_flush() { return recover_keeps_live_flush(false); }
+
+// The same flushers, killed there. collect_garbage() alone must return every
+// reference they left, whether or not they had an endpoint slot.
+enum FlusherKind { kTakeFlusher, kCollectFlusher, kRecoverFlusher };
+
+bool collect_alone_after_dead_flush(FlusherKind kind) {
+  bool all = true;
+  for (const char* point : kFlushPoints) {
+    ParkedRoom s("pending_dead_flush");
+    Child flusher =
+        kind == kTakeFlusher
+            ? stop_in_take(s.o, point)
+            : stop_in_maintenance(s.o, point, kind == kCollectFlusher ? kCollect : kRecover);
+    require_exit(wait_stopped(flusher));
+    kill_child(flusher);
+    std::string got;
+    // The first pass repairs, the later ones must find nothing to do. Draining
+    // in between makes room for a hold that went back to its row.
+    for (int i = 0; i < 3; ++i) {
+      s.topic.collect_garbage();
+      got += drain_all(*s.consumer);
+    }
+    bool ok = expect_true(got == "CDEA", point, got.c_str());
+    ok &= refs_are(s.raw, s.a, 0, 0, 1, point);
+    ok &= expect_true(s.requests() == 0, point, "still asks for a repair");
+    ok &= expect_true(free_blocks(s.topic) == Topic::kBlockCount, point, "blocks are missing");
+    all &= ok;
+  }
+  return all;
+}
+bool collect_alone_after_dead_take_flush() { return collect_alone_after_dead_flush(kTakeFlusher); }
+bool collect_alone_after_dead_collect_flush() {
+  return collect_alone_after_dead_flush(kCollectFlusher);
+}
+bool collect_alone_after_dead_recover_flush() {
+  return collect_alone_after_dead_flush(kRecoverFlusher);
+}
+
+// A collector without a slot stops between reserving and committing a cell.
+// Local repair for another dead member must not take the cell for a dead one's.
+bool live_collect_flush_keeps_its_cell() {
+  ParkedRoom s("pending_live_hole");
+  Child member = arm_holder(s.o);
+  Child flusher = stop_in_collect(s.o, "queue.after_reserve");
+  require_exit(wait_stopped(flusher));
+  kill_child(member);
+  shm_pubsub::RecoveryReport report;
+  bool ok = expect_true(s.topic.collect_garbage(&report) == 0 && report.holes_filled == 0,
+                        "live_hole", "a live flusher's cell was resolved");
+  unsigned char done = 0;
+  ok &= resume_child(flusher, done);
+  ok &= expect_true(s.topic.collect_garbage() == 1, "live_hole", "dead member not reclaimed");
+  const std::string got = drain_all(*s.consumer);
+  ok &= expect_true(got == "CDEA", "live_hole", got.c_str());
+  return recover_fixes(s.topic, 0, 0, "live_hole") && ok;
+}
+
+// Runs in recover(), between its scan and its repairs.
+void (*g_after_snapshot)() = nullptr;
+int g_snapshots = 0;
+void on_snapshot(const char* name) {
+  if (g_after_snapshot == nullptr || std::strcmp(name, "repair.after_snapshot") != 0) return;
+  ++g_snapshots;
+  g_after_snapshot();
+}
+
+Status recover_with(Topic& topic, void (*after_snapshot)()) {
+  g_after_snapshot = after_snapshot;
+  g_snapshots = 0;
+  shm_pubsub::detail::fault_hook() = on_snapshot;
+  const Status status = topic.recover();
+  shm_pubsub::detail::fault_hook() = nullptr;
+  g_after_snapshot = nullptr;
+  return status;
+}
+
+Topic::Subscriber* g_reader = nullptr;
+Topic::ReadLoan* g_loan = nullptr;
+
+// Leaves A held by the consumer through g_loan with one queue-unit too many.
+void leak_unit_on_held_block(ParkedRoom& s, Topic::ReadLoan& loan) {
+  Child finisher = stop_in_take(s.o, "pending.after_cell_clear");
+  require_exit(wait_stopped(finisher));
+  kill_child(finisher);
+  for (const char want : {'C', 'D', 'E', 'A'}) {
+    loan.reset();
+    require_exit(take_one(*s.consumer, loan) == want);
+  }
+  require_exit(s.raw.units(s.a) == 1);
+  g_reader = s.consumer.get();
+  g_loan = &loan;
+}
+
+// The consumer releases A once, after the scan: the CAS on A's word fails.
+// recover() may only return kOk if it repaired the word all the same.
+bool recover_repairs_after_lost_cas() {
+  ParkedRoom s("recovery_lost_cas");
+  Topic::ReadLoan loan;
+  leak_unit_on_held_block(s, loan);
+  const Status status = recover_with(s.topic, [] { g_loan->reset(); });
+  std::printf("  lost_cas: recover=%s scans=%d units=%u in_free_list=%u requests=%u\n",
+              shm_pubsub::to_string(status), g_snapshots, s.raw.units(s.a), s.raw.times_free(s.a),
+              s.requests());
+  bool ok = expect_true(status == Status::kOk, "lost_cas", "one lost race was not repeated");
+  ok &= refs_are(s.raw, s.a, 0, 0, 1, "recover() returned ok");
+  ok &= expect_true(s.requests() == 0, "lost_cas", "still asks for a repair");
+  return recover_fixes(s.topic, 0, 0, "lost_cas") && ok;
+}
+
+// The consumer changes A's word after every scan. recover() gives up after a
+// bounded number of scans, says so, and leaves the request for
+// collect_garbage(), which finishes the repair once the word holds still.
+bool recover_reports_unfinished_repair() {
+  ParkedRoom s("recovery_unfinished");
+  Topic::ReadLoan loan;
+  leak_unit_on_held_block(s, loan);
+  const Status status = recover_with(s.topic, [] {
+    if (*g_loan) {
+      require_exit(g_loan->requeue() == Status::kOk);
+    } else {
+      require_exit(g_reader->take(*g_loan) == Status::kOk);
+    }
+  });
+  std::printf("  unfinished: recover=%s scans=%d units=%u requests=%u\n",
+              shm_pubsub::to_string(status), g_snapshots, s.raw.units(s.a), s.requests());
+  bool ok = expect_true(status == Status::kBusy, "unfinished", "recover() hid a failed repair");
+  ok &= expect_true(g_snapshots >= 1 && g_snapshots <= 8, "unfinished", "unbounded scans");
+  ok &= expect_true(s.requests() != 0, "unfinished", "the request was dropped");
+  loan.reset();
+  drain_all(*s.consumer);
+  s.topic.collect_garbage();
+  ok &= refs_are(s.raw, s.a, 0, 0, 1, "after collect_garbage");
+  ok &= expect_true(s.requests() == 0, "unfinished", "still asks for a repair");
+  return recover_fixes(s.topic, 0, 0, "unfinished") && ok;
+}
+
+// A publisher that is idle during the scan of a stopped recover() then dies
+// with a block in no list. Its reclamation asks for a repair the running
+// recover() cannot have made, so that recover() must not clear the request.
+bool request_during_recovery_survives() {
+  ScopedName name("recovery_request");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Raw raw(o);
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  Child victim;
+  victim.pid = fork();
+  require_exit(victim.pid >= 0);
+  if (victim.pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    Topic t(o);
+    Topic::Publisher p(t);
+    char byte = 'j';
+    if (write(fds[1], &byte, 1) != 1 || read(fds[1], &byte, 1) != 1) _exit(2);
+    g_stop_at = "loan.after_pop";
+    shm_pubsub::detail::fault_hook() = stop_at;
+    Topic::WriteLoan loan;
+    p.loan(1, loan);
+    _exit(3);
+  }
+  close(fds[1]);
+  victim.fd = fds[0];
+  char joined = 0;
+  require_exit(read(victim.fd, &joined, 1) == 1 && joined == 'j');
+
+  Child recovery = stop_in_maintenance(o, "repair.after_snapshot", kRecover);
+  require_exit(wait_stopped(recovery));
+  release_holder(victim);
+  require_exit(wait_stopped(victim));
+  kill_child(victim);
+  shm_pubsub::RecoveryReport report;
+  bool ok = topic.collect_garbage(&report) == 1 && report.full_repair &&
+            report.full_repair_status == Status::kBusy;
+  const uint32_t before = raw.region().repair_pending.load();
+  unsigned char done = 0;
+  ok &= resume_child(recovery, done);
+  // The older recover() did finish everything its own scan found.
+  ok &= expect_true(done == 1, "request", "the older recover() failed");
+  const uint32_t after = raw.region().repair_pending.load();
+  const uint32_t leaked = free_blocks(topic);
+  for (int i = 0; i < 3; ++i) topic.collect_garbage();
+  std::printf("  request: pending=%u->%u free=%u->%u/%u after collect_garbage\n", before, after,
+              leaked, free_blocks(topic), Topic::kBlockCount);
+  ok &= expect_true(after != 0, "request", "the older recover() cleared a newer request");
+  ok &= expect_true(free_blocks(topic) == Topic::kBlockCount, "request", "the block stays lost");
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "request", "still asks for a repair");
+  return recover_fixes(topic, 0, 0, "request") && ok;
+}
+
+// recover() dies between zeroing an orphan's word and listing the block. No
+// slot records that, so only its own request makes the next collection repeat
+// the repair.
+bool collect_alone_after_dead_recovery() {
+  ScopedName name("recovery_dead");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Raw raw(o);
+  uint32_t orphan = 0;
+  require_exit(raw.region().free_list.pop(orphan));
+  Child recovery = stop_in_maintenance(o, "repair.before_push", kRecover);
+  require_exit(wait_stopped(recovery));
+  kill_child(recovery);
+  topic.collect_garbage();
+  bool ok = refs_are(raw, orphan, 0, 0, 1, "after collect_garbage");
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "dead", "still asks for a repair");
+  return recover_fixes(topic, 0, 0, "dead") && ok;
+}
+
+// A block that is both queued and free cannot be repaired. kOk would be false.
+bool recover_reports_referenced_free_block() {
+  ScopedName name("recovery_damaged");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Topic::Subscriber sub(topic, durable());
+  Raw raw(o);
+  publish(pub, 'A');
+  const uint32_t id =
+      shm_pubsub::detail::cell_block(raw.region().groups[1].queue.cell(0).value.load());
+  require_exit(raw.region().free_list.force_push(id));
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  return expect_true(status == Status::kCorrupted && report.inconsistencies == 1, "damaged",
+                     shm_pubsub::to_string(status));
+}
+
+// collect_garbage() reclaims a dead publisher whose last operation names A
+// while a live take() is flushing A with a temporary reference. Recounting A
+// then must not drop that reference; the reclaim leaves a repair request.
+bool collect_reclaims_dead_publisher_during_live_flush() {
+  ScopedName name("recovery_dead_pub_flush");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Raw raw(o);
+
+  Child holder = arm_holder(o);
+  Child publisher = stop_in_publish(o, 'A', "publish.before_release");
+  require_exit(wait_stopped(publisher));
+  release_holder(holder);
+  require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+  for (char c = 'B'; c <= 'E'; ++c) publish(pub, c);
+  require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+  kill_child(holder);
+  require_exit(topic.collect_garbage() >= 1);
+  const uint32_t a = raw.parked_block();
+  bool ok = refs_are(raw, a, 1, 1, 0, "parked with dead publisher bit");
+
+  Topic::Subscriber consumer(topic, durable());
+  Topic::ReadLoan loan;
+  require_exit(take_one(consumer, loan) == 'B');
+  loan.reset();
+  Child flusher = stop_in_take(o, "pending.before_enqueue");
+  require_exit(wait_stopped(flusher));
+  ok &= refs_are(raw, a, 2, 1, 0, "temporary reference added");
+
+  // Keep flush_for_collect() from finishing the row itself, so the dead
+  // publisher's recount is the only thing that could touch A.
+  const int hold_fd = shm_open(o.name.c_str(), O_RDWR, 0);
+  require_exit(hold_fd >= 0);
+  require_exit(shm_pubsub::detail::ofd_lock(hold_fd, shm_pubsub::detail::kFlushByte, F_WRLCK) == 0);
+  kill_child(publisher);
+  topic.collect_garbage();
+  ok &= refs_are(raw, a, 2, 0, 0, "recount skipped while flushing");
+  ok &= expect_true(raw.region().repair_pending.load() != 0, "dead_pub_flush",
+                    "the skipped recount raised no repair request");
+  shm_pubsub::detail::ofd_lock(hold_fd, shm_pubsub::detail::kFlushByte, F_UNLCK);
+  close(hold_fd);
+
+  unsigned char taken = 0;
+  ok &= resume_child(flusher, taken) && taken == static_cast<unsigned char>('C');
+  ok &= refs_are(raw, a, 1, 0, 0, "queued after resume");
+  topic.collect_garbage();
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "dead_pub_flush",
+                    "still asks for a repair");
+  std::string got;
+  got.push_back(static_cast<char>(taken));
+  got += drain_all(consumer);
+  ok &= expect_true(got == "CDEA", "dead_pub_flush", got.c_str());
+  ok &= refs_are(raw, a, 0, 0, 1, "released");
+  ok &= recover_fixes(topic, 0, 0, "dead_pub_flush");
+  ok &= free_blocks(topic) == Topic::kBlockCount;
+  return ok;
+}
+
+// The flush gate in recount_in_flight() is only a check: a flusher can start
+// after it returns false and add a temporary reference before the recount
+// reads the block. recount_block() must recheck for a live flush before its
+// CAS and leave the repair request instead of folding that reference. Covers
+// both a take() flush and a slotless collect_garbage() flush.
+bool recount_skips_flush_started_after_gate() {
+  bool all = true;
+  for (int variant = 0; variant < 2; ++variant) {
+    const bool slotless = variant == 1;
+    const char* tag = slotless ? "recount_slotless_flush" : "recount_take_flush";
+    ScopedName name(tag);
+    const shm_pubsub::Options o = options_for(name);
+    Topic topic(o);
+    Topic::Publisher pub(topic);
+    Raw raw(o);
+
+    Child holder = arm_holder(o);
+    Child publisher = stop_in_publish(o, 'A', "publish.before_release");
+    require_exit(wait_stopped(publisher));
+    release_holder(holder);
+    require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+    for (char c = 'B'; c <= 'E'; ++c) publish(pub, c);
+    require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+    kill_child(holder);
+    require_exit(topic.collect_garbage() >= 1);
+    const uint32_t a = raw.parked_block();
+    bool ok = refs_are(raw, a, 1, 1, 0, "parked with dead publisher bit");
+
+    Topic::Subscriber consumer(topic, durable());
+    Topic::ReadLoan loan;
+    require_exit(take_one(consumer, loan) == 'B');
+    loan.reset();
+    kill_child(publisher);
+
+    // The take() flusher needs an endpoint before recover() locks every free
+    // slot byte, so it is created first and told when to take.
+    Child flusher;
+    if (!slotless) flusher = take_on_signal(o, "pending.before_enqueue");
+    Child collector = slotless ? stop_in_collect(o, "recount.before_observe")
+                               : stop_in_maintenance(o, "recount.before_observe", kRecover);
+    require_exit(wait_stopped(collector));
+    if (slotless) {
+      flusher = stop_in_collect(o, "pending.before_enqueue");
+      require_exit(wait_stopped(flusher));
+    } else {
+      const char go = 'g';
+      require_exit(write(flusher.fd, &go, 1) == 1);
+      require_exit(wait_stopped(flusher));
+    }
+    ok &= refs_are(raw, a, 2, 1, 0, "temporary reference added");
+
+    unsigned char done = 0;
+    ok &= resume_child(collector, done);
+    ok &=
+        expect_true(slotless ? done == 1 : done == 2, tag, "collector did not finish as expected");
+    ok &= refs_are(raw, a, 2, 0, 0, "recount skipped while flushing");
+    const uint32_t requests = raw.region().repair_pending.load();
+    ok &= expect_true(slotless ? requests >= 2 : requests != 0, tag,
+                      "the skipped recount raised no repair request");
+
+    unsigned char taken = 0;
+    ok &= resume_child(flusher, taken);
+    if (!slotless) ok &= expect_true(taken == static_cast<unsigned char>('C'), tag, "flusher");
+    ok &= refs_are(raw, a, 1, 0, 0, "queued after resume");
+    topic.collect_garbage();
+    ok &= expect_true(raw.region().repair_pending.load() == 0, tag, "still asks for a repair");
+    std::string got;
+    if (!slotless) got.push_back(static_cast<char>(taken));
+    got += drain_all(consumer);
+    ok &= expect_true(got == "CDEA", tag, got.c_str());
+    ok &= refs_are(raw, a, 0, 0, 1, "released");
+    ok &= recover_fixes(topic, 0, 0, tag);
+    ok &= free_blocks(topic) == Topic::kBlockCount;
+    all &= ok;
+  }
+  return all;
+}
+
+// A queue whose positions cannot be read is not repaired and not reported as
+// kOk; recover() returns kCorrupted and withdraws its own request.
+bool recover_reports_unreadable_queue_positions() {
+  ScopedName name("recovery_bad_queue");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Raw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  bool ok = true;
+
+  q.dequeue_pos.store(0);
+  q.enqueue_pos.store(Topic::kQueueCapacity + 1);
+  shm_pubsub::RecoveryReport report;
+  Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kCorrupted && report.inconsistencies == 1, "bad_queue/span",
+                    shm_pubsub::to_string(status));
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "bad_queue/span",
+                    "a failed scan left a request");
+
+  q.dequeue_pos.store(3);
+  q.enqueue_pos.store(1);
+  report = shm_pubsub::RecoveryReport();
+  status = topic.recover(&report);
+  ok &= expect_true(status == Status::kCorrupted && report.inconsistencies == 1, "bad_queue/order",
+                    shm_pubsub::to_string(status));
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "bad_queue/order",
+                    "a failed scan left a request");
+  return ok;
 }
 
 struct Case {
@@ -1088,8 +1632,24 @@ const Case kCases[] = {
     {"cross_generation_row_reuse", cross_generation_row_reuse, "P1-1"},
     {"takeover_after_match_with_room", takeover_after_match_with_room, "P1-1"},
     {"takeover_after_match_queue_full", takeover_after_match_queue_full, "P1-1"},
-    {"collect_alone_reclaims_cell_clear_crash", collect_alone_reclaims_cell_clear_crash, "P0-4"},
-    {"recover_during_live_finish", recover_during_live_finish, "P0-4"},
+    {"collect_alone_reclaims_cell_clear_crash", collect_alone_reclaims_cell_clear_crash, nullptr},
+    {"recover_during_live_finish", recover_during_live_finish, nullptr},
+    {"recover_keeps_live_take_flush", recover_keeps_live_take_flush, nullptr},
+    {"recover_keeps_live_collect_flush", recover_keeps_live_collect_flush, nullptr},
+    {"collect_alone_after_dead_take_flush", collect_alone_after_dead_take_flush, nullptr},
+    {"collect_alone_after_dead_collect_flush", collect_alone_after_dead_collect_flush, nullptr},
+    {"collect_alone_after_dead_recover_flush", collect_alone_after_dead_recover_flush, nullptr},
+    {"live_collect_flush_keeps_its_cell", live_collect_flush_keeps_its_cell, nullptr},
+    {"recover_repairs_after_lost_cas", recover_repairs_after_lost_cas, nullptr},
+    {"recover_reports_unfinished_repair", recover_reports_unfinished_repair, nullptr},
+    {"request_during_recovery_survives", request_during_recovery_survives, nullptr},
+    {"collect_alone_after_dead_recovery", collect_alone_after_dead_recovery, nullptr},
+    {"recover_reports_referenced_free_block", recover_reports_referenced_free_block, nullptr},
+    {"collect_reclaims_dead_publisher_during_live_flush",
+     collect_reclaims_dead_publisher_during_live_flush, nullptr},
+    {"recount_skips_flush_started_after_gate", recount_skips_flush_started_after_gate, nullptr},
+    {"recover_reports_unreadable_queue_positions", recover_reports_unreadable_queue_positions,
+     nullptr},
 };
 
 bool run_case(const Case& c) {

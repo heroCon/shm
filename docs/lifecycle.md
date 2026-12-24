@@ -37,6 +37,15 @@ PID check is involved, so PID reuse cannot confuse it.
 Slots carry a generation that changes on every reuse, and a per-slot activity word (see
 [crash consistency](crash-consistency.md)) whose counter never restarts.
 
+On one `Topic` object, endpoint construction (`acquire_slot()`, which may call
+`reclaim_slot()`) and `collect_garbage()`/`recover()` share the topic's `fd_` without a
+mutex. OFD locks held on the same file description do not conflict with each other, and
+the instance-level `flushing_` flag only covers a maintenance flush, not the whole
+reclamation path. Do not create an endpoint on a `Topic` while another thread calls
+`collect_garbage()` or `recover()` on that same `Topic`; finish creating endpoints first,
+or use a separate `Topic` object. Endpoints on different `Topic` objects have separate
+descriptions, so the OFD locks serialize them.
+
 ## Reclamation
 
 The library has no threads, so reclamation happens on demand:
@@ -44,7 +53,7 @@ The library has no threads, so reclamation happens on demand:
 | Trigger | What runs |
 |---|---|
 | A new endpoint lands on a slot whose owner died | `reclaim_slot` for that slot. |
-| `Topic::collect_garbage()` | `reclaim_slot` for every dead slot. One `recover()` attempt if a reclaimed slot may have leaked a block that local repair cannot attribute, or if an earlier reclamation left `repair_pending` set. Returns the number of slots reclaimed. |
+| `Topic::collect_garbage()` | `reclaim_slot` for every dead slot. One `recover()` attempt if a reclaimed slot may have leaked a block that local repair cannot attribute, or if `repair_pending` still counts a request from an earlier reclamation or from a maintenance call that died or could not finish. Returns the number of slots reclaimed. |
 | `loan()` finds the pool empty | `collect_garbage()`, then `recover()` (retried while `kBusy` under `self_heal`), then `kPoolExhausted`. With `self_heal` this runs at most once per `self_heal_interval`, and a thread that finds it running waits for it. |
 | `Topic::recover(&report)` | Full repair, see [crash consistency](crash-consistency.md). |
 

@@ -63,12 +63,16 @@ enum Op : uint32_t {
   kOpReclaim,
   kOpLeave,
   kOpRequeue,
+  // A take() that is moving parked holds onto its group queue. A dead owner
+  // may have left a reference no row or cell names, so its reclamation asks
+  // for the full repair.
+  kOpFlush,
 };
 // Diagnostic names for SlotInfo::op, indexed by Op.
 inline const char* op_name(uint32_t op) {
-  static const char* const names[] = {"-",       "loan",    "publish", "take",
-                                      "release", "reclaim", "leave",   "requeue"};
-  static_assert(sizeof(names) / sizeof(names[0]) == kOpRequeue + 1, "one name per Op");
+  static const char* const names[] = {"-",       "loan",  "publish", "take", "release",
+                                      "reclaim", "leave", "requeue", "flush"};
+  static_assert(sizeof(names) / sizeof(names[0]) == kOpFlush + 1, "one name per Op");
   return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
 }
 constexpr uint32_t kNoBlock = 0xffffff;
@@ -83,9 +87,12 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 // onto the group queue. Only the finisher whose CAS clears `cell` may drop that
 // queue reference, so direct cleanup drops one record's reference at most once.
 // This holds only while the row is not reused with the same `cell` value (it
-// has no generation) and no recovery is racing the finisher. It is not
-// exactly-once across crashes: a finisher that dies after the clear leaves the
-// reference for recover().
+// has no generation). The row does not say who is flushing it. A take() names
+// the flush in its slot's activity word (kOpFlush); a maintenance call, which
+// has no slot, holds kFlushByte and a repair_pending request for as long as it
+// flushes. A stopped flusher keeps its slot byte or kFlushByte locked, and
+// recover() leaves everything alone; a dead one has lost the lock, and the word
+// or the request it left behind makes the next collection run recover().
 // The incarnation is not stored: a durable hold stays current, and a
 // non-durable hold is discarded instead of parked.
 constexpr uint32_t kPendingPublished = 1;
@@ -130,7 +137,10 @@ constexpr uint64_t kActivityDropping = 1ULL << 31;
 inline uint32_t activity_op(uint64_t v) { return static_cast<uint32_t>(v >> 24) & 0x7f; }
 inline uint32_t activity_block(uint64_t v) { return static_cast<uint32_t>(v) & 0xffffff; }
 
-// Byte offsets of OFD locks: one byte per slot plus a maintenance byte.
+// Byte offsets of OFD locks: one byte per slot, a maintenance byte held by
+// recover(), and a byte held by whichever maintenance call is flushing parked
+// holds. The kernel drops the lock when its owner dies; a stopped owner keeps it.
+constexpr uint32_t kFlushByte = 4094;
 constexpr uint32_t kMaintenanceByte = 4095;
 
 struct alignas(64) BlockHeader {
@@ -296,8 +306,11 @@ struct Region {
   uint32_t max_subscribers;
   uint32_t max_groups;
   uint32_t queue_capacity;
-  // Set when a reclamation could not rule out a leaked block; the next
-  // collect_garbage() or exhausted loan runs recover() and clears it.
+  // Number of unanswered requests for a full repair; nonzero makes the next
+  // collect_garbage() or exhausted loan run recover(). Raised when a
+  // reclamation could not rule out a leaked block, and for the duration of a
+  // flush or repair that would leave one if its process died. recover() clears
+  // it only if the count still is what it was before the scan.
   std::atomic<uint32_t> repair_pending;
   alignas(64) LockFreeFreeList<uint32_t, Config::kBlockCount> free_list;
   // Large class; unused (and never initialized) when kLargeBlockCount is 0.
