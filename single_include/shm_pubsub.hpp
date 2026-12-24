@@ -565,8 +565,14 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 // The table has one row per subscriber loan, so the same block parked for two
 // groups occupies two rows. phase 1 is published (the slot's holder bit still
 // owns the block), phase 2 is armed (the queue-unit does), phase 3 is flushing
-// onto the group queue. The incarnation is not stored: a durable hold stays
-// current, and a non-durable hold is discarded instead of parked.
+// onto the group queue. Only the finisher whose CAS clears `cell` may drop that
+// queue reference, so direct cleanup drops one record's reference at most once.
+// This holds only while the row is not reused with the same `cell` value (it
+// has no generation) and no recovery is racing the finisher. It is not
+// exactly-once across crashes: a finisher that dies after the clear leaves the
+// reference for recover().
+// The incarnation is not stored: a durable hold stays current, and a
+// non-durable hold is discarded instead of parked.
 constexpr uint32_t kPendingPublished = 1;
 constexpr uint32_t kPendingArmed = 2;
 constexpr uint32_t kPendingFlushing = 3;
@@ -3154,16 +3160,20 @@ class Topic {
     return meta != 0 || home;
   }
 
-  // Frees the cell we published, then drops the group tag if it is still the
-  // tag this finisher installed. A park that has already claimed the cell and
-  // stored its own tag is left in place.
+  // Frees the cell we published. Clearing the cell is the right to drop the
+  // row's one pending queue reference; a failed CAS leaves the row and its
+  // meta, which may already belong to another holder, untouched.
   bool release_pending(detail::PendingRedelivery& entry, uint32_t cell, uint32_t meta) {
     uint32_t current = cell;
-    const bool cleared = entry.cell.compare_exchange_strong(
-        current, detail::kNoEntry, std::memory_order_release, std::memory_order_relaxed);
-    entry.meta.compare_exchange_strong(meta, 0, std::memory_order_release,
+    if (!entry.cell.compare_exchange_strong(current, detail::kNoEntry, std::memory_order_release,
+                                            std::memory_order_relaxed)) {
+      return false;
+    }
+    SHM_PUBSUB_FAULT_POINT("pending.after_cell_clear");
+    uint32_t seen = meta;
+    entry.meta.compare_exchange_strong(seen, 0, std::memory_order_release,
                                        std::memory_order_relaxed);
-    return cleared;
+    return true;
   }
 
   // Installs queue-units for every queued and parked reference of `id`,
@@ -3275,8 +3285,31 @@ class Topic {
     return false;
   }
 
+  // A snapshot, not ownership: the row may be taken over, finished or reused
+  // right after the loads, and a takeover that returns it to the same cell and
+  // meta is not seen at all. Nothing here excludes another flusher until a
+  // following try_enqueue(); that needs a generation and an executor in the row.
+  static bool pending_matches(const detail::PendingRedelivery& entry, uint32_t cell,
+                              uint32_t meta) {
+    return entry.cell.load(std::memory_order_acquire) == cell &&
+           entry.meta.load(std::memory_order_acquire) == meta;
+  }
+
+  // Only the caller that cleared the cell releases the row's pending queue
+  // reference and counts the delivery. At most once per record, provided the
+  // row was not reused with the same cell value and recovery did not rewrite
+  // the block's count between the clear and the release.
+  void finish_pending(detail::PendingRedelivery& entry, uint32_t g, uint32_t cell, uint32_t meta,
+                      uint32_t id) {
+    if (!release_pending(entry, cell, meta)) return;
+    if (id < kBlockIds) release_bits(id, detail::kQueueUnit);
+    group(g).redelivered.fetch_add(1, std::memory_order_relaxed);
+  }
+
   // The pending entry's queue-unit stays until the ring cell has its own.
-  // `false` means the queue is full and the entry is armed again.
+  // A temporary queue-unit added before try_enqueue becomes the ring cell's
+  // reference on success and is rolled back when the queue is full; `false`
+  // means that happened and the entry is armed again.
   bool enqueue_pending(detail::PendingRedelivery& entry, uint32_t g, uint32_t cell) {
     const uint32_t id = detail::cell_block(cell);
     const uint32_t flushing = detail::make_pending_meta(g, detail::kPendingFlushing);
@@ -3285,28 +3318,39 @@ class Topic {
       return true;
     }
     if (block_queued(g, id)) {
-      release_pending(entry, cell, flushing);
-      release_bits(id, detail::kQueueUnit);
-      group(g).redelivered.fetch_add(1, std::memory_order_relaxed);
+      finish_pending(entry, g, cell, flushing, id);
       return true;
     }
+    SHM_PUBSUB_FAULT_POINT("pending.before_temp_ref");
     header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
+    SHM_PUBSUB_FAULT_POINT("pending.before_enqueue");
+    // Another flusher took the row. Its account_block() may already have
+    // folded the temporary reference away, and nothing in the region records
+    // whether it did: the block may since have been queued, taken, released or
+    // armed again. Dropping the reference could take one that belongs to a
+    // queue cell, a pending row or a later use of the block, so it is left.
+    // If it was not folded, the block stays allocated until recover().
+    if (!pending_matches(entry, cell, flushing)) return true;
+    // A takeover from here to try_enqueue() is not detected.
+    SHM_PUBSUB_FAULT_POINT("pending.after_match");
     if (!group(g).queue.try_enqueue(cell)) {
       release_bits(id, detail::kQueueUnit);
-      entry.meta.store(detail::make_pending_meta(g, detail::kPendingArmed),
-                       std::memory_order_release);
+      uint32_t meta = flushing;
+      entry.meta.compare_exchange_strong(meta, detail::make_pending_meta(g, detail::kPendingArmed),
+                                         std::memory_order_release, std::memory_order_relaxed);
       return false;
     }
     SHM_PUBSUB_FAULT_POINT("pending.after_enqueue");
-    release_pending(entry, cell, detail::make_pending_meta(g, detail::kPendingFlushing));
-    release_bits(id, detail::kQueueUnit);
-    group(g).redelivered.fetch_add(1, std::memory_order_relaxed);
+    finish_pending(entry, g, cell, flushing, id);
     return true;
   }
 
   bool resume_flush(detail::PendingRedelivery& entry, uint32_t g) {
     const uint32_t cell = entry.cell.load(std::memory_order_acquire);
     if (cell == detail::kNoEntry) {
+      // The finisher that cleared the cell is about to drop the reference, or
+      // died before it could; the row cannot tell which. Only the stale tag is
+      // cleared here. A reference left by a dead finisher waits for recover().
       uint32_t meta = entry.meta.load(std::memory_order_acquire);
       if (entry.cell.load(std::memory_order_acquire) == detail::kNoEntry) {
         entry.meta.compare_exchange_strong(meta, 0, std::memory_order_release,
@@ -3315,27 +3359,33 @@ class Topic {
       return true;
     }
     const uint32_t id = detail::cell_block(cell);
+    const uint32_t flushing = detail::make_pending_meta(g, detail::kPendingFlushing);
     if (id < kBlockIds && block_queued(g, id)) {
       uint32_t meta = entry.meta.load(std::memory_order_relaxed);
-      release_pending(entry, cell, meta);
-      release_bits(id, detail::kQueueUnit);
-      group(g).redelivered.fetch_add(1, std::memory_order_relaxed);
+      finish_pending(entry, g, cell, meta, id);
       return true;
     }
     // Not on the ring. A ring-unit added before a failed enqueue is folded
     // back into the pending entry's single unit, then the flush retries.
     if (id < kBlockIds && !account_block(id, kReclaimWaitNs)) {
-      entry.meta.store(detail::make_pending_meta(g, detail::kPendingArmed),
-                       std::memory_order_release);
+      uint32_t meta = flushing;
+      entry.meta.compare_exchange_strong(meta, detail::make_pending_meta(g, detail::kPendingArmed),
+                                         std::memory_order_release, std::memory_order_relaxed);
       return false;
     }
-    uint32_t meta = detail::make_pending_meta(g, detail::kPendingArmed);
-    entry.meta.store(meta, std::memory_order_release);
+    if (entry.cell.load(std::memory_order_acquire) != cell) return true;
+    uint32_t meta = flushing;
     if (!entry.meta.compare_exchange_strong(meta,
-                                            detail::make_pending_meta(g, detail::kPendingFlushing),
-                                            std::memory_order_acq_rel)) {
+                                            detail::make_pending_meta(g, detail::kPendingArmed),
+                                            std::memory_order_acq_rel, std::memory_order_relaxed)) {
       return true;
     }
+    meta = detail::make_pending_meta(g, detail::kPendingArmed);
+    if (!entry.meta.compare_exchange_strong(meta, flushing, std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+      return true;
+    }
+    if (entry.cell.load(std::memory_order_acquire) != cell) return true;
     return enqueue_pending(entry, g, cell);
   }
 
@@ -3385,6 +3435,7 @@ class Topic {
       const uint32_t cell = entry.cell.load(std::memory_order_acquire);
       if (cell == detail::kNoEntry || phase < detail::kPendingArmed) continue;
       const uint32_t id = detail::cell_block(cell);
+      SHM_PUBSUB_FAULT_POINT("pending.before_discard");
       if (!release_pending(entry, cell, meta)) continue;
       if (id < kBlockIds) release_bits(id, detail::kQueueUnit);
       group(g).discarded.fetch_add(1, std::memory_order_relaxed);
