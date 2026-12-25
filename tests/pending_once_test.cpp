@@ -34,15 +34,25 @@ struct PendingConfig : shm_pubsub::DefaultConfig {
   static constexpr uint32_t kMaxLoansPerSubscriber = 1;
 };
 
+struct OneSlot : shm_pubsub::DefaultConfig {
+  static constexpr uint32_t kBlockCount = 64;
+  static constexpr uint32_t kQueueCapacity = 8;
+  static constexpr uint32_t kMaxPublishers = 2;
+  static constexpr uint32_t kMaxSubscribers = 1;
+  static constexpr uint32_t kMaxGroups = 2;
+};
+
 using Topic = shm_pubsub::Topic<PendingConfig>;
 
-SubscriberOptions durable() {
+SubscriberOptions durable_group(uint32_t g) {
   SubscriberOptions w;
-  w.group = 1;
+  w.group = g;
   w.delivery = Delivery::kAtLeastOnce;
   w.durable = true;
   return w;
 }
+
+SubscriberOptions durable() { return durable_group(1); }
 
 void require_exit(bool ok) {
   if (!ok) std::exit(2);
@@ -205,27 +215,28 @@ Child stop_in_collect(const shm_pubsub::Options& o, const char* point) {
 }
 
 // The mapped region itself, for the words no public call reports.
-class Raw {
+template <class Config>
+class RawT {
  public:
-  using Region = shm_pubsub::detail::Region<PendingConfig>;
+  using Region = shm_pubsub::detail::Region<Config>;
 
-  explicit Raw(const shm_pubsub::Options& o) {
+  explicit RawT(const shm_pubsub::Options& o) {
     const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
     require_exit(fd >= 0);
-    size_ = shm_pubsub::detail::region_size<PendingConfig>();
+    size_ = shm_pubsub::detail::region_size<Config>();
     void* p = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     require_exit(p != MAP_FAILED);
     region_ = static_cast<Region*>(p);
   }
-  ~Raw() { munmap(region_, size_); }
-  Raw(const Raw&) = delete;
-  Raw& operator=(const Raw&) = delete;
+  ~RawT() { munmap(region_, size_); }
+  RawT(const RawT&) = delete;
+  RawT& operator=(const RawT&) = delete;
 
   Region& region() { return *region_; }
   uint64_t state(uint32_t id) const {
     const char* blocks =
-        reinterpret_cast<const char*>(region_) + shm_pubsub::detail::blocks_offset<PendingConfig>();
+        reinterpret_cast<const char*>(region_) + shm_pubsub::detail::blocks_offset<Config>();
     const auto* header = reinterpret_cast<const shm_pubsub::detail::BlockHeader*>(
         blocks + static_cast<size_t>(id) * PendingConfig::kBlockSize);
     return header->state.load();
@@ -240,15 +251,21 @@ class Raw {
     const bool ok = region_->free_list.for_each_free([&](uint32_t k) { n += k == id; });
     return ok ? n : 1000;
   }
-  // The only occupied pending row, or null.
+  // The only occupied pending row, or null. The view is a copy of the row's
+  // three words, so the returned pointer names `row_view_` and stays valid
+  // until the next call.
   shm_pubsub::detail::PendingRedelivery* row() {
-    shm_pubsub::detail::PendingRedelivery* found = nullptr;
-    for (auto& entry : region_->pending) {
-      if (entry.cell.load() == shm_pubsub::detail::kNoEntry) continue;
-      require_exit(found == nullptr);
-      found = &entry;
+    bool found = false;
+    for (uint32_t k = 0; k < pending_rows(); ++k) {
+      const auto entry = region_->pending[k];
+      if (shm_pubsub::detail::pending_phase(entry.state.load()) ==
+          shm_pubsub::detail::kPendingEmpty)
+        continue;
+      require_exit(!found);
+      row_view_ = entry;
+      found = true;
     }
-    return found;
+    return found ? &row_view_ : nullptr;
   }
   uint32_t parked_block() {
     auto* entry = row();
@@ -257,19 +274,49 @@ class Raw {
   }
   uint32_t tagged_rows() const {
     uint32_t n = 0;
-    for (const auto& entry : region_->pending) n += entry.meta.load() != 0;
+    for (uint32_t k = 0; k < pending_rows(); ++k) {
+      const uint64_t s = region_->pending[k].state.load();
+      n += shm_pubsub::detail::pending_phase(s) != 0 || shm_pubsub::detail::pending_group(s) != 0;
+    }
     return n;
+  }
+  uint32_t occupied_rows() const {
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < pending_rows(); ++k) {
+      n += shm_pubsub::detail::pending_phase(region_->pending[k].state.load()) !=
+           shm_pubsub::detail::kPendingEmpty;
+    }
+    return n;
+  }
+  shm_pubsub::detail::PendingRedelivery* find_row(uint32_t group, uint32_t phase) {
+    for (uint32_t k = 0; k < pending_rows(); ++k) {
+      const auto entry = region_->pending[k];
+      const uint64_t s = entry.state.load();
+      if (shm_pubsub::detail::pending_group(s) == group &&
+          shm_pubsub::detail::pending_phase(s) == phase) {
+        row_view_ = entry;
+        return &row_view_;
+      }
+    }
+    return nullptr;
   }
 
  private:
+  static uint32_t pending_rows() {
+    return Config::kMaxSubscribers * shm_pubsub::detail::loan_entries<Config>();
+  }
   Region* region_ = nullptr;
   size_t size_ = 0;
+  shm_pubsub::detail::PendingRedelivery row_view_;
 };
+
+using Raw = RawT<PendingConfig>;
 
 // The references of block `id`: queue-units, holder bits, and how often it is
 // in the free list. An underflow shows up as 255 units.
-bool refs_are(const Raw& raw, uint32_t id, uint32_t units, uint32_t holders, uint32_t times_free,
-              const char* label) {
+template <class RawType>
+bool refs_are(const RawType& raw, uint32_t id, uint32_t units, uint32_t holders,
+              uint32_t times_free, const char* label) {
   const uint32_t held = static_cast<uint32_t>(__builtin_popcountll(raw.holders(id)));
   const bool ok = raw.units(id) == units && held == holders && raw.times_free(id) == times_free;
   if (!ok) {
@@ -281,7 +328,8 @@ bool refs_are(const Raw& raw, uint32_t id, uint32_t units, uint32_t holders, uin
 
 // recover() that must succeed, find nothing inconsistent, and fix exactly
 // `states` counts and `orphans` leaked blocks.
-bool recover_fixes(Topic& topic, uint32_t states, uint32_t orphans, const char* label) {
+template <class TopicType>
+bool recover_fixes(TopicType& topic, uint32_t states, uint32_t orphans, const char* label) {
   shm_pubsub::RecoveryReport report;
   const Status status = topic.recover(&report);
   const bool ok = status == Status::kOk && report.inconsistencies == 0 &&
@@ -420,6 +468,122 @@ Child stop_in_publish(const shm_pubsub::Options& o, char payload, const char* po
   Child c;
   c.pid = pid;
   c.fd = fds[0];
+  return c;
+}
+
+using Wide = shm_pubsub::Topic<SmallConfig>;
+using WideRaw = RawT<SmallConfig>;
+
+std::string wide_drain_all(Wide::Subscriber& sub) {
+  std::string got;
+  sub.drain([&](const Wide::ReadLoan& loan) { got.push_back(*loan.data()); });
+  return got;
+}
+
+Child wide_arm_holder(const shm_pubsub::Options& o, const SubscriberOptions& w) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    Wide t(o);
+    Wide::Subscriber s(t, w);
+    const char joined = 'j';
+    if (write(fds[1], &joined, 1) != 1) _exit(2);
+    char go = 0;
+    if (read(fds[1], &go, 1) != 1) _exit(3);
+    Wide::ReadLoan loan;
+    unsigned char held = 0;
+    for (;;) {
+      if (s.take(loan) == Status::kOk) {
+        held = static_cast<unsigned char>(loan.data()[0]);
+        break;
+      }
+    }
+    if (write(fds[1], &held, 1) != 1) _exit(4);
+    pause();
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char joined = 0;
+  require_exit(read(c.fd, &joined, 1) == 1 && joined == 'j');
+  return c;
+}
+
+Child wide_stop_in_collect(const shm_pubsub::Options& o, const char* point) {
+  int fds[2];
+  require_exit(pipe(fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    {
+      Wide t(o);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      t.collect_garbage();
+      shm_pubsub::detail::fault_hook() = nullptr;
+    }
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  return c;
+}
+
+// Joins a durable group, signals, waits for 'g', then takes one message and
+// stops at `point`. After SIGCONT it writes the payload byte, releases the
+// loan, writes 'd', and exits.
+Child wide_take_on_signal(const shm_pubsub::Options& o, const SubscriberOptions& w,
+                          const char* point) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    unsigned char taken = 0;
+    {
+      Wide t(o);
+      Wide::Subscriber s(t, w);
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(2);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(3);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      Wide::ReadLoan loan;
+      if (s.take(loan) == Status::kOk && loan.size() == 1) {
+        taken = static_cast<unsigned char>(loan.data()[0]);
+      }
+      shm_pubsub::detail::fault_hook() = nullptr;
+      loan.reset();
+    }
+    if (write(fds[1], &taken, 1) != 1) _exit(4);
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(5);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
   return c;
 }
 
@@ -673,10 +837,11 @@ bool cell_cas_failure_keeps_new_meta() {
   return old_resumed && after_old && all;
 }
 
-// Known P1 blocker: a pending row has no generation. Once the block id is
-// recycled and a new hold reuses the same row with the same numeric cell
-// value, the old finisher's cell CAS succeeds on the new record. This is not
-// fixed by PR-0.1 and must fail until layout 12 adds a generation.
+// Historical P1 blocker: before layout 12 a pending row had no generation.
+// Once the block id was recycled and a new hold reused the same row with the
+// same numeric cell value, the old finisher's cell CAS succeeded on the new
+// record. Layout 12 adds the generation to the row's state word, so this case
+// is enabled and must pass.
 bool cross_generation_row_reuse() {
   ScopedName name("pending_row_generation");
   const shm_pubsub::Options o = options_for(name);
@@ -719,14 +884,27 @@ bool cross_generation_row_reuse() {
   kill_child(holder);
   require_exit(topic.collect_garbage() >= 1);
 
+  // The new record is Armed in the same row with the same cell value. Raw
+  // state before the old finisher resumes: F is held only by the row.
+  Raw raw(o);
+  auto* parked = raw.row();
+  bool ok = parked != nullptr && shm_pubsub::detail::pending_phase(parked->state.load()) ==
+                                     shm_pubsub::detail::kPendingArmed;
+  if (parked == nullptr) return false;
+  const uint32_t f = raw.parked_block();
+  ok &= refs_are(raw, f, 1, 0, 0, "row_generation/parked");
+  const uint64_t parked_state = parked->state.load();
+
   // The old finisher resumes while the new record is Armed in the same row
-  // with the same cell value. Its CAS must not clear the new record, but
-  // without a generation it does; F is freed without ever being delivered.
+  // with the same cell value. Its cell CAS must not clear the new record; a
+  // generation mismatch leaves the row state untouched.
   unsigned char taken = 0;
   const bool resumed = resume_child(old_flusher, taken);
   if (taken != 0) erase_letter(expect, static_cast<char>(taken));
+  ok &= raw.row() != nullptr && raw.row()->state.load() == parked_state;
   const bool all = settle(topic, expect, "row_generation");
-  return resumed && all;
+  ok &= refs_are(raw, f, 0, 0, 1, "row_generation/drained");
+  return ok && resumed && all;
 }
 
 // F1 stops with its temporary reference added. F2 folds it, queues A, drops
@@ -925,7 +1103,7 @@ bool crash_at_cell_clear(const char* tag, CrashStage stage) {
   Child finisher = stop_in_take(o, "pending.after_cell_clear");
   require_exit(wait_stopped(finisher));
   bool ok = refs_are(raw, a, 2, 0, 0, "cell cleared");
-  ok &= raw.row() == nullptr && raw.tagged_rows() == 1;
+  ok &= raw.row() == nullptr && raw.tagged_rows() == 0;
   kill_child(finisher);
 
   std::string got;
@@ -1607,6 +1785,675 @@ bool recover_reports_unreadable_queue_positions() {
   return ok;
 }
 
+void wide_publish(Wide::Publisher& pub, char c) {
+  const shm_pubsub::PublishResult r = pub.publish_copy(&c, 1);
+  require_exit(r.status == Status::kOk && r.delivered >= 1);
+}
+
+Child wide_publish_stop(const shm_pubsub::Options& o, char payload, const char* point) {
+  int fds[2];
+  require_exit(pipe(fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    {
+      Wide t(o);
+      Wide::Publisher p(t);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      p.publish_copy(&payload, 1);
+      shm_pubsub::detail::fault_hook() = nullptr;
+    }
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  return c;
+}
+
+bool wide_resume_take(Child& c, unsigned char& taken) {
+  if (kill(c.pid, SIGCONT) != 0) return false;
+  const bool got = read(c.fd, &taken, 1) == 1;
+  char done = 0;
+  const bool finished = read(c.fd, &done, 1) == 1 && done == 'd';
+  close_child(c);
+  int code = 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  c.pid = -1;
+  return got && finished && exited;
+}
+
+// F4: a Published row's account_block() fails while a claimed cell of the
+// same block is in the queue. resume_parks() must not abort; resolve_queues()
+// releases the dead member's claimed cell, and the slot stays RECLAIMING until
+// the next reclamation finishes the row.
+bool parked_claim_order_converges(bool live_claim) {
+  ScopedName name(live_claim ? "pending_parked_claim_live" : "pending_parked_claim_dead");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w = durable();
+  Child h1 = wide_arm_holder(o, w);
+  wide_publish(pub, 'A');
+  release_holder(h1);
+  require_exit(held_byte(h1) == static_cast<unsigned char>('A'));
+  kill_child(h1);
+
+  // H1's reclaimer dies after redelivering A into the queue: A is queued
+  // while H1's holder bit and loan are still present.
+  Child r1 = wide_stop_in_collect(o, "redeliver.after_enqueue");
+  require_exit(wait_stopped(r1));
+  kill_child(r1);
+
+  wide_publish(pub, 'B');
+  wide_publish(pub, 'C');
+  wide_publish(pub, 'D');
+  require_exit(topic.snapshot().group(1)->queue_depth == Wide::kQueueCapacity);
+
+  // The next reclaimer parks A and dies at after_publish, leaving a Published
+  // row with H1's holder bit still set.
+  Child r2 = wide_stop_in_collect(o, "pending.after_publish");
+  require_exit(wait_stopped(r2));
+  WideRaw raw(o);
+  auto* row = raw.row();
+  bool ok = row != nullptr && shm_pubsub::detail::pending_phase(row->state.load()) ==
+                                  shm_pubsub::detail::kPendingPublished;
+  const uint32_t a = raw.parked_block();
+  ok &= refs_are(raw, a, 1, 1, 0, "published");
+
+  // A second member claims the queued A and stops between claim and release.
+  Child h2 = wide_take_on_signal(o, w, "take.after_claim");
+  release_holder(h2);
+  require_exit(wait_stopped(h2));
+  kill_child(r2);
+
+  ok &= raw.row() != nullptr && shm_pubsub::detail::pending_phase(raw.row()->state.load()) ==
+                                    shm_pubsub::detail::kPendingPublished;
+  const uint32_t owner = shm_pubsub::detail::pending_owner(raw.row()->state.load());
+
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  topic.collect_garbage();
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  // The paused member is not waited for indefinitely: the slot remains
+  // RECLAIMING and the row Published after the first reclamation, and the call
+  // returns after the bounded waits.
+  ok &= elapsed < 2000000000ULL;
+  ok &= shm_pubsub::detail::lifecycle_state(raw.region().slots[owner].lifecycle.load()) ==
+        shm_pubsub::detail::kSlotReclaiming;
+  ok &= raw.row() != nullptr && shm_pubsub::detail::pending_phase(raw.row()->state.load()) ==
+                                    shm_pubsub::detail::kPendingPublished;
+  if (live_claim) {
+    ok &= refs_are(raw, a, 1, 1, 0, "parked_claim_live/first_reclaim");
+    unsigned char taken = 0;
+    ok &= wide_resume_take(h2, taken) && taken == static_cast<unsigned char>('A');
+    topic.collect_garbage();
+  } else {
+    // Killing the member leaves its claimed cell for resolve_queues() to
+    // release on the next reclamation, which then finishes the row.
+    ok &= refs_are(raw, a, 1, 1, 0, "parked_claim_dead/first_reclaim");
+    kill_child(h2);
+    topic.collect_garbage();
+  }
+
+  Wide::Subscriber consumer(topic, w);
+  const std::string got = wide_drain_all(consumer);
+  const std::string expected = "ABCD";
+  ok &= sorted_copy(got) == sorted_copy(expected);
+  if (sorted_copy(got) != sorted_copy(expected)) {
+    std::fprintf(stderr, "  parked_claim: got=\"%s\" expected=\"%s\"\n", got.c_str(),
+                 expected.c_str());
+  }
+  ok &= raw.row() == nullptr && raw.tagged_rows() == 0;
+  ok &= refs_are(raw, a, 0, 0, 1, "drained");
+  ok &= recover_fixes(topic, 0, 0, live_claim ? "parked_claim_live" : "parked_claim_dead");
+  ok &= topic.snapshot().free_list_consistent && free_blocks(topic) == Wide::kBlockCount;
+  return ok;
+}
+
+bool parked_claim_order_converges_dead() { return parked_claim_order_converges(false); }
+bool parked_claim_order_converges_live() { return parked_claim_order_converges(true); }
+
+bool pending_state_encoding() {
+  using namespace shm_pubsub::detail;
+  bool ok = true;
+  ok &= sizeof(PendingRedeliveryTable<4>) == 80 && alignof(PendingRedeliveryTable<4>) == 8;
+  ok &= offsetof(PendingRedeliveryTable<4>, state) == 0 &&
+        offsetof(PendingRedeliveryTable<4>, ticket) == 32 &&
+        offsetof(PendingRedeliveryTable<4>, cell) == 64;
+  ok &= sizeof(PendingRedeliveryTable<4>::state) == 32 &&
+        sizeof(PendingRedeliveryTable<4>::ticket) == 32 &&
+        sizeof(PendingRedeliveryTable<4>::cell) == 16;
+  uint64_t s = make_pending_state(0, kPendingArmed, 0, 64);
+  ok &= pending_group(s) == 64 && pending_phase(s) == kPendingArmed && pending_owner(s) == 0 &&
+        pending_gen(s) == 0;
+  const uint64_t maxgen = (1ULL << 48) - 1;
+  s = make_pending_state(maxgen, kPendingCommitted, 63, 127);
+  ok &= pending_gen(s) == maxgen && pending_owner(s) == 63 &&
+        pending_phase(s) == kPendingCommitted && pending_group(s) == 127;
+  s = make_pending_state(7, kPendingPublished, 55, 1);
+  ok &= pending_gen(s) == 7 && pending_owner(s) == 55 && pending_phase(s) == kPendingPublished &&
+        pending_group(s) == 1;
+  s = make_pending_state(9, kPendingFlushing, 63, 2);
+  ok &= pending_gen(s) == 9 && pending_owner(s) == 63 && pending_phase(s) == kPendingFlushing &&
+        pending_group(s) == 2;
+  ok &= make_pending_state(123, kPendingEmpty, 0, 0) == (123ULL << 16);
+  ok &= make_pending_state(123, kPendingArmed, 0, 64) == ((123ULL << 16) | (3ULL << 7) | 64ULL);
+  uint64_t t = make_pending_ticket(64, (1ULL << 57) - 1);
+  ok &= pending_ticket_group(t) == 64 && pending_ticket_pos(t) == (1ULL << 57) - 1;
+  t = make_pending_ticket(1, 0);
+  ok &= pending_ticket_group(t) == 1 && pending_ticket_pos(t) == 0;
+  ok &= config_hash<shm_pubsub::DefaultConfig>() == 0x681271e817d4ee35ULL;
+  ok &= sizeof(Region<shm_pubsub::DefaultConfig>) == 16704 &&
+        blocks_offset<shm_pubsub::DefaultConfig>() == 20480 &&
+        region_size<shm_pubsub::DefaultConfig>() == 1069056;
+  ok &= sizeof(Region<SmallConfig>) == 6080 && region_size<SmallConfig>() == 270336;
+  ok &= sizeof(Region<PendingConfig>) == 3520 && region_size<PendingConfig>() == 135168;
+  // OneSlot keeps the same region size in the 24-byte row layout and the
+  // 20-byte three-array layout: sizeof(Region) and the file size must not
+  // change.
+  ok &= sizeof(Region<OneSlot>) == 3584 && blocks_offset<OneSlot>() == 4096 &&
+        region_size<OneSlot>() == 266240;
+  return ok;
+}
+
+// Reuses the same row and the same block id 10,000 times. Every cycle parks A
+// while the queue is full, drains the backlog and A, and checks the block
+// reference count and the free list.
+bool row_reuse_stress() {
+  ScopedName name("pending_row_reuse_stress");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Raw raw(o);
+  uint64_t last_gen = 0;
+  bool ok = true;
+  const int kIterations = 10000;
+  for (int it = 0; it < kIterations && ok; ++it) {
+    Child holder = arm_holder(o);
+    publish(pub, 'A');
+    release_holder(holder);
+    require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+    const std::string backlog = fill_queue(pub);
+    kill_child(holder);
+    require_exit(topic.collect_garbage() >= 1);
+    auto* entry = raw.row();
+    if (entry == nullptr) {
+      std::fprintf(stderr, "  row_reuse: iteration %d has no occupied row\n", it);
+      ok = false;
+      break;
+    }
+    const uint64_t state = entry->state.load();
+    ok &= shm_pubsub::detail::pending_phase(state) == shm_pubsub::detail::kPendingArmed;
+    ok &= shm_pubsub::detail::pending_gen(state) > last_gen;
+    last_gen = shm_pubsub::detail::pending_gen(state);
+    const uint32_t id = raw.parked_block();
+    ok &= refs_are(raw, id, 1, 0, 0, "row_reuse_parked");
+    std::string got;
+    {
+      Topic::Subscriber sub(topic, durable());
+      got = drain_all(sub);
+    }
+    ok &= sorted_copy(got) == sorted_copy(std::string("A") + backlog);
+    ok &= raw.row() == nullptr && raw.tagged_rows() == 0;
+    ok &= refs_are(raw, id, 0, 0, 1, "row_reuse_drained");
+    shm_pubsub::RecoveryReport report;
+    const Status status = topic.recover(&report);
+    ok &= status == Status::kOk && report.inconsistencies == 0 &&
+          topic.snapshot().free_list_consistent && free_blocks(topic) == Topic::kBlockCount;
+    if (!ok) {
+      std::fprintf(stderr,
+                   "  row_reuse: iteration %d gen=%llu got=\"%s\" expect=\"%s\" recover=%s "
+                   "inconsistencies=%u free=%u/%u\n",
+                   it, static_cast<unsigned long long>(last_gen), got.c_str(),
+                   sorted_copy(std::string("A") + backlog).c_str(), shm_pubsub::to_string(status),
+                   report.inconsistencies, free_blocks(topic), Topic::kBlockCount);
+      break;
+    }
+  }
+  return ok;
+}
+
+// A reclaimer dies at pending.after_publish (row Published, holder bit still
+// set). A consumer frees one queue cell; the next collection must finish the
+// row instead of letting requeue_held() deliver A and strand the row.
+bool park_crash_then_room() {
+  ScopedName name("pending_park_crash_room");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Child holder = arm_holder(o);
+  publish(pub, 'A');
+  release_holder(holder);
+  require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+  const std::string backlog = fill_queue(pub);
+  kill_child(holder);
+  Child reclaimer = stop_in_collect(o, "pending.after_publish");
+  require_exit(wait_stopped(reclaimer));
+  kill_child(reclaimer);
+  Raw raw(o);
+  auto* row = raw.row();
+  bool ok = row != nullptr && shm_pubsub::detail::pending_phase(row->state.load()) ==
+                                  shm_pubsub::detail::kPendingPublished;
+  const uint32_t id = raw.parked_block();
+  ok &= refs_are(raw, id, 0, 1, 0, "after_publish");
+
+  Topic::Subscriber consumer(topic, durable());
+  Topic::ReadLoan loan;
+  require_exit(take_one(consumer, loan) == 'B');
+  loan.reset();
+  topic.collect_garbage();
+  std::string got(1, 'B');
+  got += drain_all(consumer);
+  ok &= sorted_copy(got) == sorted_copy(std::string("A") + backlog);
+  ok &= raw.row() == nullptr && raw.tagged_rows() == 0;
+  ok &= refs_are(raw, id, 0, 0, 1, "drained");
+  ok &= topic.snapshot().group(1)->redelivered == 1;
+  ok &= recover_fixes(topic, 0, 0, "park_crash_then_room");
+  ok &= free_blocks(topic) == Topic::kBlockCount;
+  return ok;
+}
+
+// S4: a Claimed row owns no queue-unit. account_block() (taken over by another
+// process) and recount_block() (on the publisher's slot, before the dead
+// member's slot is processed) must count only the sibling group's Armed row.
+bool park_claimed_counts_zero(bool after_cell_write, bool account_variant) {
+  ScopedName name(after_cell_write ? (account_variant ? "pending_claimed_zero_acct_cell"
+                                                      : "pending_claimed_zero_recount_cell")
+                                   : (account_variant ? "pending_claimed_zero_acct_claim"
+                                                      : "pending_claimed_zero_recount_claim"));
+  const shm_pubsub::Options o = options_for(name);
+  const char* claim_point = after_cell_write ? "pending.after_cell_write" : "pending.after_claim";
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = durable();
+  const SubscriberOptions w2 = durable_group(2);
+  Child h1 = wide_arm_holder(o, w1);
+  Child h2 = wide_arm_holder(o, w2);
+
+  Child pub_child;
+  if (account_variant) {
+    wide_publish(pub, 'A');
+  } else {
+    // The publisher dies at publish.before_release: A is in both group
+    // queues and its own holder bit is still set.
+    pub_child = wide_publish_stop(o, 'A', "publish.before_release");
+    require_exit(wait_stopped(pub_child));
+  }
+  release_holder(h1);
+  require_exit(held_byte(h1) == static_cast<unsigned char>('A'));
+  release_holder(h2);
+  require_exit(held_byte(h2) == static_cast<unsigned char>('A'));
+
+  std::string backlog;
+  for (char c = 'B'; c <= 'E'; ++c) {
+    wide_publish(pub, c);
+    backlog.push_back(c);
+  }
+  require_exit(topic.snapshot().group(1)->queue_depth == Wide::kQueueCapacity);
+  require_exit(topic.snapshot().group(2)->queue_depth == Wide::kQueueCapacity);
+
+  // Group 2's holder dies; its reclaimer parks A for group 2 (Armed row).
+  kill_child(h2);
+  topic.collect_garbage();
+  WideRaw raw(o);
+  auto* row2 = raw.find_row(2, shm_pubsub::detail::kPendingArmed);
+  bool ok = row2 != nullptr;
+  const uint32_t a = row2 != nullptr ? shm_pubsub::detail::cell_block(row2->cell.load()) : 0;
+  ok &= refs_are(raw, a, 1, account_variant ? 1 : 2, 0, "group2_parked");
+
+  // Group 1's holder dies and its reclaimer stops in the Claimed phase.
+  kill_child(h1);
+  Child r1 = wide_stop_in_collect(o, claim_point);
+  require_exit(wait_stopped(r1));
+  ok &= raw.find_row(1, shm_pubsub::detail::kPendingClaimed) != nullptr;
+  ok &= raw.occupied_rows() == 2;
+  ok &= refs_are(raw, a, 1, account_variant ? 1 : 2, 0, "claimed_row");
+
+  if (account_variant) {
+    // Group 2's executor stops at pending.before_temp_ref, leaving a Flushing
+    // row with no temporary reference yet.
+    Child ex = wide_take_on_signal(o, w2, "pending.before_temp_ref");
+    const char go = 'g';
+    require_exit(write(ex.fd, &go, 1) == 1);
+    require_exit(wait_stopped(ex));
+    ok &= raw.find_row(2, shm_pubsub::detail::kPendingFlushing) != nullptr;
+    ok &= refs_are(raw, a, 1, 1, 0, "flushing_row");
+    // Another process takes over the Flushing row and calls account_block(A).
+    topic.collect_garbage();
+    ok &= raw.find_row(2, shm_pubsub::detail::kPendingArmed) != nullptr;
+    ok &= raw.find_row(1, shm_pubsub::detail::kPendingClaimed) != nullptr;
+    ok &= refs_are(raw, a, 1, 1, 0, "account_block_claimed_zero");
+    kill_child(r1);
+    kill_child(ex);
+    topic.collect_garbage();
+  } else {
+    // The publisher slot is processed before the dead member's slot; the
+    // Claimed row is still there when recount_block() runs.
+    kill_child(pub_child);
+    kill_child(r1);
+    shm_pubsub::RecoveryReport report;
+    topic.collect_garbage(&report);
+    ok &= report.blocks_recounted == 1;
+    ok &= raw.find_row(1, shm_pubsub::detail::kPendingArmed) != nullptr;
+    ok &= raw.find_row(2, shm_pubsub::detail::kPendingArmed) != nullptr;
+    ok &= refs_are(raw, a, 2, 0, 0, "recount_claimed_zero");
+  }
+
+  Wide::Subscriber s1(topic, w1);
+  Wide::Subscriber s2(topic, w2);
+  const std::string got1 = wide_drain_all(s1);
+  const std::string got2 = wide_drain_all(s2);
+  const std::string expected = sorted_copy(std::string("A") + backlog);
+  if (sorted_copy(got1) != expected || sorted_copy(got2) != expected) {
+    std::fprintf(stderr, "  park_claimed_zero: got1=\"%s\" got2=\"%s\" expected=\"%s\"\n",
+                 got1.c_str(), got2.c_str(), expected.c_str());
+  }
+  ok &= sorted_copy(got1) == expected && sorted_copy(got2) == expected;
+  ok &= raw.occupied_rows() == 0 && raw.tagged_rows() == 0;
+  ok &= refs_are(raw, a, 0, 0, 1, "drained");
+  ok &= recover_fixes(topic, 0, 0, "park_claimed_counts_zero");
+  ok &= topic.snapshot().free_list_consistent && free_blocks(topic) == Wide::kBlockCount;
+  return ok;
+}
+
+bool park_claimed_counts_zero_acct_claim() { return park_claimed_counts_zero(false, true); }
+bool park_claimed_counts_zero_acct_cell() { return park_claimed_counts_zero(true, true); }
+bool park_claimed_counts_zero_recount_claim() { return park_claimed_counts_zero(false, false); }
+bool park_claimed_counts_zero_recount_cell() { return park_claimed_counts_zero(true, false); }
+
+Child wide_join_and_pause(const shm_pubsub::Options& o, const SubscriberOptions& w) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    Wide t(o);
+    Wide::Subscriber s(t, w);
+    const char ready = 'j';
+    if (write(fds[1], &ready, 1) != 1) _exit(2);
+    pause();
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'j');
+  return c;
+}
+
+// Joins, signals, waits for 'g', then waits up to timeout_ms for one byte.
+// Writes the byte (0 on failure) and 'd', then exits.
+Child wide_wait_receive_on_signal(const shm_pubsub::Options& o, const SubscriberOptions& w,
+                                  int timeout_ms) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    {
+      Wide t(o);
+      Wide::Subscriber s(t, w);
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(2);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(3);
+      char buf[1] = {0};
+      const shm_pubsub::ReceiveResult r =
+          s.wait_receive(buf, 1, std::chrono::milliseconds(timeout_ms));
+      const char got = (r.status == Status::kOk && r.size == 1) ? buf[0] : 0;
+      if (write(fds[1], &got, 1) != 1) _exit(4);
+      const char done = 'd';
+      if (write(fds[1], &done, 1) != 1) _exit(5);
+    }
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
+  return c;
+}
+
+// Reads the byte and 'd' from a waiter child, waiting for it to exit.
+bool finish_waiter(Child& c, unsigned char& got) {
+  if (read(c.fd, &got, 1) != 1) return false;
+  char done = 0;
+  const bool finished = read(c.fd, &done, 1) == 1 && done == 'd';
+  close_child(c);
+  int code = 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  c.pid = -1;
+  return finished && exited;
+}
+
+bool wait_for_waiter(WideRaw& raw, uint32_t group, const char* label) {
+  const uint64_t deadline = shm_pubsub::detail::monotonic_ns() + 1000000000ULL;
+  while (raw.region().groups[group].queue.wake.waiters.load(std::memory_order_acquire) == 0) {
+    if (shm_pubsub::detail::monotonic_ns() > deadline) {
+      std::fprintf(stderr, "  %s: waiter never slept\n", label);
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  return true;
+}
+
+// S2: a Committed row naming a hole with a mismatched ticket group is
+// persistent damage. resolve_queues() must not tombstone the hole, the
+// damage must reach collect_garbage()'s full repair and recover(), and the
+// repair request raised by reclamation must stay for the next call.
+bool damage_resolve_queues_corrupted() {
+  ScopedName name("pending_damage_resolve");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = durable();
+  Child h = wide_arm_holder(o, w1);
+  wide_publish(pub, 'A');
+  release_holder(h);
+  require_exit(held_byte(h) == static_cast<unsigned char>('A'));
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  bool ok = true;
+  require_exit(q.dequeue_pos.load() == 1 && q.enqueue_pos.load() == 1);
+  // A reserved, uncommitted cell at the head, and a Committed row naming it
+  // with the wrong ticket group.
+  const uint32_t hole_value = shm_pubsub::detail::make_cell(9, 1);
+  q.cell(1).value.store(hole_value, std::memory_order_relaxed);
+  q.cell(1).sequence.store(1, std::memory_order_relaxed);
+  q.enqueue_pos.store(2, std::memory_order_release);
+  const auto row = raw.region().pending[0];
+  const uint64_t bad_state =
+      shm_pubsub::detail::make_pending_state(1, shm_pubsub::detail::kPendingCommitted, 0, 1);
+  const uint64_t bad_ticket = shm_pubsub::detail::make_pending_ticket(2, 1);
+  const uint32_t row_cell = shm_pubsub::detail::make_cell(5, 1);
+  row.state.store(bad_state, std::memory_order_release);
+  row.ticket.store(bad_ticket, std::memory_order_release);
+  row.cell.store(row_cell, std::memory_order_release);
+  kill_child(h);
+
+  shm_pubsub::RecoveryReport report;
+  topic.collect_garbage(&report);
+  ok &= expect_true(report.full_repair && report.full_repair_status == Status::kCorrupted &&
+                        report.inconsistencies >= 1,
+                    "damage_resolve/collect",
+                    report.full_repair ? shm_pubsub::to_string(report.full_repair_status) : "no");
+  ok &= expect_true(q.cell(1).sequence.load() == 1 && q.cell(1).value.load() == hole_value,
+                    "damage_resolve/hole", "the hole was tombstoned");
+  ok &= expect_true(row.state.load() == bad_state && row.ticket.load() == bad_ticket &&
+                        row.cell.load() == row_cell,
+                    "damage_resolve/row", "the row was modified");
+  ok &= expect_true(raw.region().repair_pending.load() != 0, "damage_resolve/request",
+                    "the damage request was cleared");
+
+  report = shm_pubsub::RecoveryReport();
+  const Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kCorrupted && report.inconsistencies >= 1,
+                    "damage_resolve/recover", shm_pubsub::to_string(status));
+  ok &= expect_true(q.cell(1).sequence.load() == 1 && q.cell(1).value.load() == hole_value,
+                    "damage_resolve/recover_hole", "the hole was tombstoned");
+  ok &= expect_true(raw.region().repair_pending.load() != 0, "damage_resolve/recover_request",
+                    "the damage request was cleared");
+  return ok;
+}
+
+// S2/F7: repair() checks a Committed row's cell before judging it committed:
+// an out-of-range block id is damage, returns kCorrupted before applying any
+// fix, and leaves the hole and the row untouched.
+bool damage_repair_before_commit() {
+  ScopedName name("pending_damage_repair");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  const SubscriberOptions w1 = durable();
+  Wide::Subscriber sub(topic, w1);
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  bool ok = true;
+  require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 0);
+  const uint32_t hole_value = shm_pubsub::detail::make_cell(9, 1);
+  q.cell(0).value.store(hole_value, std::memory_order_relaxed);
+  q.cell(0).sequence.store(0, std::memory_order_relaxed);
+  q.enqueue_pos.store(1, std::memory_order_release);
+  const uint32_t bad_id = Wide::kBlockCount + Wide::kLargeBlockCount;
+  const auto row = raw.region().pending[0];
+  const uint64_t state =
+      shm_pubsub::detail::make_pending_state(1, shm_pubsub::detail::kPendingCommitted, 0, 1);
+  const uint64_t ticket = shm_pubsub::detail::make_pending_ticket(1, 0);
+  const uint32_t row_cell = shm_pubsub::detail::make_cell(bad_id, 1);
+  row.state.store(state, std::memory_order_release);
+  row.ticket.store(ticket, std::memory_order_release);
+  row.cell.store(row_cell, std::memory_order_release);
+
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kCorrupted && report.inconsistencies >= 1,
+                    "damage_repair/status", shm_pubsub::to_string(status));
+  ok &= expect_true(q.cell(0).sequence.load() == 0 && q.cell(0).value.load() == hole_value,
+                    "damage_repair/hole", "the hole was tombstoned");
+  ok &= expect_true(
+      row.state.load() == state && row.ticket.load() == ticket && row.cell.load() == row_cell,
+      "damage_repair/row", "the row was modified");
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "damage_repair/request",
+                    "an unapplied scan left a request");
+  return ok;
+}
+
+// S3/W3: a dead member's reclamation fills the hole at the head; the single
+// exit wakes a reader that slept on it so the message behind is delivered
+// without waiting for the receive timeout.
+bool wake_reclaim_after_tombstone() {
+  ScopedName name("pending_wake_reclaim");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = durable();
+  Child dead = wide_join_and_pause(o, w1);
+  wide_publish(pub, 'A');
+  wide_publish(pub, 'B');
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 2);
+  // The head is a reserved hole; B is committed behind it.
+  q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+  q.cell(0).sequence.store(0, std::memory_order_relaxed);
+
+  Child waiter = wide_wait_receive_on_signal(o, w1, 2000);
+  const char go = 'g';
+  require_exit(write(waiter.fd, &go, 1) == 1);
+  bool ok = wait_for_waiter(raw, 1, "wake_reclaim");
+  kill_child(dead);
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  topic.collect_garbage();
+  unsigned char got = 0;
+  ok &= finish_waiter(waiter, got);
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(got == static_cast<unsigned char>('B') && elapsed < 1500000000ULL,
+                    "wake_reclaim/waiter", got == 'B' ? "slow wake" : "timeout");
+  // The waiter claimed the tombstone and released the cell: pos 0 + capacity.
+  ok &= expect_true(q.cell(0).sequence.load() == Wide::kQueueCapacity &&
+                        q.cell(0).value.load() == shm_pubsub::detail::kTombstone,
+                    "wake_reclaim/hole", "the hole was not filled");
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kOk && report.inconsistencies == 0 &&
+                        report.orphans_freed >= 1 && topic.snapshot().free_list_consistent &&
+                        free_blocks(topic) == Wide::kBlockCount,
+                    "wake_reclaim/recover", shm_pubsub::to_string(status));
+  return ok;
+}
+
+// F1/W3: recover() wakes readers even when repair() returns kBusy before
+// applying anything, compensating for a repairer that filled the tombstone
+// and died before waking.
+bool wake_recovery_compensates() {
+  ScopedName name("pending_wake_recovery");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = durable();
+  Child waiter = wide_wait_receive_on_signal(o, w1, 2000);
+  wide_publish(pub, 'B');
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 1);
+  // Move B behind a hole at the head.
+  const uint32_t b_cell = q.cell(0).value.load();
+  q.cell(1).value.store(b_cell, std::memory_order_relaxed);
+  q.cell(1).sequence.store(2, std::memory_order_release);
+  q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+  q.cell(0).sequence.store(0, std::memory_order_relaxed);
+  q.enqueue_pos.store(2, std::memory_order_release);
+
+  const char go = 'g';
+  require_exit(write(waiter.fd, &go, 1) == 1);
+  bool ok = wait_for_waiter(raw, 1, "wake_recovery");
+  // A previous repairer wrote the tombstone and died before waking.
+  q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+  q.cell(0).sequence.store(1, std::memory_order_release);
+  // A live publisher stopped mid-operation makes repair() return kBusy
+  // before it applies anything.
+  Child publisher = wide_publish_stop(o, 'C', "publish.before_release");
+  require_exit(wait_stopped(publisher));
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  unsigned char got = 0;
+  ok &= finish_waiter(waiter, got);
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(status == Status::kBusy, "wake_recovery/status", shm_pubsub::to_string(status));
+  ok &= expect_true(got == static_cast<unsigned char>('B') && elapsed < 1500000000ULL,
+                    "wake_recovery/waiter", got == 'B' ? "slow wake" : "timeout");
+  kill_child(publisher);
+  topic.collect_garbage();
+  Wide::Subscriber drain(topic, w1);
+  Wide::ReadLoan loan;
+  const char c = (drain.take(loan) == Status::kOk && loan.size() == 1) ? *loan.data() : 0;
+  loan.reset();
+  ok &= expect_true(c == 'C', "wake_recovery/drain", "C not received");
+  ok &= recover_fixes(topic, 0, 0, "wake_recovery_compensates");
+  ok &= topic.snapshot().free_list_consistent && free_blocks(topic) == Wide::kBlockCount;
+  return ok;
+}
+
 struct Case {
   const char* name;
   bool (*fn)();
@@ -1629,9 +2476,22 @@ const Case kCases[] = {
     {"crash_after_pending_cell_clear_held", crash_after_pending_cell_clear_held, nullptr},
     {"crash_after_pending_cell_clear_released", crash_after_pending_cell_clear_released, nullptr},
     {"discard_counts_once", discard_counts_once, nullptr},
-    {"cross_generation_row_reuse", cross_generation_row_reuse, "P1-1"},
-    {"takeover_after_match_with_room", takeover_after_match_with_room, "P1-1"},
-    {"takeover_after_match_queue_full", takeover_after_match_queue_full, "P1-1"},
+    {"cross_generation_row_reuse", cross_generation_row_reuse, nullptr},
+    {"pending_state_encoding", pending_state_encoding, nullptr},
+    {"row_reuse_stress", row_reuse_stress, nullptr},
+    {"park_crash_then_room", park_crash_then_room, nullptr},
+    {"parked_claim_order_converges", parked_claim_order_converges_dead, nullptr},
+    {"parked_claim_order_converges_live", parked_claim_order_converges_live, nullptr},
+    {"park_claimed_counts_zero_acct_claim", park_claimed_counts_zero_acct_claim, nullptr},
+    {"park_claimed_counts_zero_acct_cell", park_claimed_counts_zero_acct_cell, nullptr},
+    {"park_claimed_counts_zero_recount_claim", park_claimed_counts_zero_recount_claim, nullptr},
+    {"park_claimed_counts_zero_recount_cell", park_claimed_counts_zero_recount_cell, nullptr},
+    {"damage_resolve_queues_corrupted", damage_resolve_queues_corrupted, nullptr},
+    {"damage_repair_before_commit", damage_repair_before_commit, nullptr},
+    {"wake_reclaim_after_tombstone", wake_reclaim_after_tombstone, nullptr},
+    {"wake_recovery_compensates", wake_recovery_compensates, nullptr},
+    {"takeover_after_match_with_room", takeover_after_match_with_room, "PR-0.5"},
+    {"takeover_after_match_queue_full", takeover_after_match_queue_full, "PR-0.5"},
     {"collect_alone_reclaims_cell_clear_crash", collect_alone_reclaims_cell_clear_crash, nullptr},
     {"recover_during_live_finish", recover_during_live_finish, nullptr},
     {"recover_keeps_live_take_flush", recover_keeps_live_take_flush, nullptr},
@@ -1667,15 +2527,16 @@ bool run_case(const Case& c) {
 // including the known blockers.
 int main(int argc, char** argv) {
   if (argc > 1) {
-    const char* want = nullptr;
-    if (std::strcmp(argv[1], "--known-p1") == 0) want = "cross_generation_row_reuse";
-    if (argc > 2 && std::strcmp(argv[1], "--case") == 0) want = argv[2];
-    for (const Case& c : kCases) {
-      if (want == nullptr || std::strcmp(c.name, want) != 0) continue;
-      run_case(c);
-      return finish("pending_once_test");
+    if (argc > 2 && std::strcmp(argv[1], "--case") == 0) {
+      for (const Case& c : kCases) {
+        if (std::strcmp(c.name, argv[2]) != 0) continue;
+        run_case(c);
+        return finish("pending_once_test");
+      }
+      std::fprintf(stderr, "pending_once_test: unknown case %s\n", argv[2]);
+      return 2;
     }
-    std::fprintf(stderr, "usage: pending_once_test [--case NAME | --known-p1]\n");
+    std::fprintf(stderr, "usage: pending_once_test [--case NAME]\n");
     return 2;
   }
   int cases = 0;

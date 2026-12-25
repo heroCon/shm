@@ -532,27 +532,174 @@ void durable_shared_block(const char* tag) {
   CHECK(free_blocks(topic) == TopicT::kBlockCount);
 }
 
-void reject_layout(uint32_t version, const char* tag) {
-  ScopedName name(tag);
-  const shm_pubsub::Options o = options_for<shm_pubsub::Topic<SmallConfig>>(name);
-  shm_pubsub::Topic<SmallConfig> topic(o);
-  const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
-  require_exit(fd >= 0);
-  require_exit(pwrite(fd, &version, sizeof(version), 4) == static_cast<ssize_t>(sizeof(version)));
-  close(fd);
+// Opens the region in a child and returns the runtime_error text, or
+// "<no error>" / "<wrong exception>" when the rejection is not the expected
+// one. The child cannot leave a mapping or an endpoint behind.
+template <class TopicT>
+std::string open_error_text(const shm_pubsub::Options& o) {
+  int p[2];
+  require_exit(pipe(p) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    close(p[0]);
+    std::string message;
+    try {
+      TopicT inner(o);
+      close(p[1]);
+      _exit(1);
+    } catch (const std::runtime_error& e) {
+      message = e.what();
+    } catch (...) {
+      close(p[1]);
+      _exit(2);
+    }
+    if (!message.empty() && write(p[1], message.data(), message.size()) < 0) _exit(3);
+    close(p[1]);
+    _exit(0);
+  }
+  close(p[1]);
+  std::string message;
+  char buf[256];
+  for (;;) {
+    const ssize_t n = read(p[0], buf, sizeof(buf));
+    if (n <= 0) break;
+    message.append(buf, buf + n);
+  }
+  close(p[0]);
+  int status = 0;
+  require_exit(waitpid(pid, &status, 0) == pid);
+  if (!WIFEXITED(status)) return "<signal>";
+  if (WEXITSTATUS(status) == 1) return "<no error>";
+  if (WEXITSTATUS(status) != 0) return "<wrong exception>";
+  return message;
+}
+
+template <class TopicT>
+bool attach_succeeds(const shm_pubsub::Options& o) {
   const pid_t pid = fork();
   require_exit(pid >= 0);
   if (pid == 0) {
     try {
-      shm_pubsub::Topic<SmallConfig> inner(o);
-    } catch (const std::runtime_error&) {
-      _exit(0);
+      TopicT inner(o);
+    } catch (...) {
+      _exit(1);
     }
-    _exit(1);
+    _exit(0);
   }
   int status = 0;
   require_exit(waitpid(pid, &status, 0) == pid);
-  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+std::string header_bytes(const std::string& name) {
+  const int fd = shm_open(name.c_str(), O_RDONLY, 0);
+  require_exit(fd >= 0);
+  char buf[64];
+  require_exit(pread(fd, buf, sizeof(buf), 0) == static_cast<ssize_t>(sizeof(buf)));
+  close(fd);
+  return std::string(buf, sizeof(buf));
+}
+
+template <class TopicT>
+void expect_rejected(const shm_pubsub::Options& o, const std::string& expected, const char* tag) {
+  const std::string before = header_bytes(o.name);
+  typename TopicT::Snapshot snap;
+  CHECK(TopicT::inspect(o.name, snap) == Status::kNotSupported);
+  const std::string got = open_error_text<TopicT>(o);
+  if (got != expected) {
+    std::fprintf(stderr, "  %s: got \"%s\", expected \"%s\"\n", tag, got.c_str(), expected.c_str());
+  }
+  CHECK(got == expected);
+  CHECK(header_bytes(o.name) == before);
+}
+
+std::string version_mismatch_text(uint32_t version) {
+  char buf[128];
+  std::snprintf(buf, sizeof(buf), "shared-memory layout version mismatch: region %u, this build %u",
+                static_cast<unsigned>(version),
+                static_cast<unsigned>(shm_pubsub::detail::kLayoutVersion));
+  return buf;
+}
+
+void reject_layout(uint32_t version, const char* tag) {
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for<shm_pubsub::Topic<SmallConfig>>(name);
+  shm_pubsub::Topic<SmallConfig> topic(o);
+  CHECK(attach_succeeds<shm_pubsub::Topic<SmallConfig>>(o));
+  const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
+  require_exit(fd >= 0);
+  require_exit(pwrite(fd, &version, sizeof(version), 4) == static_cast<ssize_t>(sizeof(version)));
+  close(fd);
+  const std::string expected = version_mismatch_text(version);
+  CHECK(expected.find(std::to_string(version)) != std::string::npos);
+  CHECK(expected.find(std::to_string(shm_pubsub::detail::kLayoutVersion)) != std::string::npos);
+  expect_rejected<shm_pubsub::Topic<SmallConfig>>(o, expected, tag);
+}
+
+// A ready Layout 11 DefaultConfig file: its size differs from Layout 12, so
+// wait_for() must read the header to name both versions.
+void reject_layout11_default(const char* tag) {
+  ScopedName name(tag);
+  const uint64_t kLayout11Hash = 0xe8497cc3db394c7dULL;
+  const uint64_t kLayout11Size = 1064960;
+  const int fd = shm_open(name.name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  require_exit(fd >= 0);
+  require_exit(ftruncate(fd, static_cast<off_t>(kLayout11Size)) == 0);
+  const uint32_t init_state = 2;
+  const uint32_t version = 11;
+  const uint64_t magic = 0x53484d5055425355ULL;
+  const uint64_t region_size = kLayout11Size;
+  require_exit(pwrite(fd, &init_state, sizeof(init_state), 0) ==
+               static_cast<ssize_t>(sizeof(init_state)));
+  require_exit(pwrite(fd, &version, sizeof(version), 4) == static_cast<ssize_t>(sizeof(version)));
+  require_exit(pwrite(fd, &magic, sizeof(magic), 8) == static_cast<ssize_t>(sizeof(magic)));
+  require_exit(pwrite(fd, &kLayout11Hash, sizeof(kLayout11Hash), 16) ==
+               static_cast<ssize_t>(sizeof(kLayout11Hash)));
+  require_exit(pwrite(fd, &region_size, sizeof(region_size), 24) ==
+               static_cast<ssize_t>(sizeof(region_size)));
+  close(fd);
+  shm_pubsub::Options o;
+  o.name = name.name;
+  o.self_heal = false;
+  o.unlink_on_destroy = false;
+  expect_rejected<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(o, version_mismatch_text(11), tag);
+}
+
+// Same layout version, different parking protocol: only the hash differs.
+void reject_protocol_hash(const char* tag) {
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(name);
+  shm_pubsub::Topic<shm_pubsub::DefaultConfig> topic(o);
+  CHECK(attach_succeeds<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(o));
+  const uint64_t protocol2_hash = 0xe5780eceb83caf9aULL;
+  const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
+  require_exit(fd >= 0);
+  require_exit(pwrite(fd, &protocol2_hash, sizeof(protocol2_hash), 16) ==
+               static_cast<ssize_t>(sizeof(protocol2_hash)));
+  close(fd);
+  expect_rejected<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(
+      o, "shared-memory layout or configuration mismatch", tag);
+}
+
+// A ready Layout 12 DefaultConfig region whose file is a different size: the
+// header confirms the version is the same, so the text names the configuration
+// rather than a size mismatch. Covers both truncation and expansion.
+void reject_same_version_size(const char* tag, off_t delta) {
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(name);
+  const off_t size =
+      static_cast<off_t>(shm_pubsub::detail::region_size<shm_pubsub::DefaultConfig>());
+  {
+    shm_pubsub::Topic<shm_pubsub::DefaultConfig> topic(o);
+    CHECK(attach_succeeds<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(o));
+  }
+  const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
+  require_exit(fd >= 0);
+  require_exit(ftruncate(fd, size + delta) == 0);
+  close(fd);
+  expect_rejected<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(
+      o, "shared-memory layout or configuration mismatch", tag);
 }
 
 }  // namespace
@@ -580,5 +727,10 @@ int main() {
   crash_during_close<Small>("takeover_close_epoch", "group.before_reconcile:1");
   reject_layout(9, "takeover_layout9");
   reject_layout(10, "takeover_layout10");
+  reject_layout(11, "takeover_layout11");
+  reject_layout11_default("takeover_layout11_default");
+  reject_protocol_hash("takeover_protocol2_hash");
+  reject_same_version_size("takeover_layout12_truncated", -4096);
+  reject_same_version_size("takeover_layout12_expanded", 4096);
   return finish("takeover_test");
 }

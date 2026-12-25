@@ -6,7 +6,7 @@
 
 `Config` 提供 `kBlockCount`、`kBlockSize`（含 64 字节块头）、`kQueueCapacity`、`kMaxPublishers`、`kMaxSubscribers`、`kMaxGroups`、每端点的贷款上限、`kTimestamps`，以及可选的第二块池 `kLargeBlockCount` / `kLargeBlockSize`（默认 0）。`loan()` 选择能装下的最小尺寸类。大于等于 `kBlockCount` 的 id 属于大块。`WriteLoan::capacity()` 返回这块的载荷上限。编译期的“不会耗尽”预算只覆盖小块；大块用完会返回 `kPoolExhausted`，除非 `kLargeBlockCount` 自己也满足同一预算。
 
-从 `DefaultConfig` 派生并改写要改的常量。区域头里存着配置哈希和布局版本（11）。配置或布局不同的进程附加时抛 `std::runtime_error`。
+从 `DefaultConfig` 派生并改写要改的常量。区域头里存着配置哈希、布局版本（12）和停放协议号。配置、布局或协议不同的进程附加时抛 `std::runtime_error`；布局版本不符时文本给出两个版本号，配置或协议不符时是 `shared-memory layout or configuration mismatch`。
 
 ## 发布
 
@@ -44,3 +44,5 @@
 ## 顺序
 
 每个队列是 FIFO。同一发布者在同一队列上保持发布顺序。私有订阅者至多一次。组默认至多一次；`kAtLeastOnce` 会把成员死亡时拿着或已经声明但未转换的消息放回组队列，崩溃发生在这一步中间时可能投递两次。
+
+C API 的 `shm_pubsub_last_error()` 返回本线程最近一次 `shm_pubsub_topic_open()` 的错误文本：成功或尚未调用时为 `""`（绝不是 NULL），失败时与 C++ 异常的 `what()` 相同。指针在下一次同线程调用 `shm_pubsub_topic_open()` 之前，或该线程结束之前有效。

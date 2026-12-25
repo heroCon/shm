@@ -12,8 +12,11 @@ was taking.
 ## Mechanisms
 
 **Block state word.** Each block header has a 64-bit atomic. Bits 0–55 are a holder
-bitmap, one bit per endpoint slot holding the block as a loan. Bits 56–63 count queue
-entries that reference the block (a block sits in a given queue at most once).
+bitmap, one bit per endpoint slot holding the block as a loan. Bits 56–63 count
+queue-units: each queue cell or pending row that owns a reference has one unit. A
+publish adds at most one per queue; moving a parked hold onto a queue transfers its
+unit. A death while a message is being requeued can leave one more copy, so a group
+queue may hold a block twice.
 
 **Loan tables.** Each slot lists the blocks it may hold a bit on. An id is recorded
 before the bit is set and forgotten after it is cleared, so the table is a superset of
@@ -88,12 +91,11 @@ finishes it; after the slot is `FREE`, the request remains until the next
 and answers it. `collect_garbage()` takes
 an optional `RecoveryReport`; `full_repair` says that fallback ran.
 
-**Mixed 0.4 builds.** `repair_pending` changed from a flag to a request count, and
-flushes now use the `kOpFlush` activity op and the 4094-byte lock, without a layout
-version change yet (still 11). Do not run old and new 0.4 binaries against the same
-region: an older binary can hide its flush from recovery, clear a new request with
-`store(0)`, or collapse a count with `store(1)`. Stop every old process before
-upgrading, or create a new region.
+**Historical: layout 11 development builds.** Before layout 12, `repair_pending`
+changed from a flag to a request count and flushes moved to the `kOpFlush` activity op
+and the 4094-byte lock while the layout version was still 11. Those builds must not be
+mixed with each other; layout 12 rejects them at attach, so an upgrade requires stopping
+every process and destroying or renaming the region (see [lifecycle](lifecycle.md)).
 
 **Who is flushing.** Moving a parked hold back to its group queue passes through states
 in which a reference is in no row and no cell. Whoever does it is visible to recovery:
@@ -104,16 +106,18 @@ in which a reference is in no row and no cell. Whoever does it is visible to rec
 | `collect_garbage()`, `recover()` | flush byte (4094) locked, one request raised | byte free, request still counted: the next collection runs `recover()` | request withdrawn or answered, byte free |
 
 A `take()` that finds nothing parked writes nothing for this, and a collection that finds
-nothing parked makes no extra system call. This does not stop another `take()` or
-`collect_garbage()` from taking over a stopped `take()`'s row; the row has no generation
-or executor field.
+nothing parked makes no extra system call. The row carries a generation and an owner,
+and every transition compares the full `state`, so a stale owner cannot finish a newer
+row. A takeover between `pending_matches()` and `try_enqueue()` is still not detected
+(a protocol 2 concern).
 
 `recover()`:
 
 1. takes the maintenance lock byte. If anyone else is flushing it returns `kBusy` without
    changing anything. Then it locks every slot byte it can; those slots are
    dead and are reclaimed. A durable at-least-once hold that does not fit in the group
-   queue is parked in `Region::pending` (layout 11, one row per subscriber loan) and
+   queue is parked in `Region::pending` (layout 12, protocol 1, one row per subscriber loan; a row's
+   `state`, `ticket` and `cell` live in three parallel arrays) and
    the slot is freed; the block word keeps a queue-unit for that entry, which step 3
    counts, so the block is not freed. The same block parked for two groups is two
    units. A non-durable group with no live member is closed first and the hold is
@@ -291,7 +295,8 @@ These are known and deliberate; none silently loses capacity.
   that can leave an over-count (a block held with no live reference), which a
   later `recover()` clears, rather than freeing a block that is still queued.
   Separately, another `take()` or `collect_garbage()` can take over a stopped
-  `take()`'s row (`pending_matches()` has no executor or generation field).
+  `take()`'s row between `pending_matches()` and `try_enqueue()`; the full-state
+  generation check stops stale row clears but not a takeover of a live flush.
 - **Lost wake-ups.** A publisher killed after enqueueing but before waking a reader
   delays that reader until the next publish, `stop()`, or its timeout.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message

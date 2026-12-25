@@ -95,9 +95,15 @@ class Loan:
 
 
 class Error(RuntimeError):
-    def __init__(self, status):
-        super().__init__("shm_pubsub status %s" % status)
+    def __init__(self, status, detail=None):
+        message = "shm_pubsub status %s" % status
+        if detail:
+            message = "%s: %s" % (message, detail)
+        else:
+            detail = None
+        super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 def _check(status):
@@ -118,6 +124,8 @@ class _Lib:
         self.lib = ctypes.CDLL(_library())
         L = self.lib
         L.shm_pubsub_topic_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        L.shm_pubsub_last_error.argtypes = []
+        L.shm_pubsub_last_error.restype = ctypes.c_char_p
         L.shm_pubsub_topic_close.argtypes = [ctypes.c_void_p]
         L.shm_pubsub_destroy.argtypes = [ctypes.c_char_p]
         L.shm_pubsub_publisher_create.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
@@ -204,7 +212,13 @@ class _NativeTopic:
 class Topic:
     def __init__(self, name):
         out = ctypes.c_void_p()
-        _check(lib().shm_pubsub_topic_open(name.encode(), ctypes.byref(out)))
+        status = lib().shm_pubsub_topic_open(name.encode(), ctypes.byref(out))
+        if status != OK:
+            raw = lib().shm_pubsub_last_error()
+            detail = raw.decode("utf-8", "replace") if raw else None
+            if detail == "":
+                detail = None
+            raise Error(status, detail)
         self._native = _NativeTopic(out)
         self._topic = out
 

@@ -2,6 +2,7 @@ import gc
 import glob
 import multiprocessing as mp
 import os
+import struct
 import subprocess
 import sys
 
@@ -216,3 +217,52 @@ def test_multiprocess():
     topic.publisher().publish(b"ping")
     child.join(2)
     assert child.exitcode == 0
+
+
+def test_layout11_rejected_with_version_text():
+    name = _name("v11")
+    path = "/dev/shm" + name
+    header = struct.pack(
+        "<IIQQQ", 2, 11, 0x53484D5055425355, 0xE8497CC3DB394C7D, 1064960
+    )
+    with open(path, "wb") as f:
+        f.write(header)
+        f.truncate(1064960)
+    with pytest.raises(shm_pubsub.Error) as caught:
+        shm_pubsub.Topic(name)
+    e = caught.value
+    assert e.status == 12
+    assert str(e) == (
+        "shm_pubsub status 12: shared-memory layout version mismatch: "
+        "region 11, this build 12"
+    )
+    assert "11" in str(e) and "12" in str(e)
+    os.unlink(path)
+
+
+def test_error_without_detail_keeps_status_text():
+    assert str(shm_pubsub.Error(12)) == "shm_pubsub status 12"
+    assert str(shm_pubsub.Error(12, "")) == "shm_pubsub status 12"
+    assert shm_pubsub.Error(12, "").detail is None
+    assert str(shm_pubsub.Error(12, "x")) == "shm_pubsub status 12: x"
+
+
+class _EmptyDetailLib:
+    def __init__(self, last_error):
+        self._last_error = last_error
+
+    def shm_pubsub_topic_open(self, name, out):
+        return 12
+
+    def shm_pubsub_last_error(self):
+        return self._last_error
+
+
+def test_empty_what_means_no_detail(monkeypatch):
+    for value in (b"", None):
+        monkeypatch.setattr(shm_pubsub, "lib", lambda value=value: _EmptyDetailLib(value))
+        with pytest.raises(shm_pubsub.Error) as caught:
+            shm_pubsub.Topic("/shm_pubsub_py_empty")
+        assert caught.value.status == 12
+        assert str(caught.value) == "shm_pubsub status 12"
+        assert caught.value.detail is None

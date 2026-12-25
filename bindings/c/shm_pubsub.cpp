@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <new>
 #include <string>
 
@@ -28,7 +29,9 @@ static_assert(static_cast<int>(shm_pubsub::Status::kDeadLettered) == SHM_PUBSUB_
               "status order");
 // The C API has no region layout of its own. This is its copy of the compat
 // check: bump it in the same change as detail::kLayoutVersion.
-static_assert(shm_pubsub::detail::kLayoutVersion == 11, "layout version");
+static_assert(shm_pubsub::detail::kLayoutVersion == 12, "layout version");
+
+thread_local std::string last_error;
 
 struct Subscriber {
   Topic::Subscriber impl;
@@ -79,16 +82,27 @@ struct shm_pubsub_subscriber {
 };
 
 int shm_pubsub_topic_open(const char* name, shm_pubsub_topic** out) {
-  if (!name || !out) return SHM_PUBSUB_INVALID_ARGUMENT;
+  last_error.clear();
+  if (!name || !out) {
+    last_error = "shm_pubsub_topic_open: invalid argument";
+    return SHM_PUBSUB_INVALID_ARGUMENT;
+  }
   try {
     *out = new shm_pubsub_topic(name);
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& e) {
+    last_error = e.what() ? e.what() : "";
     return SHM_PUBSUB_INVALID_ARGUMENT;
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
+    last_error = e.what() ? e.what() : "";
+    return SHM_PUBSUB_NOT_SUPPORTED;
+  } catch (...) {
+    last_error = "shm_pubsub_topic_open: unknown error";
     return SHM_PUBSUB_NOT_SUPPORTED;
   }
   return SHM_PUBSUB_OK;
 }
+
+const char* shm_pubsub_last_error(void) { return last_error.c_str(); }
 
 void shm_pubsub_topic_close(shm_pubsub_topic* topic) {
   if (topic) unref(topic);
