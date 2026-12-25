@@ -48,6 +48,42 @@ int main() {
   while (queue.try_dequeue(value)) {
   }
 
+  // try_enqueue_decide(): a full queue reserves nothing and calls no
+  // callback; a kept decision commits its value only after the callback; a
+  // withdrawn decision commits a tombstone.
+  queue.init();
+  for (size_t i = 0; i < QUEUE_CAPACITY; ++i) assert(queue.try_enqueue(static_cast<uint32_t>(i)));
+  {
+    bool called = false;
+    const auto full = queue.try_enqueue_decide(999, [&](uint64_t) {
+      called = true;
+      return true;
+    });
+    assert(full == shm_pubsub::detail::kEnqueueFull && !called);
+  }
+  for (size_t i = 0; i < QUEUE_CAPACITY; ++i) {
+    assert(queue.try_dequeue(value) && value == i);
+  }
+  uint64_t kept_pos = UINT64_MAX;
+  bool hidden_while_deciding = false;
+  const auto kept = queue.try_enqueue_decide(123, [&](uint64_t p) {
+    kept_pos = p;
+    uint32_t peek = 0;
+    hidden_while_deciding = !queue.try_dequeue(peek);
+    return true;
+  });
+  assert(kept == shm_pubsub::detail::kEnqueueCommitted && kept_pos == QUEUE_CAPACITY);
+  assert(hidden_while_deciding);
+  assert(queue.try_dequeue(value) && value == 123);
+  uint64_t withdrawn_pos = UINT64_MAX;
+  const auto withdrawn = queue.try_enqueue_decide(456, [&](uint64_t p) {
+    withdrawn_pos = p;
+    return false;
+  });
+  assert(withdrawn == shm_pubsub::detail::kEnqueueWithdrawn && withdrawn_pos == QUEUE_CAPACITY + 1);
+  assert(queue.try_dequeue(value) && value == shm_pubsub::detail::kTombstone);
+  assert(!queue.try_dequeue(value));
+
   queue.init();
   const size_t producer_count = 4;
   const size_t consumer_count = 4;

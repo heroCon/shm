@@ -108,18 +108,21 @@ in which a reference is in no row and no cell. Whoever does it is visible to rec
 A `take()` that finds nothing parked writes nothing for this, and a collection that finds
 nothing parked makes no extra system call. The row carries a generation and an owner,
 and every transition compares the full `state`, so a stale owner cannot finish a newer
-row. A takeover between `pending_matches()` and `try_enqueue()` is still not detected
-(a protocol 2 concern).
+row. A takeover between matching and enqueue is serialised by the `Committed` phase:
+the old executor's ticket or commit CAS fails against the new generation, and
+`help_finish()` clears a `Committed` row only after its ticket group and queue
+position agree with the committed cell.
 
 `recover()`:
 
 1. takes the maintenance lock byte. If anyone else is flushing it returns `kBusy` without
    changing anything. Then it locks every slot byte it can; those slots are
    dead and are reclaimed. A durable at-least-once hold that does not fit in the group
-   queue is parked in `Region::pending` (layout 12, protocol 1, one row per subscriber loan; a row's
-   `state`, `ticket` and `cell` live in three parallel arrays) and
-   the slot is freed; the block word keeps a queue-unit for that entry, which step 3
-   counts, so the block is not freed. The same block parked for two groups is two
+   queue is parked in `Region::pending` (layout 12, protocol 2, one row per subscriber
+   loan; a row's `state`, `ticket` and `cell` live in three parallel arrays) and the
+   slot is freed; the row owns a queue-unit that the flush transfers onto a queue cell
+   without adding a temporary reference, and step 3 counts it, so the block is not
+   freed. The same block parked for two groups is two
    units. A non-durable group with no live member is closed first and the hold is
    discarded. If a reclamation still cannot finish because a live member's group queue
    has no room for an at-least-once hold, `recover()` returns `kBusy` here and does
@@ -285,18 +288,15 @@ These are known and deliberate; none silently loses capacity.
 - **Recount and a flush that starts after the gate.** `recount_in_flight()` checks
   for a live `take()` flush or a slotless maintenance flush (`kFlushByte`) before
   calling `recount_block()`, and `recount_block()` checks again after reading the
-  parked rows and queues and before its CAS. If a flusher's temporary unit was in
-  the block word before the recount's `observed` load, that acquire load orders the
-  flusher's activity store or lock before the recheck, which therefore sees the
-  active flush; if the temporary unit is added after the recheck, it changes the
-  word and fails the CAS. The recount also reads parked rows before queue cells
-  and only installs a lower count. A flush that starts and finishes entirely
-  inside one scan can still be seen half-moved between a row and its queue cell;
-  that can leave an over-count (a block held with no live reference), which a
-  later `recover()` clears, rather than freeing a block that is still queued.
-  Separately, another `take()` or `collect_garbage()` can take over a stopped
-  `take()`'s row between `pending_matches()` and `try_enqueue()`; the full-state
-  generation check stops stale row clears but not a takeover of a live flush.
+  parked rows and queues and before its CAS. A flush only transfers a row's unit
+  onto a queue cell and never changes the block word, so the recount counts each
+  row and each queue cell once. It reads the matching rows before and after the
+  queue scan and requires them to be unchanged; a `Committed` row counts as zero
+  only when its ticket position still names a committed cell (`sequence == pos + 1`)
+  in both observations, and otherwise counts as one. It only installs a lower
+  count. If the gate sees a flush that started before the scan, the recount is
+  skipped and a full repair follows; a stale executor cannot clear or commit a
+  newer row because every transition compares the full `state`.
 - **Lost wake-ups.** A publisher killed after enqueueing but before waking a reader
   delays that reader until the next publish, `stop()`, or its timeout.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message

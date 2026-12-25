@@ -672,11 +672,11 @@ void reject_protocol_hash(const char* tag) {
   const shm_pubsub::Options o = options_for<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(name);
   shm_pubsub::Topic<shm_pubsub::DefaultConfig> topic(o);
   CHECK(attach_succeeds<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(o));
-  const uint64_t protocol2_hash = 0xe5780eceb83caf9aULL;
+  const uint64_t protocol1_hash = 0x681271e817d4ee35ULL;
   const int fd = shm_open(o.name.c_str(), O_RDWR, 0);
   require_exit(fd >= 0);
-  require_exit(pwrite(fd, &protocol2_hash, sizeof(protocol2_hash), 16) ==
-               static_cast<ssize_t>(sizeof(protocol2_hash)));
+  require_exit(pwrite(fd, &protocol1_hash, sizeof(protocol1_hash), 16) ==
+               static_cast<ssize_t>(sizeof(protocol1_hash)));
   close(fd);
   expect_rejected<shm_pubsub::Topic<shm_pubsub::DefaultConfig>>(
       o, "shared-memory layout or configuration mismatch", tag);
@@ -729,7 +729,7 @@ int main() {
   reject_layout(10, "takeover_layout10");
   reject_layout(11, "takeover_layout11");
   reject_layout11_default("takeover_layout11_default");
-  reject_protocol_hash("takeover_protocol2_hash");
+  reject_protocol_hash("takeover_protocol1_hash");
   reject_same_version_size("takeover_layout12_truncated", -4096);
   reject_same_version_size("takeover_layout12_expanded", 4096);
   return finish("takeover_test");

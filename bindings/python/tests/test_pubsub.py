@@ -240,6 +240,25 @@ def test_layout11_rejected_with_version_text():
     os.unlink(path)
 
 
+def test_protocol1_hash_rejected():
+    name = _name("p1")
+    path = "/dev/shm" + name
+    header = struct.pack(
+        "<IIQQQ", 2, 12, 0x53484D5055425355, 0x681271E817D4EE35, 1069056
+    )
+    with open(path, "wb") as f:
+        f.write(header)
+        f.truncate(1069056)
+    with pytest.raises(shm_pubsub.Error) as caught:
+        shm_pubsub.Topic(name)
+    e = caught.value
+    assert e.status == 12
+    assert str(e) == (
+        "shm_pubsub status 12: shared-memory layout or configuration mismatch"
+    )
+    os.unlink(path)
+
+
 def test_error_without_detail_keeps_status_text():
     assert str(shm_pubsub.Error(12)) == "shm_pubsub status 12"
     assert str(shm_pubsub.Error(12, "")) == "shm_pubsub status 12"

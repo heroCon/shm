@@ -9,14 +9,14 @@ new name, and start the new processes. Destroying the region discards unread
 messages, including durable backlogs and parked holds. Rollback follows the same
 steps. Update the C library, the Python package and every C++ program together.
 
-Layout 12 has two incompatible parking protocols, protocol 1 (this release) and
-protocol 2 (a later release). Both report layout version 12, but they cannot share
-a region and there is no in-place upgrade between them. Upgrading or rolling back
-between them also requires stopping every process and destroying or renaming the
-region. `config_hash` includes the protocol number, so the attach is rejected.
-Because the layout version is the same, the error is `shared-memory layout or
-configuration mismatch` and does not name a version. If you see it with a matching
-`Config`, check that every process uses the same build.
+Layout 12 has two incompatible parking protocols, protocol 1 and protocol 2 (this
+release). Protocol 1 was used by earlier 0.4 development builds. Both report layout
+version 12, but they cannot share a region and there is no in-place upgrade between
+them. Upgrading or rolling back between them also requires stopping every process
+and destroying or renaming the region. `config_hash` includes the protocol number,
+so the attach is rejected. Because the layout version is the same, the error is
+`shared-memory layout or configuration mismatch` and does not name a version. If you
+see it with a matching `Config`, check that every process uses the same build.
 
 Earlier 0.4 development builds used layout 11 and are rejected at attach; layout
 10 and 9 regions are rejected as before. The historical warning about mixing old
@@ -36,12 +36,16 @@ every process and rebuild the region when moving to layout 12.
 
 - The pending-redelivery table uses three parallel arrays totaling 20 bytes per
   row (`state[8R]`, `ticket[8R]`, `cell[4R]`), with a generation, phase, owner
-  and group packed into `state`. `ticket` is
-  reserved for protocol 2 and stays zero. Layout 12 is protocol 1: the parking
-  order is `Claimed -> cell -> Published -> account_block() -> clear_holder ->
-  Armed -> forget_loan()`, a `Claimed` row counts as zero queue-units, and a
-  crashed park is resumed or finished by the next reclaimer. `config_hash` now
-  includes the protocol number; the default hash is `0x681271e817d4ee35`.
+  and group packed into `state`, and the group and queue position packed into
+  `ticket`. Layout 12 is protocol 2: a parked row owns a queue-unit, and a flush
+  transfers that unit onto the queue cell through `try_enqueue_decide()` instead
+  of adding a temporary reference. The row is marked `Committed` while the cell
+  is reserved; a stale executor's ticket or commit CAS fails, and
+  `help_finish()` clears a `Committed` row once its cell is no longer a hole. A
+  crashed park is rolled back or armed by `resume_parks()` on the next
+  reclamation. `config_hash` includes the protocol number; the default hash is
+  `0xe5780eceb83caf9a`. Earlier 0.4 development builds used protocol 1
+  (`0x681271e817d4ee35`) and are rejected at attach.
 - Reclaiming a slot or running `recover()` now wakes readers and blocked
   publishers unconditionally on every return path, so a crash between a repair
   and its wake-up no longer strands waiters. `resolve_queues()` and `repair()`
@@ -68,11 +72,17 @@ every process and rebuild the region when moving to layout 12.
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
   and the replacement was told the endpoint table was full. The hold now moves to a
-  region pending table (layout 12, one row per subscriber loan) and the slot is
-  freed. A later take or `collect_garbage()` queues it once a cell is free. The same
+  region pending table (layout 12, protocol 2, one row per subscriber loan) and
+  the slot is freed. A later take or `collect_garbage()` queues it once a cell is free. The same
   block held by two groups is two rows; looking the row up by block id alone dropped
   the second group's copy. A crash while the hold is moving is finished by the next
   reclaimer. Layout 10 and 9 regions are rejected.
+- `repair()` now rejects a `Committed` row whose ticket names a position at or
+  past the group queue's `enqueue_pos`, and `resolve_queues()`/`repair()` report a
+  mismatched ticket group or an out-of-range cell as persistent damage instead of
+  counting or overwriting it. `recover()` and `collect_garbage()` wake readers and
+  blocked publishers on every return path, including when a filler died before
+  its wake-up.
 - A non-durable group is closed, and its epoch advanced, when the reclaimer confirms
   every member is dead, before the dead slot is freed. The backlog and a hold that
   was waiting to be requeued are then discarded (`GroupInfo::discarded`). A member
