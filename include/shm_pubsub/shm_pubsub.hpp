@@ -766,8 +766,9 @@ class Topic {
       if (held_ >= kMaxLoansPerSubscriber) return Status::kLoanLimit;
       // A dead member's hold may be parked off its slot while this queue is
       // full. Move it back once a cell is free, including when the queue
-      // looks empty.
-      if (group_) {
+      // looks empty. A non-durable member never flushes pending rows: its
+      // group's old messages are discarded, not redelivered to a new member.
+      if (group_ && !discards_stale_) {
         FlushJournal journal(topic_, slot_, &counter_);
         topic_->flush_pending(group_, &journal, kHealWaitNs, slot_);
       }
@@ -1469,8 +1470,8 @@ class Topic {
     detail::ofd_lock(fd_, detail::kFlushByte, F_UNLCK);
   }
 
-  // A live endpoint is flushing. Its temporary or pending reference is in no
-  // row or cell, so recounting the block now would drop it.
+  // A live endpoint is flushing. Its pending row's unit can move onto a queue
+  // cell while the block is being recounted, so recounting now could miss it.
   bool flush_in_progress() const {
     for (uint32_t i = kMaxPublishers; i < kSlots; ++i) {
       const uint64_t activity = region_->slots[i].activity.load(std::memory_order_acquire);
@@ -2150,80 +2151,34 @@ class Topic {
            static_cast<uint32_t>(Delivery::kAtLeastOnce);
   }
 
-  // One queue-unit per pending row, not per block. In protocol 1 a Claimed
-  // row owns nothing yet, a Published row owns one unit while the slot's
-  // holder bit still owns the block, and Armed/Flushing rows own one unit.
-  uint32_t pending_count(uint32_t id) const {
-    uint32_t n = 0;
-    const auto* states = region_->pending.state;
-    const auto* cells = region_->pending.cell;
-    for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
-      const uint64_t state = states[k].load(std::memory_order_acquire);
-      const uint32_t phase = detail::pending_phase(state);
-      if (phase != detail::kPendingPublished && phase != detail::kPendingArmed &&
-          phase != detail::kPendingFlushing) {
-        continue;
-      }
-      const uint32_t cell = cells[k].load(std::memory_order_acquire);
-      if (cell != detail::kNoEntry && detail::cell_block(cell) == id) ++n;
-    }
-    return n;
-  }
-
   static uint64_t pending_empty(uint64_t state) {
     return detail::make_pending_state(detail::pending_gen(state), detail::kPendingEmpty, 0, 0);
   }
 
-  // Frees the row. Clearing the state is the right to drop the row's one
-  // pending queue reference; a failed CAS leaves the row and its cell, which
-  // may already belong to another holder, untouched.
-  bool clear_pending(const detail::PendingRedelivery& entry, uint64_t state) {
-    uint64_t expected = state;
-    return entry.state.compare_exchange_strong(
-        expected, pending_empty(state), std::memory_order_acq_rel, std::memory_order_relaxed);
-  }
-
-  // Installs queue-units for every queued and parked reference of `id`,
-  // leaving holder bits untouched. Idempotent. Fails while a cell that may
-  // hold the block is still in transit.
-  bool account_block(uint32_t id, uint64_t wait_ns) {
-    const uint64_t deadline = detail::monotonic_ns() + wait_ns;
+  // Converts slot i's holder bit on block id into the parked row's queue-unit.
+  // The bit is only cleared by the slot's owner or its reclaimer, which holds
+  // the slot lock here; the CAS retries only while other endpoints change the
+  // block word. Returns false when the bit is already gone and the block has no
+  // queue-unit either, which means the row cannot claim one.
+  bool convert_hold_to_unit(uint32_t id, uint32_t i) {
+    const uint64_t bit = 1ULL << i;
     for (;;) {
-      const uint64_t observed = header(id).state.load(std::memory_order_acquire);
-      uint32_t refs = 0;
-      bool settled = true;
-      for (uint32_t j = kMaxPublishers; settled && j < kSlots; ++j) {
-        if (detail::lifecycle_state(slot(j).lifecycle.load(std::memory_order_acquire)) !=
-            detail::kSlotFree) {
-          settled = count_refs(slot(j).queue, id, refs);
-        }
+      uint64_t state = header(id).state.load(std::memory_order_acquire);
+      if (!(state & bit)) return detail::queue_refs(state) != 0;
+      const uint64_t next = state - bit + detail::kQueueUnit;
+      if (header(id).state.compare_exchange_strong(state, next, std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+        return true;
       }
-      for (uint32_t g = 1; settled && g <= kMaxGroups; ++g) {
-        settled = count_refs(group(g).queue, id, refs);
-      }
-      if (settled) {
-        refs += pending_count(id);
-        const uint64_t computed = (observed & detail::kHolderMask) |
-                                  (static_cast<uint64_t>(refs) << detail::kMaxHolderBits);
-        if (computed == observed) return true;
-        uint64_t expected = observed;
-        if (header(id).state.compare_exchange_strong(expected, computed,
-                                                     std::memory_order_acq_rel)) {
-          return true;
-        }
-      }
-      if (detail::monotonic_ns() > deadline) return false;
-      std::this_thread::yield();
     }
   }
 
-  // Moves slot `i's loan `loan` on `id` into a fresh pending row and drops the
-  // slot's holder bit only after that row's queue-unit is installed. Protocol
-  // 1 order: Claimed -> write cell -> Published -> account_block ->
-  // clear_holder -> Armed -> forget_loan. A crash at any step is resumed by
-  // resume_parks() when slot i is reclaimed again.
-  bool park_loan(uint32_t g, uint32_t id, uint32_t cell, uint32_t i, uint32_t loan,
-                 uint64_t wait_ns) {
+  // Moves slot `i's loan `loan` on `id` into a fresh pending row and turns the
+  // slot's holder bit into that row's queue-unit. Protocol 2 order: Claimed ->
+  // write cell -> Published -> convert holder bit -> Armed -> forget_loan. A
+  // crash at any step is resumed by resume_parks() when slot i is reclaimed
+  // again.
+  bool park_loan(uint32_t g, uint32_t id, uint32_t cell, uint32_t i, uint32_t loan) {
     if (i < kMaxPublishers || loan >= kLoanEntries) return false;
     const uint32_t rows = kMaxSubscribers * kLoanEntries;
     detail::PendingRedelivery entry;
@@ -2252,14 +2207,16 @@ class Topic {
       return false;
     }
     SHM_PUBSUB_FAULT_POINT("pending.after_publish");
-    if (!account_block(id, wait_ns)) return false;
-    clear_holder(id, i);
+    if (!convert_hold_to_unit(id, i)) return false;
     SHM_PUBSUB_FAULT_POINT("pending.after_account");
     expected = published;
     if (!entry.state.compare_exchange_strong(
             expected,
             detail::make_pending_state(detail::pending_gen(published), detail::kPendingArmed, 0, g),
             std::memory_order_release, std::memory_order_relaxed)) {
+      // Abnormal exit: the row stays Published with owner bit i cleared and
+      // the queue-unit already installed. The next resume_parks() promotes it
+      // to Armed instead of rolling it back to Empty.
       return false;
     }
     SHM_PUBSUB_FAULT_POINT("pending.after_arm");
@@ -2267,17 +2224,13 @@ class Topic {
     return true;
   }
 
-  // Resolves the rows slot i owned when it died (protocol 1): Claimed rows go
-  // back to Empty (the holder bit and loan remain for requeue_held()), and a
-  // Published row continues forward. Published rows cannot go back to Empty,
-  // because account_block() may already have installed the unit. Returns false
-  // when a Published row could not finish account_block(); the caller still
-  // runs resolve_queues() and then ends this reclamation so requeue_held()
-  // cannot clear the holder bit before the row owns its unit. `damaged` is
-  // set when a row names an invalid group or block, or a CAS is refused.
-  bool resume_parks(uint32_t i, bool* damaged, uint64_t wait_ns) {
-    const uint64_t deadline = detail::monotonic_ns() + wait_ns;
-    bool complete = true;
+  // Resolves the rows slot i owned when it died (protocol 2). Claimed rows and
+  // Published rows whose holder bit is still set go back to Empty, leaving the
+  // holder bit and loan for requeue_held(); a Published row whose holder bit is
+  // gone already owns its unit and is Armed. Returns true when damage was
+  // found; the caller then requests a repair.
+  bool resume_parks(uint32_t i) {
+    bool bad = false;
     const auto* states = region_->pending.state;
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
       const uint64_t state = states[k].load(std::memory_order_acquire);
@@ -2289,7 +2242,7 @@ class Topic {
         if (!row.state.compare_exchange_strong(expected, pending_empty(state),
                                                std::memory_order_acq_rel,
                                                std::memory_order_relaxed)) {
-          if (damaged) *damaged = true;
+          bad = true;
         }
         continue;
       }
@@ -2299,27 +2252,32 @@ class Topic {
       const uint32_t id = detail::cell_block(cell);
       if (id >= kBlockIds || g < 1 || g > kMaxGroups) {
         uint64_t expected = state;
-        row.state.compare_exchange_strong(expected, pending_empty(state), std::memory_order_acq_rel,
-                                          std::memory_order_relaxed);
-        if (damaged) *damaged = true;
+        if (!row.state.compare_exchange_strong(expected, pending_empty(state),
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+          bad = true;
+        }
+        bad = true;
         continue;
       }
       const uint64_t word = header(id).state.load(std::memory_order_acquire);
       if (word & (1ULL << i)) {
-        const uint64_t now = detail::monotonic_ns();
-        const uint64_t remaining = now < deadline ? deadline - now : 0;
-        if (!account_block(id, remaining)) {
-          complete = false;
-          continue;
-        }
-        clear_holder(id, i);
-      } else if (detail::queue_refs(word) == 0) {
-        // Published claims one queue-unit; without it the row owns nothing
-        // and arming it would later release a unit it never had.
         uint64_t expected = state;
-        row.state.compare_exchange_strong(expected, pending_empty(state), std::memory_order_acq_rel,
-                                          std::memory_order_relaxed);
-        if (damaged) *damaged = true;
+        if (!row.state.compare_exchange_strong(expected, pending_empty(state),
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+          bad = true;
+        }
+        continue;
+      }
+      if (detail::queue_refs(word) == 0) {
+        uint64_t expected = state;
+        if (!row.state.compare_exchange_strong(expected, pending_empty(state),
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+          bad = true;
+        }
+        bad = true;
         continue;
       }
       uint64_t expected = state;
@@ -2327,171 +2285,169 @@ class Topic {
               expected,
               detail::make_pending_state(detail::pending_gen(state), detail::kPendingArmed, 0, g),
               std::memory_order_release, std::memory_order_relaxed)) {
-        if (damaged) *damaged = true;
+        bad = true;
       }
     }
-    return complete;
+    return bad;
   }
 
-  bool block_queued(uint32_t g, uint32_t id) {
-    auto& q = group(g).queue;
-    const uint64_t d = q.dequeue_pos.load(std::memory_order_acquire);
-    const uint64_t e = q.enqueue_pos.load(std::memory_order_acquire);
-    if (e < d || e - d > kQueueCapacity) return false;
-    for (uint64_t pos = d; pos < e; ++pos) {
-      const auto& c = q.cell(pos);
-      if (c.sequence.load(std::memory_order_acquire) == pos + 1 &&
-          detail::cell_block(c.value.load(std::memory_order_relaxed)) == id) {
-        return true;
-      }
+  enum FlushResult { kFlushSkip, kFlushLost, kFlushQueued, kFlushLostTombstone, kFlushFull };
+
+  // Finishes a Committed row whose ticket names a cell that is no longer a
+  // hole. `s` is the state the caller read. The row's unit already belongs to
+  // the queue cell, so finishing does not touch the block word.
+  FlushResult help_finish(uint32_t k, uint32_t g, uint64_t s) {
+    (void)g;
+    if (detail::pending_phase(s) != detail::kPendingCommitted) return kFlushSkip;
+    const uint32_t row_group = detail::pending_group(s);
+    if (row_group < 1 || row_group > kMaxGroups) return kFlushSkip;
+    auto row = region_->pending[k];
+    const uint64_t ticket = row.ticket.load(std::memory_order_acquire);
+    if (detail::pending_ticket_group(ticket) != row_group) return kFlushSkip;
+    const uint64_t pos = detail::pending_ticket_pos(ticket);
+    const uint64_t seq =
+        region_->groups[row_group].queue.cell(pos).sequence.load(std::memory_order_acquire);
+    if ((seq & detail::kCellMarkSeqMask) == pos) return kFlushSkip;
+    uint64_t expected = s;
+    if (row.state.compare_exchange_strong(expected, pending_empty(s), std::memory_order_acq_rel,
+                                          std::memory_order_relaxed)) {
+      region_->groups[row_group].redelivered.fetch_add(1, std::memory_order_relaxed);
     }
-    return false;
+    return kFlushQueued;
   }
 
-  // A snapshot, not ownership: the row may be taken over, finished or reused
-  // right after the load. The full 64-bit state carries the generation, so a
-  // takeover cannot match a later record with the same cell value.
-  static bool pending_matches(const detail::PendingRedelivery& entry, uint64_t state) {
-    return entry.state.load(std::memory_order_acquire) == state;
-  }
-
-  // Only the caller that cleared the row releases its pending queue reference
-  // and counts the delivery.
-  void finish_pending(const detail::PendingRedelivery& entry, uint32_t g, uint64_t state,
-                      uint32_t id) {
-    uint64_t expected = state;
-    if (!entry.state.compare_exchange_strong(
-            expected, pending_empty(state), std::memory_order_acq_rel, std::memory_order_relaxed)) {
-      return;
-    }
-    SHM_PUBSUB_FAULT_POINT("pending.after_cell_clear");
-    if (id < kBlockIds) release_bits(id, detail::kQueueUnit);
-    group(g).redelivered.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  // The pending row's queue-unit stays until the ring cell has its own. A
-  // temporary queue-unit added before try_enqueue becomes the ring cell's
-  // reference on success and is rolled back when the queue is full; `false`
-  // means that happened and the row is armed again.
-  bool enqueue_pending(const detail::PendingRedelivery& entry, uint32_t g, uint32_t cell,
-                       uint64_t flushing) {
-    const uint32_t id = detail::cell_block(cell);
-    if (id >= kBlockIds) {
-      if (clear_pending(entry, flushing)) request_repair();
-      return true;
-    }
-    if (block_queued(g, id)) {
-      finish_pending(entry, g, flushing, id);
-      return true;
+  // Moves one parked row's unit onto a queue cell. The row's unit is either
+  // the holder bit converted while Published or the queue-unit installed for
+  // it, so the flush never touches the block word. A Flushing row can be taken
+  // over by any executor; a stale executor's ticket or commit CAS then fails.
+  FlushResult flush_row(uint32_t k, uint32_t g, FlushJournal* journal, uint32_t executor) {
+    auto row = region_->pending[k];
+    const uint64_t s = row.state.load(std::memory_order_acquire);
+    if (detail::pending_group(s) != g) return kFlushSkip;
+    const uint32_t phase = detail::pending_phase(s);
+    if (phase == detail::kPendingCommitted) return help_finish(k, g, s);
+    if (phase != detail::kPendingArmed && phase != detail::kPendingFlushing) return kFlushSkip;
+    // The journal or kFlushByte must be visible before the acquire CAS.
+    if (journal) journal->open();
+    const uint64_t mine = detail::make_pending_state(detail::pending_gen(s) + 1,
+                                                     detail::kPendingFlushing, executor, g);
+    uint64_t expected = s;
+    if (!row.state.compare_exchange_strong(expected, mine, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      return kFlushSkip;
     }
     SHM_PUBSUB_FAULT_POINT("pending.before_temp_ref");
-    header(id).state.fetch_add(detail::kQueueUnit, std::memory_order_acq_rel);
+    const uint32_t cell = row.cell.load(std::memory_order_acquire);
+    const uint64_t ticket = row.ticket.load(std::memory_order_acquire);
     SHM_PUBSUB_FAULT_POINT("pending.before_enqueue");
-    // Another flusher took the row. Its account_block() may already have
-    // folded the temporary reference away, and nothing in the region records
-    // whether it did: the block may since have been queued, taken, released or
-    // armed again. Dropping the reference could take one that belongs to a
-    // queue cell, a pending row or a later use of the block, so it is left.
-    // If it was not folded, the block stays allocated until recover().
-    if (!pending_matches(entry, flushing)) return true;
-    // A takeover from here to try_enqueue() is not detected.
-    SHM_PUBSUB_FAULT_POINT("pending.after_match");
-    if (!group(g).queue.try_enqueue(cell)) {
-      release_bits(id, detail::kQueueUnit);
-      uint64_t expected = flushing;
-      entry.state.compare_exchange_strong(
-          expected,
-          detail::make_pending_state(detail::pending_gen(flushing), detail::kPendingArmed, 0, g),
-          std::memory_order_acq_rel, std::memory_order_relaxed);
-      return false;
-    }
-    SHM_PUBSUB_FAULT_POINT("pending.after_enqueue");
-    finish_pending(entry, g, flushing, id);
-    return true;
-  }
-
-  // Takes over a row that is already Flushing (a stopped or dead flusher) and
-  // retries its enqueue. Returns false when the queue stayed full.
-  bool resume_flush(const detail::PendingRedelivery& entry, uint32_t g, uint64_t flushing,
-                    uint64_t wait_ns) {
-    const uint32_t cell = entry.cell.load(std::memory_order_acquire);
-    if (cell == detail::kNoEntry) {
-      clear_pending(entry, flushing);
-      return true;
-    }
+    if (row.state.load(std::memory_order_acquire) != mine) return kFlushLost;
     const uint32_t id = detail::cell_block(cell);
     if (id >= kBlockIds) {
-      if (clear_pending(entry, flushing)) request_repair();
+      // Corrupt cell: clear the row without touching any block.
+      uint64_t exp = mine;
+      if (row.state.compare_exchange_strong(exp, pending_empty(mine), std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+        request_repair();
+      }
+      return kFlushSkip;
+    }
+    SHM_PUBSUB_FAULT_POINT("pending.after_match");
+    auto decide = [&](uint64_t pos) {
+      uint64_t t = ticket;
+      for (;;) {
+        const uint64_t want = detail::make_pending_ticket(g, pos);
+        if (row.ticket.compare_exchange_strong(t, want, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+          break;
+        }
+        t = row.ticket.load(std::memory_order_acquire);
+        if (row.state.load(std::memory_order_acquire) != mine) return false;
+      }
+      SHM_PUBSUB_FAULT_POINT("pending.after_ticket");
+      uint64_t exp = mine;
+      if (!row.state.compare_exchange_strong(
+              exp,
+              detail::make_pending_state(detail::pending_gen(mine), detail::kPendingCommitted,
+                                         executor, g),
+              std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return false;
+      }
+      SHM_PUBSUB_FAULT_POINT("pending.after_commit");
       return true;
+    };
+    const detail::EnqueueDecision r = region_->groups[g].queue.try_enqueue_decide(cell, decide);
+    if (r == detail::kEnqueueFull) {
+      SHM_PUBSUB_FAULT_POINT("pending.before_full_rollback");
+      uint64_t exp = mine;
+      if (row.state.compare_exchange_strong(
+              exp,
+              detail::make_pending_state(detail::pending_gen(mine), detail::kPendingArmed, 0, g),
+              std::memory_order_release, std::memory_order_acquire)) {
+        return kFlushFull;
+      }
+      const uint64_t s2 = row.state.load(std::memory_order_acquire);
+      if (detail::pending_phase(s2) == detail::kPendingCommitted &&
+          detail::pending_group(s2) == g) {
+        if (help_finish(k, g, s2) == kFlushQueued) return kFlushQueued;
+      }
+      return kFlushLost;
     }
-    if (block_queued(g, id)) {
-      finish_pending(entry, g, flushing, id);
-      return true;
+    if (r == detail::kEnqueueWithdrawn) return kFlushLostTombstone;
+    SHM_PUBSUB_FAULT_POINT("pending.after_enqueue");
+    uint64_t exp = detail::make_pending_state(detail::pending_gen(mine), detail::kPendingCommitted,
+                                              executor, g);
+    if (row.state.compare_exchange_strong(exp, pending_empty(mine), std::memory_order_acq_rel,
+                                          std::memory_order_relaxed)) {
+      SHM_PUBSUB_FAULT_POINT("pending.after_cell_clear");
+      region_->groups[g].redelivered.fetch_add(1, std::memory_order_relaxed);
     }
-    // Not on the ring. A ring-unit added before a failed enqueue is folded
-    // back into the pending row's single unit, then the flush retries.
-    if (!account_block(id, wait_ns)) {
-      uint64_t expected = flushing;
-      entry.state.compare_exchange_strong(
-          expected,
-          detail::make_pending_state(detail::pending_gen(flushing), detail::kPendingArmed, 0, g),
-          std::memory_order_acq_rel, std::memory_order_relaxed);
-      return false;
-    }
-    return enqueue_pending(entry, g, cell, flushing);
+    return kFlushQueued;
   }
 
   // The caller must be visible to recovery while it flushes: through `journal`
   // for an endpoint, through kFlushByte and a repair request otherwise.
   // `executor` is the endpoint slot, or kPendingNoSlot for a maintenance call.
   void flush_pending(uint32_t g, FlushJournal* journal, uint64_t wait_ns, uint32_t executor) {
+    (void)wait_ns;
     if (g < 1 || g > kMaxGroups) return;
     bool woke = false;
+    bool stop = false;
     const std::atomic<uint64_t>* it = region_->pending.state;
     const std::atomic<uint64_t>* end = it + kMaxSubscribers * kLoanEntries;
-    for (; it != end; ++it) {
-      uint64_t state = it->load(std::memory_order_acquire);
+    for (; it != end && !stop; ++it) {
+      const uint64_t state = it->load(std::memory_order_acquire);
       if (detail::pending_group(state) != g) continue;
-      const uint32_t phase = detail::pending_phase(state);
-      auto entry = region_->pending[static_cast<uint32_t>(it - region_->pending.state)];
-      if (phase == detail::kPendingFlushing) {
-        if (journal) journal->open();
-        const uint64_t flushing = detail::make_pending_state(detail::pending_gen(state) + 1,
-                                                             detail::kPendingFlushing, executor, g);
-        if (!entry.state.compare_exchange_strong(state, flushing, std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
-          continue;
-        }
-        if (!resume_flush(entry, g, flushing, wait_ns)) return;
-        woke = true;
-        continue;
+      const uint32_t k = static_cast<uint32_t>(it - region_->pending.state);
+      switch (flush_row(k, g, journal, executor)) {
+        case kFlushQueued:
+        case kFlushLostTombstone:
+          woke = true;
+          break;
+        case kFlushFull:
+          stop = true;
+          break;
+        default:
+          break;
       }
-      if (phase != detail::kPendingArmed) continue;
-      const uint32_t cell = entry.cell.load(std::memory_order_acquire);
-      if (cell == detail::kNoEntry) continue;
-      if (journal) journal->open();
-      const uint64_t flushing = detail::make_pending_state(detail::pending_gen(state) + 1,
-                                                           detail::kPendingFlushing, executor, g);
-      if (!entry.state.compare_exchange_strong(state, flushing, std::memory_order_acq_rel,
-                                               std::memory_order_acquire)) {
-        continue;
-      }
-      if (!enqueue_pending(entry, g, cell, flushing)) return;
-      woke = true;
     }
     if (woke) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      Publisher::wake(group(g).queue.wake, INT_MAX);
+      Publisher::wake(region_->groups[g].queue.wake, INT_MAX);
     }
   }
 
   // For the maintenance calls. The caller holds mutex_ and kFlushByte.
+  // Non-durable groups discard their rows instead of flushing them.
   void flush_all_pending(uint64_t wait_ns) {
     flushing_.store(true, std::memory_order_relaxed);
     // As in begin_activity(): whoever sees a store of the flush sees the flag.
     std::atomic_thread_fence(std::memory_order_release);
     for (uint32_t g = 1; g <= kMaxGroups; ++g) {
-      flush_pending(g, nullptr, wait_ns, detail::kPendingNoSlot);
+      if (detail::policy_durable(region_->groups[g].policy.load(std::memory_order_relaxed))) {
+        flush_pending(g, nullptr, wait_ns, detail::kPendingNoSlot);
+      } else {
+        discard_pending(g);
+      }
     }
     flushing_.store(false, std::memory_order_release);
   }
@@ -2505,32 +2461,41 @@ class Topic {
 
   bool has_flushable() const {
     const auto* states = region_->pending.state;
-    const auto* cells = region_->pending.cell;
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
       const uint64_t state = states[k].load(std::memory_order_acquire);
       const uint32_t phase = detail::pending_phase(state);
-      if (phase == detail::kPendingFlushing) return true;
-      if (phase == detail::kPendingArmed &&
-          cells[k].load(std::memory_order_acquire) != detail::kNoEntry) {
-        return true;
-      }
+      if (phase == detail::kPendingArmed || phase == detail::kPendingFlushing) return true;
+      if (phase != detail::kPendingCommitted) continue;
+      const uint32_t g = detail::pending_group(state);
+      if (g < 1 || g > kMaxGroups) continue;
+      const uint64_t ticket = region_->pending.ticket[k].load(std::memory_order_acquire);
+      if (detail::pending_ticket_group(ticket) != g) continue;
+      const uint64_t pos = detail::pending_ticket_pos(ticket);
+      const uint64_t seq =
+          region_->groups[g].queue.cell(pos).sequence.load(std::memory_order_acquire);
+      if ((seq & detail::kCellMarkSeqMask) != pos) return true;
     }
     return false;
   }
 
   // Drops armed or flushing parked holds for a non-durable group whose
-  // incarnation has ended. A published row still belongs to a slot holder;
-  // that slot's reclamation resumes or discards it.
+  // incarnation has ended, and finishes Committed rows whose cell is already
+  // committed. A Committed row whose cell is still a hole is left for repair; a
+  // published row still belongs to a slot holder, whose reclamation resumes or
+  // discards it.
   void discard_pending(uint32_t g) {
-    const auto* states = region_->pending.state;
+    bool woke = false;
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
-      uint64_t state = states[k].load(std::memory_order_acquire);
+      uint64_t state = region_->pending.state[k].load(std::memory_order_acquire);
       if (detail::pending_group(state) != g) continue;
       const uint32_t phase = detail::pending_phase(state);
+      if (phase == detail::kPendingCommitted) {
+        if (help_finish(k, g, state) == kFlushQueued) woke = true;
+        continue;
+      }
       if (phase != detail::kPendingArmed && phase != detail::kPendingFlushing) continue;
       auto entry = region_->pending[k];
       const uint32_t cell = entry.cell.load(std::memory_order_acquire);
-      if (cell == detail::kNoEntry) continue;
       const uint32_t id = detail::cell_block(cell);
       SHM_PUBSUB_FAULT_POINT("pending.before_discard");
       if (!entry.state.compare_exchange_strong(
@@ -2539,10 +2504,14 @@ class Topic {
       }
       if (id < kBlockIds) {
         release_bits(id, detail::kQueueUnit);
+        region_->groups[g].discarded.fetch_add(1, std::memory_order_relaxed);
       } else {
         request_repair();
       }
-      group(g).discarded.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (woke) {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      Publisher::wake(region_->groups[g].queue.wake, INT_MAX);
     }
   }
 
@@ -2696,13 +2665,12 @@ class Topic {
       const bool member = g >= 1 && g <= kMaxGroups;
       bool damaged = false;
       if (!graceful) {
-        // Protocol 1: rows this slot owned are resumed before resolve_queues()
-        // can set the holder bit again for a claimed copy. An unfinished
-        // account_block() does not abort this call, but it ends after
-        // resolve_queues() and before requeue_held(), so redeliver() cannot
-        // clear the holder bit the pending row still needs.
-        const bool parks_done = resume_parks(i, &damaged, wait_ns);
-        if (damaged) {
+        // Protocol 2: rows this slot owned are resolved before resolve_queues()
+        // can set the holder bit again for a claimed copy. A Published row
+        // whose bit was already converted becomes Armed; one whose bit is
+        // still set goes back to Empty and leaves the hold for requeue_held().
+        if (resume_parks(i)) {
+          damaged = true;
           corrupted_here = true;
           may_leak = true;
         }
@@ -2720,7 +2688,6 @@ class Topic {
             may_leak = true;
           }
         }
-        if (!parks_done) return false;
       }
       if (!graceful && last_op == detail::kOpRequeue &&
           recount_in_flight(i, last, resumed, wait_ns, report) && !damaged) {
@@ -2758,8 +2725,9 @@ class Topic {
   // carry a queue reference that never reached a queue.
   bool recount_in_flight(uint32_t i, uint64_t last, bool resumed, uint64_t wait_ns,
                          RecoveryReport* report) {
-    // A live flusher's temporary reference is in no row or cell, so recounting
-    // now would drop it. Leave may_leak set so a full repair follows.
+    // A live flusher can move a row's unit onto a queue cell between the row
+    // snapshot and the queue scan, so recounting now could miss it. Leave
+    // may_leak set so a full repair follows.
     if (flush_in_progress() || slotless_flush()) return false;
     const uint32_t op = detail::activity_op(last);
     const uint32_t id = detail::activity_block(last);
@@ -2802,15 +2770,15 @@ class Topic {
         // replacement needs. A non-durable group with a live member keeps the
         // hold on the slot until that member makes room.
         if (detail::policy_durable(group(g).policy.load(std::memory_order_relaxed))) {
-          if (park_loan(g, id, detail::make_cell(id, detail::cell_attempt(entry) + 1), i, k,
-                        wait_ns)) {
+          if (park_loan(g, id, detail::make_cell(id, detail::cell_attempt(entry) + 1), i, k)) {
             requeued = true;
             break;
           }
           // A row this call published stays Published with the holder bit
-          // set; resume_parks() continues it on the next reclamation. Do not
-          // call park_loan() again here: it would allocate a second row for
-          // the same hold.
+          // set; the next resume_parks() reverts it to Empty, and the holder
+          // bit and loan remain for requeue_held() to redeliver or park
+          // again. Do not call park_loan() again here: it would allocate a
+          // second row for the same hold.
           begin_activity(i, counter, detail::kOpReclaim, detail::kNoBlock);
           return false;
         }
@@ -3012,9 +2980,28 @@ class Topic {
               if (detail::pending_group(state) != g) break;
               if (region_->pending.state[r].load(std::memory_order_acquire) != state) continue;
               const uint32_t row_cell = region_->pending.cell[r].load(std::memory_order_acquire);
-              if (detail::cell_block(row_cell) >= kBlockIds) {
+              const uint32_t id = detail::cell_block(row_cell);
+              if (id >= kBlockIds) {
                 damaged = true;
                 break;
+              }
+              // The row still owns its unit while P is a hole. Rearm it for
+              // a durable group, or retire it for a non-durable one, before
+              // the tombstone is written.
+              const bool durable =
+                  detail::policy_durable(group(g).policy.load(std::memory_order_relaxed));
+              auto row = region_->pending[r];
+              uint64_t expected = state;
+              const uint64_t next = durable
+                                        ? detail::make_pending_state(detail::pending_gen(state),
+                                                                     detail::kPendingArmed, 0, g)
+                                        : pending_empty(state);
+              if (row.state.compare_exchange_strong(expected, next, std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed)) {
+                if (!durable) {
+                  release_bits(id, detail::kQueueUnit);
+                  group(g).discarded.fetch_add(1, std::memory_order_relaxed);
+                }
               }
               break;
             }
@@ -3025,6 +3012,7 @@ class Topic {
           leak = true;
           return true;
         }
+        SHM_PUBSUB_FAULT_POINT("repair.after_rearm");
         SHM_PUBSUB_FAULT_POINT("repair.before_tombstone");
         c.value.store(detail::kTombstone, std::memory_order_relaxed);
         uint64_t expected = pos;
@@ -3033,6 +3021,7 @@ class Topic {
           // dropped by the recount in that publisher's own reclamation.
           if (report) ++report->holes_filled;
         }
+        SHM_PUBSUB_FAULT_POINT("repair.after_tombstone");
         continue;
       }
       uint64_t expected = pos + 1;
@@ -3190,6 +3179,66 @@ class Topic {
     return true;
   }
 
+  // One pending row as seen by recount_block(): the words that decide how
+  // many units it owns, and for a Committed row the sequence of the cell its
+  // ticket names. Any change between the two row snapshots means the count
+  // raced a transition.
+  struct RecountRow {
+    uint32_t index;
+    uint64_t state;
+    uint64_t ticket;
+    uint64_t seq;
+    bool operator==(const RecountRow& o) const {
+      return index == o.index && state == o.state && ticket == o.ticket && seq == o.seq;
+    }
+  };
+
+  void recount_rows(uint32_t id, std::vector<RecountRow>& rows) {
+    rows.clear();
+    const auto* states = region_->pending.state;
+    const auto* tickets = region_->pending.ticket;
+    const auto* cells = region_->pending.cell;
+    for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
+      const uint64_t state = states[k].load(std::memory_order_acquire);
+      const uint32_t phase = detail::pending_phase(state);
+      if (phase == detail::kPendingEmpty) continue;
+      const uint32_t cell = cells[k].load(std::memory_order_acquire);
+      if (cell == detail::kNoEntry || detail::cell_block(cell) != id) continue;
+      const uint64_t ticket = tickets[k].load(std::memory_order_acquire);
+      uint64_t seq = 0;
+      if (phase == detail::kPendingCommitted) {
+        const uint32_t g = detail::pending_group(state);
+        if (g >= 1 && g <= kMaxGroups && detail::pending_ticket_group(ticket) == g) {
+          const uint64_t pos = detail::pending_ticket_pos(ticket);
+          const uint64_t e = group(g).queue.enqueue_pos.load(std::memory_order_acquire);
+          if (pos < e) seq = group(g).queue.cell(pos).sequence.load(std::memory_order_acquire);
+        }
+      }
+      RecountRow row = {k, state, ticket, seq};
+      rows.push_back(row);
+    }
+  }
+
+  // Units a row owns in a settled recount. A Committed row's unit is the
+  // queue cell's once the cell holds the committed sequence P+1 in both
+  // snapshots, since the queue scan counted it; every other Committed case is
+  // counted conservatively as one.
+  static uint32_t recount_units(const RecountRow& a, const RecountRow& b, uint64_t observed) {
+    const uint32_t phase = detail::pending_phase(a.state);
+    if (phase == detail::kPendingClaimed) return 0;
+    if (phase == detail::kPendingPublished) {
+      const uint32_t owner = detail::pending_owner(a.state);
+      return (owner < kSlots && (observed & (1ULL << owner))) ? 0u : 1u;
+    }
+    if (phase == detail::kPendingArmed || phase == detail::kPendingFlushing) return 1;
+    if (phase != detail::kPendingCommitted) return 0;
+    const uint32_t g = detail::pending_group(a.state);
+    if (g < 1 || g > kMaxGroups || detail::pending_ticket_group(a.ticket) != g) return 1;
+    const uint64_t committed = detail::pending_ticket_pos(a.ticket) + 1;
+    if (a.seq == committed && b.seq == committed) return 0;
+    return 1;
+  }
+
   // Re-derives the queue references of a block whose publisher died while
   // delivering it, which drops a reference the publisher added but never
   // placed in a queue. A concurrent conversion changes the state word and
@@ -3205,9 +3254,12 @@ class Topic {
       if (observed == 0) return false;
       bool settled = (observed & detail::kHolderMask & live) == 0;
       uint32_t refs = 0;
-      // Count parked rows before queue cells: a flush clears a row only after
-      // inserting its cell, so a later queue scan cannot miss the reference.
-      if (settled) refs = pending_count(id);
+      // Row snapshots bracket the queue scan. A row's unit moves to its cell
+      // only when the row is Committed and the cell holds P+1, so the queue
+      // scan counts it; anything else is counted as one and waits.
+      std::vector<RecountRow> before;
+      std::vector<RecountRow> after;
+      if (settled) recount_rows(id, before);
       for (uint32_t j = kMaxPublishers; settled && j < kSlots; ++j) {
         if (detail::lifecycle_state(slot(j).lifecycle.load(std::memory_order_acquire)) !=
             detail::kSlotFree) {
@@ -3217,12 +3269,21 @@ class Topic {
       for (uint32_t g = 1; settled && g <= kMaxGroups; ++g) {
         settled = count_refs(group(g).queue, id, refs);
       }
+      if (settled) {
+        recount_rows(id, after);
+        if (!(before == after)) {
+          settled = false;
+        } else {
+          for (size_t r = 0; r < before.size(); ++r) {
+            refs += recount_units(before[r], after[r], observed);
+          }
+        }
+      }
       // The gate in recount_in_flight() is only a check: a take() or a
-      // maintenance call can start flushing after it. If its temporary unit
-      // was added before `observed`, the acquire load above synchronizes with
-      // the flusher's release fetch_add, which is after its activity store or
-      // kFlushByte lock, so this recheck sees the active flush. If it starts
-      // after this recheck, its fetch_add changes the word and fails the CAS.
+      // maintenance call can start flushing after it. A flusher opens its
+      // journal or takes kFlushByte before the acquire CAS that moves a row
+      // to Flushing, so a recheck that sees the flag covers every flusher
+      // that could have moved a unit after the row snapshots.
       if (settled && (flush_in_progress() || slotless_flush())) settled = false;
       if (settled) {
         const uint64_t computed = (observed & detail::kHolderMask) |
@@ -3373,19 +3434,31 @@ class Topic {
     for (uint32_t g = 1; g <= kMaxGroups; ++g) {
       queues_ok &= scan_queue(group(g).queue, refs, fixes, rep);
     }
-    // One reference per row. Protocol 1: Claimed owns nothing, Published owns
-    // one unit while its holder bit is still set, Armed/Flushing own one.
-    // Committed rows (protocol 2) are judged for damage before any decision
-    // about whether their cell was already committed.
+    // One reference per row. Protocol 2: Claimed owns nothing; Published owns
+    // one unit while its holder bit is still set; Armed/Flushing own one;
+    // Committed owns its unit while its ticket names a hole and the queue cell
+    // owns it once committed. Committed rows are judged for damage before any
+    // decision about whether their cell was already committed (F2, F3).
     struct RowFix {
       uint32_t index;
       uint64_t state;
       uint32_t group;
       uint32_t id;
+      uint64_t pos;
       uint32_t kind;  // 0 rearm, 1 retire, 2 finish
     };
     std::vector<RowFix> row_fixes;
     bool row_damaged = false;
+    auto drop_hole = [&](uint32_t g, uint64_t pos) {
+      if (g < 1 || g > kMaxGroups) return;
+      Queue* q = &group(g).queue;
+      for (size_t k = 0; k < fixes.size(); ++k) {
+        if (fixes[k].hole && fixes[k].queue == q && fixes[k].pos == pos) {
+          fixes.erase(fixes.begin() + static_cast<std::ptrdiff_t>(k));
+          return;
+        }
+      }
+    };
     for (uint32_t p = 0; p < kMaxSubscribers * kLoanEntries; ++p) {
       const uint64_t state = region_->pending.state[p].load(std::memory_order_acquire);
       const uint32_t phase = detail::pending_phase(state);
@@ -3396,9 +3469,26 @@ class Topic {
         row_damaged = true;
         continue;
       }
-      if (phase == detail::kPendingClaimed) continue;
-      if (phase == detail::kPendingPublished || phase == detail::kPendingArmed ||
-          phase == detail::kPendingFlushing) {
+      if (phase == detail::kPendingClaimed) {
+        // Row 7: by I3 a Claimed row should not survive a static snapshot.
+        ++rep.inconsistencies;
+        continue;
+      }
+      if (phase == detail::kPendingPublished) {
+        // Row 7: ownership follows the holder bit; do not modify the row.
+        const uint32_t cell = region_->pending.cell[p].load(std::memory_order_acquire);
+        const uint32_t id = detail::cell_block(cell);
+        if (cell == detail::kNoEntry || id >= kBlockIds) {
+          ++rep.inconsistencies;
+          row_damaged = true;
+          continue;
+        }
+        const uint32_t owner = detail::pending_owner(state);
+        if (!(owner < kSlots && (states[id] & (1ULL << owner)))) ++refs[id];
+        ++rep.inconsistencies;
+        continue;
+      }
+      if (phase == detail::kPendingArmed || phase == detail::kPendingFlushing) {
         const uint32_t cell = region_->pending.cell[p].load(std::memory_order_acquire);
         const uint32_t id = detail::cell_block(cell);
         if (cell == detail::kNoEntry || id >= kBlockIds) {
@@ -3414,11 +3504,16 @@ class Topic {
         row_damaged = true;
         continue;
       }
-      // Row 1: ticket group must match the state group.
       const uint64_t ticket = region_->pending.ticket[p].load(std::memory_order_acquire);
+      const uint64_t pos = detail::pending_ticket_pos(ticket);
+      // Row 1: ticket group must match the state group.
       if (detail::pending_ticket_group(ticket) != g) {
+        const uint32_t cell = region_->pending.cell[p].load(std::memory_order_acquire);
+        const uint32_t id = detail::cell_block(cell);
+        if (cell != detail::kNoEntry && id < kBlockIds) ++refs[id];
         ++rep.inconsistencies;
         row_damaged = true;
+        drop_hole(g, pos);
         continue;
       }
       // Row 2: an invalid block id cannot be counted and is damage.
@@ -3427,12 +3522,23 @@ class Topic {
       if (cell == detail::kNoEntry || id >= kBlockIds) {
         ++rep.inconsistencies;
         row_damaged = true;
+        drop_hole(g, pos);
         continue;
       }
-      const uint64_t pos = detail::pending_ticket_pos(ticket);
+      // N-4: a Committed row's position was reserved before the commit, so
+      // it lies below enqueue_pos. An out-of-range position is damage; keep
+      // the row and its possible unit, and do not tombstone a hole there.
+      const uint64_t enqueue = group(g).queue.enqueue_pos.load(std::memory_order_acquire);
+      if (pos >= enqueue) {
+        ++refs[id];
+        ++rep.inconsistencies;
+        row_damaged = true;
+        drop_hole(g, pos);
+        continue;
+      }
       const uint64_t seq = group(g).queue.cell(pos).sequence.load(std::memory_order_acquire);
       const bool hole = (seq & detail::kCellMarkSeqMask) == pos;
-      RowFix fix = {p, state, g, id, 2u};
+      RowFix fix = {p, state, g, id, pos, 2u};
       if (hole) {
         ++refs[id];
         fix.kind =
@@ -3468,6 +3574,7 @@ class Topic {
           rearmed = true;
         } else {
           complete = false;
+          drop_hole(g, row_fixes[k].pos);
         }
       } else if (row_fixes[k].kind == 1) {
         if (row.state.compare_exchange_strong(expected, pending_empty(state),
@@ -3477,6 +3584,7 @@ class Topic {
           group(g).discarded.fetch_add(1, std::memory_order_relaxed);
         } else {
           complete = false;
+          drop_hole(g, row_fixes[k].pos);
         }
       } else {
         if (row.state.compare_exchange_strong(expected, pending_empty(state),
