@@ -66,8 +66,8 @@ int main() {
   }
   uint64_t kept_pos = UINT64_MAX;
   bool hidden_while_deciding = false;
-  const auto kept = queue.try_enqueue_decide(123, [&](uint64_t pos) {
-    kept_pos = pos;
+  const auto kept = queue.try_enqueue_decide(123, [&](uint64_t p) {
+    kept_pos = p;
     uint32_t peek = 0;
     hidden_while_deciding = !queue.try_dequeue(peek);
     return true;
@@ -76,8 +76,8 @@ int main() {
   assert(hidden_while_deciding);
   assert(queue.try_dequeue(value) && value == 123);
   uint64_t withdrawn_pos = UINT64_MAX;
-  const auto withdrawn = queue.try_enqueue_decide(456, [&](uint64_t pos) {
-    withdrawn_pos = pos;
+  const auto withdrawn = queue.try_enqueue_decide(456, [&](uint64_t p) {
+    withdrawn_pos = p;
     return false;
   });
   assert(withdrawn == shm_pubsub::detail::kEnqueueWithdrawn && withdrawn_pos == QUEUE_CAPACITY + 1);
