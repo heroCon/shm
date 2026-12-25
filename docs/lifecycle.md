@@ -6,7 +6,7 @@ The process that wins `shm_open(O_CREAT | O_EXCL)` sizes the object, applies
 `Options::mode` with `fchmod` (the umask would otherwise narrow it), constructs the
 region and publishes `READY` with a release store. Other processes wait up to
 `Options::initialization_timeout` for the expected size and for `READY`, then compare
-the magic, layout version (11), size and `Config` hash. A mismatch throws; nothing in the
+the magic, layout version (12), size and `Config` hash. A mismatch throws; nothing in the
 region is modified.
 
 If the creator dies before `READY`, attachers time out. Remove the name with
@@ -90,7 +90,19 @@ column before they are reclaimed.
 
 ## Upgrading a region
 
-Layout 11 (0.4) is incompatible with layouts 10 and 9 and with layouts 8, 7 and 6 (0.4
-development builds), layout 5 (0.3) and layout 4 (0.2). Stop every older process, then
-`Topic<>::destroy(name)` or choose a new name. A `Config` change is also a layout change
-for this purpose: the hash check rejects it.
+Layout 12 is incompatible with layout 11 and earlier. There is no in-place upgrade. Stop
+publishing, drain what you need, stop every process, then call `Topic<>::destroy(name)`
+or choose a new name, and start the new processes. Destroying the region discards unread
+messages, including durable backlogs and parked holds. Rollback follows the same steps.
+Update the C library, the Python package and every C++ program together.
+
+Layout 12 has two incompatible parking protocols, protocol 1 (this release) and
+protocol 2 (a later release). Both report layout version 12, but they cannot share a
+region and there is no in-place upgrade between them. Upgrading or rolling back between
+them also requires stopping every process and destroying or renaming the region.
+`config_hash` includes the protocol number, so the attach is rejected. Because the
+layout version is the same, the error is `shared-memory layout or configuration
+mismatch` and does not name a version. If you see it with a matching `Config`, check
+that every process uses the same build.
+
+A `Config` change is also a layout change for this purpose: the hash check rejects it.

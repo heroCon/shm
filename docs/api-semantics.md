@@ -29,8 +29,10 @@ bounded, the budget means the pool cannot run dry no matter how slowly subscribe
 `kPoolExhausted` therefore indicates leaked blocks, which `loan()` tries to recover
 before it reports the status.
 
-The region header stores a hash of the configuration and the layout version (11). An
-attach with a different `Config` or layout throws `std::runtime_error`.
+The region header stores a hash of the configuration, the layout version (12) and the
+parking protocol number. An attach with a different `Config`, layout or protocol throws
+`std::runtime_error`. A layout version mismatch names both versions; a `Config` or
+protocol mismatch reports `shared-memory layout or configuration mismatch`.
 
 ## Publishing
 
@@ -229,3 +231,8 @@ Constructors throw `std::system_error` for system call failures and
 and full slot tables (a constructor that races `recover()` waits up to 100 ms and
 rescans before reporting a full table); `Subscriber` throws `std::invalid_argument` for
 a group outside `0..kMaxGroups` or options that conflict with the group's policy, and `Topic` throws it for a name that does not begin with `/`.
+
+The C API's `shm_pubsub_last_error()` returns the last `shm_pubsub_topic_open()` error
+text on the calling thread: `""` after success or before any call (never NULL), and on
+failure the same text as the C++ exception's `what()`. The pointer stays valid until the
+next `shm_pubsub_topic_open()` on that thread or until the thread exits.

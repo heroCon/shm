@@ -2,19 +2,53 @@
 
 ## 0.4.0 - Unreleased
 
-This release changes the shared-memory layout (layout 11); 0.3 and earlier
-processes cannot share a region. Earlier 0.4 builds are also layout 11, so they
-attach to it, but they must not be mixed with this release (see below). Source
-changes are small: see the migration notes below.
+This release changes the shared-memory layout to layout 12. It is incompatible
+with layout 11 and earlier: there is no in-place upgrade. Stop publishing, drain
+what you need, stop every process, then call `Topic<>::destroy(name)` or choose a
+new name, and start the new processes. Destroying the region discards unread
+messages, including durable backlogs and parked holds. Rollback follows the same
+steps. Update the C library, the Python package and every C++ program together.
 
-**Do not mix old and new 0.4 binaries on one region.** The recovery protocol
-changed while `kLayoutVersion` stayed 11: `repair_pending` is now a request
-count instead of a flag, and a flush is recorded with the `kOpFlush` activity
-op and the 4094-byte lock. An older 0.4 binary does not understand either, so
-it can hide its flush from recovery, clear a new request with `store(0)`, or
-collapse a count with `store(1)`. Stop every old 0.4 process before upgrading,
-or create a new region. The version check does not reject the old binary until
-the layout is raised to 12 in the following step.
+Layout 12 has two incompatible parking protocols, protocol 1 (this release) and
+protocol 2 (a later release). Both report layout version 12, but they cannot share
+a region and there is no in-place upgrade between them. Upgrading or rolling back
+between them also requires stopping every process and destroying or renaming the
+region. `config_hash` includes the protocol number, so the attach is rejected.
+Because the layout version is the same, the error is `shared-memory layout or
+configuration mismatch` and does not name a version. If you see it with a matching
+`Config`, check that every process uses the same build.
+
+Earlier 0.4 development builds used layout 11 and are rejected at attach; layout
+10 and 9 regions are rejected as before. The historical warning about mixing old
+and new layout 11 development builds is no longer a mixed-version concern: stop
+every process and rebuild the region when moving to layout 12.
+
+### Added
+
+- `shm_pubsub_last_error()` in the C API: a thread-local string with the last
+  `shm_pubsub_topic_open()` error text on the calling thread. It is `""` (never
+  NULL) after success or before any call; on failure it is the fixed text or the
+  caught exception's `what()`, matching the C++ exception text. The pointer stays
+  valid until the next `shm_pubsub_topic_open()` on that thread or until the
+  thread exits. Python `Error` messages now include this detail.
+
+### Changed
+
+- The pending-redelivery table uses three parallel arrays totaling 20 bytes per
+  row (`state[8R]`, `ticket[8R]`, `cell[4R]`), with a generation, phase, owner
+  and group packed into `state`. `ticket` is
+  reserved for protocol 2 and stays zero. Layout 12 is protocol 1: the parking
+  order is `Claimed -> cell -> Published -> account_block() -> clear_holder ->
+  Armed -> forget_loan()`, a `Claimed` row counts as zero queue-units, and a
+  crashed park is resumed or finished by the next reclaimer. `config_hash` now
+  includes the protocol number; the default hash is `0x681271e817d4ee35`.
+- Reclaiming a slot or running `recover()` now wakes readers and blocked
+  publishers unconditionally on every return path, so a crash between a repair
+  and its wake-up no longer strands waiters. `resolve_queues()` and `repair()`
+  propagate persistent damage (`kCorrupted`) and do not overwrite evidence.
+- A layout version mismatch names both versions
+  (`shared-memory layout version mismatch: region 11, this build 12`), including
+  when the region size differs.
 
 ### Fixed
 
@@ -25,8 +59,7 @@ the layout is raised to 12 in the following step.
   or a free block that is still referenced, is reported as `kCorrupted`, not `kOk`.
 - A repair request made while another process was inside `recover()` was cleared when that
   older call finished. `repair_pending` now counts requests, and `recover()` clears it
-  only if no request arrived after its scan began. The layout stays 11, so old 0.4
-  binaries are not rejected: stop them before upgrading (see the warning above).
+  only if no request arrived after its scan began.
 - `recover()` treated a stopped process that was moving a parked hold back to its group
   queue as idle, and dropped or duplicated the reference it was moving. It now returns
   `kBusy` until that process continues or dies. If it dies, `collect_garbage()` alone
@@ -35,7 +68,7 @@ the layout is raised to 12 in the following step.
   group queue already full, could not be taken over: reclaiming the slot gave up
   before leaving the group, `recover()` returned `kBusy` so the holder bit stayed,
   and the replacement was told the endpoint table was full. The hold now moves to a
-  region pending table (layout 11, one row per subscriber loan) and the slot is
+  region pending table (layout 12, one row per subscriber loan) and the slot is
   freed. A later take or `collect_garbage()` queues it once a cell is free. The same
   block held by two groups is two rows; looking the row up by block id alone dropped
   the second group's copy. A crash while the hold is moving is finished by the next

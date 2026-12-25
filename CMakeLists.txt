@@ -67,13 +67,14 @@ if(SHM_PUBSUB_BUILD_TESTS)
   target_compile_definitions(delivery_regression_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(takeover_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(pending_once_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
-  add_test(NAME pending_p1_row_reuse_test COMMAND pending_once_test --known-p1)
+  add_test(NAME pending_row_reuse_test COMMAND pending_once_test --case cross_generation_row_reuse)
+  set_tests_properties(pending_row_reuse_test PROPERTIES TIMEOUT 60)
+  # PR-0.5: takeover commit protocol. Expected to fail until then.
   add_test(NAME pending_p1_takeover_room_test
            COMMAND pending_once_test --case takeover_after_match_with_room)
   add_test(NAME pending_p1_takeover_full_test
            COMMAND pending_once_test --case takeover_after_match_queue_full)
-  set_tests_properties(pending_p1_row_reuse_test pending_p1_takeover_room_test
-                       pending_p1_takeover_full_test
+  set_tests_properties(pending_p1_takeover_room_test pending_p1_takeover_full_test
                        PROPERTIES DISABLED TRUE LABELS "p1-blocker")
   add_test(NAME pending_p0_4_collect_leak_test
            COMMAND pending_once_test --case collect_alone_reclaims_cell_clear_crash)
@@ -83,7 +84,18 @@ if(SHM_PUBSUB_BUILD_TESTS)
                        PROPERTIES TIMEOUT 60)
   # When a recovery is complete: who is still flushing, which repairs took
   # effect, and which requests it answered.
-  foreach(case recover_keeps_live_take_flush
+  foreach(case park_crash_then_room
+               parked_claim_order_converges
+               parked_claim_order_converges_live
+               park_claimed_counts_zero_acct_claim
+               park_claimed_counts_zero_acct_cell
+               park_claimed_counts_zero_recount_claim
+               park_claimed_counts_zero_recount_cell
+               damage_resolve_queues_corrupted
+               damage_repair_before_commit
+               wake_reclaim_after_tombstone
+               wake_recovery_compensates
+               recover_keeps_live_take_flush
                recover_keeps_live_collect_flush
                collect_alone_after_dead_take_flush
                collect_alone_after_dead_collect_flush
@@ -133,7 +145,8 @@ if(SHM_PUBSUB_BUILD_TESTS)
 endif()
 
 if(SHM_PUBSUB_BUILD_BENCHMARKS)
-  foreach(bench latency_benchmark throughput_benchmark control_path_benchmark)
+  foreach(bench latency_benchmark throughput_benchmark control_path_benchmark
+              empty_take_benchmark)
     add_executable(${bench} benchmarks/${bench}.cpp)
     shm_pubsub_internal_target(${bench})
   endforeach()
@@ -153,7 +166,7 @@ if(SHM_PUBSUB_BUILD_C)
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
   if(SHM_PUBSUB_BUILD_TESTS)
     add_executable(c_api_test bindings/c/test_c.c)
-    target_link_libraries(c_api_test PRIVATE shm_pubsub_c)
+    target_link_libraries(c_api_test PRIVATE shm_pubsub_c Threads::Threads)
     # CI passes sanitizers only through CMAKE_CXX_FLAGS, so the C++ library is
     # instrumented and this C executable is not. ASan then aborts at startup
     # because its runtime is not first in the initial library list. Repeat the

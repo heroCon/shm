@@ -34,6 +34,12 @@ typedef struct shm_pubsub_publisher shm_pubsub_publisher;
 typedef struct shm_pubsub_subscriber shm_pubsub_subscriber;
 
 int shm_pubsub_topic_open(const char* name, shm_pubsub_topic** out);
+/* Result description of the most recent shm_pubsub_topic_open() on this
+   thread. "" (never NULL) on success or before any call; on failure a fixed
+   text or the caught exception's what(). The pointer stays valid until the
+   next shm_pubsub_topic_open() call on the same thread or until that thread
+   exits, whichever comes first; copy it to keep it longer. */
+const char* shm_pubsub_last_error(void);
 /* Drops the caller's handle. Endpoints keep the topic mapped until they are
    destroyed; loan pointers stay valid as long as their endpoint does. */
 void shm_pubsub_topic_close(shm_pubsub_topic* topic);

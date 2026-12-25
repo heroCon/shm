@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "shm_pubsub/detail/lock_free_list.hpp"
 #include "shm_pubsub/detail/mpmc_queue.hpp"
@@ -22,7 +23,12 @@ constexpr uint64_t kMagic = 0x53484d5055425355ULL;
 // dropped the second group's hold. 10 added Region::pending. 9 adds
 // GroupRecord::epoch. 8 kept the incarnation only as the tag packed into the
 // membership word, which is 8 bits when a topic has 55 subscriber slots.
-constexpr uint32_t kLayoutVersion = 11;
+constexpr uint32_t kLayoutVersion = 12;
+// Protocol 1 keeps the temporary-reference parking protocol. Protocol 2 (a
+// later release) moves the row's unit onto the queue cell and removes the
+// temporary reference. Both use layout 12, so the protocol number is part of
+// the configuration hash and the two cannot share a region.
+constexpr uint64_t kPendingProtocol = 1;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -43,8 +49,10 @@ inline uint64_t make_lifecycle(uint32_t generation, uint64_t state) {
 }
 
 // Block state word: one holder bit per endpoint slot (bits 0-55) plus the
-// number of queue cells that reference the block (bits 56-63). A block sits
-// in a given queue at most once, so 8 bits cover every subscriber and group.
+// number of queue-units (bits 56-63). Each queue cell or pending row that owns
+// a reference has one unit. A publish adds at most one per queue; moving a
+// parked hold onto a queue transfers its unit. A death while a message is being
+// requeued can leave one more copy, so a group queue may hold a block twice.
 // The block returns to the free list when the word drops to zero.
 constexpr unsigned kMaxHolderBits = 56;
 constexpr uint32_t kMaxQueueRefs = 255;
@@ -79,38 +87,110 @@ constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
 
 // A hold that could not be requeued because the group queue was full. The
-// entry, not the dead endpoint's slot, owns the block: `cell` names it, and
-// once `phase` is armed the block word carries one queue-unit for this entry.
-// The table has one row per subscriber loan, so the same block parked for two
-// groups occupies two rows. phase 1 is published (the slot's holder bit still
-// owns the block), phase 2 is armed (the queue-unit does), phase 3 is flushing
-// onto the group queue. Only the finisher whose CAS clears `cell` may drop that
-// queue reference, so direct cleanup drops one record's reference at most once.
-// This holds only while the row is not reused with the same `cell` value (it
-// has no generation). The row does not say who is flushing it. A take() names
-// the flush in its slot's activity word (kOpFlush); a maintenance call, which
-// has no slot, holds kFlushByte and a repair_pending request for as long as it
-// flushes. A stopped flusher keeps its slot byte or kFlushByte locked, and
-// recover() leaves everything alone; a dead one has lost the lock, and the word
-// or the request it left behind makes the next collection run recover().
-// The incarnation is not stored: a durable hold stays current, and a
-// non-durable hold is discarded instead of parked.
-constexpr uint32_t kPendingPublished = 1;
-constexpr uint32_t kPendingArmed = 2;
-constexpr uint32_t kPendingFlushing = 3;
+// row, not the dead endpoint's slot, owns the block: `cell` names it, and once
+// the row is published the block word carries one queue-unit for this row (in
+// protocol 1 the slot's holder bit still owns the block while Published and is
+// dropped before Armed). The table has one row per subscriber loan, so the
+// same block parked for two groups occupies two rows. A row has a generation,
+// an owner and a group packed into `state`, which is the only word that grants
+// ownership: every transition compares the full 64-bit state. `ticket` is
+// reserved for protocol 2 and stays zero in protocol 1. Entering Empty leaves
+// `cell` and `ticket` untouched; only the phase says whether a row is in use.
+//
+// The rows are stored as three parallel arrays, not as an array of 24-byte
+// rows: the hot scan in flush_pending() reads only `state`, so it sweeps 8R
+// bytes (four cache lines for DefaultConfig) instead of 24R (twelve). ticket
+// and cell are read only for a row whose phase is not Empty. The layout is
+// state[8R] + ticket[8R] + cell[4R] = 20R bytes.
+//
+// state: bits 0-6 group, 7-9 phase, 10-15 owner, 16-63 generation.
+// ticket: bits 57-63 group, bits 0-56 queue position (protocol 2).
+constexpr uint32_t kPendingEmpty = 0;
+constexpr uint32_t kPendingClaimed = 1;
+constexpr uint32_t kPendingPublished = 2;
+constexpr uint32_t kPendingArmed = 3;
+constexpr uint32_t kPendingFlushing = 4;
+constexpr uint32_t kPendingCommitted = 5;
+// Owner of a flush with no endpoint slot (collect_garbage()/recover()).
+constexpr uint32_t kPendingNoSlot = 63;
+
+// One row's word in its parallel array, seen through a pointer so that a row
+// can be passed around by value as a view.
+template <class T>
+class PendingWord {
+ public:
+  PendingWord() : word_(nullptr) {}
+  explicit PendingWord(std::atomic<T>* word) : word_(word) {}
+  explicit operator bool() const { return word_ != nullptr; }
+  T load(std::memory_order order = std::memory_order_seq_cst) const { return word_->load(order); }
+  void store(T value, std::memory_order order = std::memory_order_seq_cst) const {
+    word_->store(value, order);
+  }
+  bool compare_exchange_strong(T& expected, T desired, std::memory_order success,
+                               std::memory_order failure) const {
+    return word_->compare_exchange_strong(expected, desired, success, failure);
+  }
+  bool compare_exchange_strong(T& expected, T desired, std::memory_order success) const {
+    return word_->compare_exchange_strong(expected, desired, success);
+  }
+
+ private:
+  std::atomic<T>* word_;
+};
+
+// A view of one pending row: the three words live in the table's arrays.
 struct PendingRedelivery {
-  std::atomic<uint32_t> cell;
-  std::atomic<uint32_t> meta;  // phase in the high half, group id in the low half
+  PendingWord<uint64_t> state;
+  PendingWord<uint64_t> ticket;
+  PendingWord<uint32_t> cell;
+  explicit operator bool() const { return static_cast<bool>(state); }
+};
+
+template <uint32_t kRows>
+struct PendingRedeliveryTable {
+  std::atomic<uint64_t> state[kRows];   // 8R: the only authority word
+  std::atomic<uint64_t> ticket[kRows];  // 8R: group + queue position
+  std::atomic<uint32_t> cell[kRows];    // 4R: block id + delivery count
   void init() {
-    cell.store(kNoEntry, std::memory_order_relaxed);
-    meta.store(0, std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kRows; ++k) {
+      state[k].store(0, std::memory_order_relaxed);
+      ticket[k].store(0, std::memory_order_relaxed);
+      cell[k].store(kNoEntry, std::memory_order_relaxed);
+    }
+  }
+  PendingRedelivery operator[](uint32_t k) {
+    return PendingRedelivery{PendingWord<uint64_t>(&state[k]), PendingWord<uint64_t>(&ticket[k]),
+                             PendingWord<uint32_t>(&cell[k])};
   }
 };
-inline uint32_t pending_group(uint32_t meta) { return meta & 0xffff; }
-inline uint32_t pending_phase(uint32_t meta) { return meta >> 16; }
-inline uint32_t make_pending_meta(uint32_t group, uint32_t phase) {
-  return (phase << 16) | (group & 0xffff);
+static_assert(offsetof(PendingRedeliveryTable<4>, state) == 0 &&
+                  offsetof(PendingRedeliveryTable<4>, ticket) == 32 &&
+                  offsetof(PendingRedeliveryTable<4>, cell) == 64 &&
+                  sizeof(PendingRedeliveryTable<4>) == 80,
+              "pending table ABI");
+static_assert(sizeof(PendingRedeliveryTable<4>::state) == 32 &&
+                  sizeof(PendingRedeliveryTable<4>::ticket) == 32 &&
+                  sizeof(PendingRedeliveryTable<4>::cell) == 16,
+              "pending table ABI");
+
+inline uint32_t pending_group(uint64_t state) { return static_cast<uint32_t>(state & 0x7f); }
+inline uint32_t pending_phase(uint64_t state) { return static_cast<uint32_t>((state >> 7) & 0x7); }
+inline uint32_t pending_owner(uint64_t state) {
+  return static_cast<uint32_t>((state >> 10) & 0x3f);
 }
+inline uint64_t pending_gen(uint64_t state) { return state >> 16; }
+inline uint64_t make_pending_state(uint64_t gen, uint32_t phase, uint32_t owner, uint32_t group) {
+  return (gen << 16) | ((static_cast<uint64_t>(owner) & 0x3f) << 10) |
+         ((static_cast<uint64_t>(phase) & 0x7) << 7) | (static_cast<uint64_t>(group) & 0x7f);
+}
+constexpr uint64_t kPendingTicketMask = (1ULL << 57) - 1;
+inline uint64_t make_pending_ticket(uint32_t group, uint64_t pos) {
+  return (static_cast<uint64_t>(group & 0x7f) << 57) | (pos & kPendingTicketMask);
+}
+inline uint32_t pending_ticket_group(uint64_t ticket) {
+  return static_cast<uint32_t>(ticket >> 57);
+}
+inline uint64_t pending_ticket_pos(uint64_t ticket) { return ticket & kPendingTicketMask; }
 
 // One row of a slot's loan table. `epoch` is stored before `cell` is
 // published with release, so an acquire load of a non-empty cell observes
@@ -322,7 +402,7 @@ struct Region {
   // One row per subscriber loan, indexed by subscriber slot and loan-table
   // entry. A dead member parks a hold here, then its slot can be reused while
   // the group queue is still full. Two groups holding one block use two rows.
-  PendingRedelivery pending[Config::kMaxSubscribers * loan_entries<Config>()];
+  PendingRedeliveryTable<Config::kMaxSubscribers * loan_entries<Config>()> pending;
 };
 
 inline uint64_t fnv_mix(uint64_t hash, uint64_t value) {
@@ -337,6 +417,7 @@ template <class Config>
 uint64_t config_hash() {
   uint64_t h = 1469598103934665603ULL;
   h = fnv_mix(h, kLayoutVersion);
+  h = fnv_mix(h, kPendingProtocol);
   h = fnv_mix(h, Config::kBlockCount);
   h = fnv_mix(h, Config::kBlockSize);
   h = fnv_mix(h, Config::kLargeBlockCount);
