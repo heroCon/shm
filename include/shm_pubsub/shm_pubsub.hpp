@@ -2305,6 +2305,15 @@ class Topic {
     const uint64_t ticket = row.ticket.load(std::memory_order_acquire);
     if (detail::pending_ticket_group(ticket) != row_group) return kFlushSkip;
     const uint64_t pos = detail::pending_ticket_pos(ticket);
+    // N-4: a Committed row's position was reserved before the commit, so it
+    // lies below enqueue_pos. Reading the cell of an out-of-range position
+    // would wrap onto an unrelated cell and retire a damaged row as if its
+    // unit had been committed. Leave the row intact for repair() to report.
+    // reserve() advances enqueue_pos before the ticket is installed, so a
+    // valid row always passes this check.
+    const uint64_t enqueue =
+        region_->groups[row_group].queue.enqueue_pos.load(std::memory_order_acquire);
+    if (pos >= enqueue) return kFlushSkip;
     const uint64_t seq =
         region_->groups[row_group].queue.cell(pos).sequence.load(std::memory_order_acquire);
     if ((seq & detail::kCellMarkSeqMask) == pos) return kFlushSkip;
@@ -2471,6 +2480,10 @@ class Topic {
       const uint64_t ticket = region_->pending.ticket[k].load(std::memory_order_acquire);
       if (detail::pending_ticket_group(ticket) != g) continue;
       const uint64_t pos = detail::pending_ticket_pos(ticket);
+      // N-4, as in help_finish(): a position at or beyond enqueue_pos is
+      // damage, not a cell to read. It is left for repair() to report.
+      const uint64_t enqueue = region_->groups[g].queue.enqueue_pos.load(std::memory_order_acquire);
+      if (pos >= enqueue) continue;
       const uint64_t seq =
           region_->groups[g].queue.cell(pos).sequence.load(std::memory_order_acquire);
       if ((seq & detail::kCellMarkSeqMask) != pos) return true;

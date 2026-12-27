@@ -2385,6 +2385,70 @@ bool damage_repair_before_commit() {
   return ok;
 }
 
+// N-4: a Committed row whose ticket position is not below enqueue_pos is
+// damage. Neither help_finish() nor has_flushable() may read the cell of such
+// a position: with capacity 4, position 9 wraps onto cell 1, an unrelated
+// cell, and the row would be retired as if its unit had been committed, so
+// recover() would free the parked block and report nothing. The row must be
+// left intact for repair() to report, through repeated calls.
+bool damage_committed_row_beyond_enqueue_pos() {
+  ParkedRoom s("pending_damage_beyond_enqueue");
+  Raw& raw = s.raw;
+  auto& q = raw.region().groups[1].queue;
+  bool ok = true;
+  // A was dequeued by the holder, B..E fill the queue and B was taken, so
+  // three cells remain in use and the row still parks A.
+  require_exit(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 5);
+  auto* parked = raw.find_row(1, shm_pubsub::detail::kPendingArmed);
+  require_exit(parked != nullptr && shm_pubsub::detail::cell_block(parked->cell.load()) == s.a);
+  const uint64_t armed = parked->state.load();
+  const uint32_t row_cell = parked->cell.load();
+  const uint64_t bad_state = shm_pubsub::detail::make_pending_state(
+      shm_pubsub::detail::pending_gen(armed), shm_pubsub::detail::kPendingCommitted, 0, 1);
+  const uint64_t bad_ticket = shm_pubsub::detail::make_pending_ticket(1, 9);
+  parked->state.store(bad_state, std::memory_order_release);
+  parked->ticket.store(bad_ticket, std::memory_order_release);
+  // The cell position 9 wraps onto: a released cell, not a hole for 9.
+  require_exit((9 & (Topic::kQueueCapacity - 1)) == 1);
+  const uint64_t wrapped_seq = q.cell(1).sequence.load();
+  const uint32_t wrapped_value = q.cell(1).value.load();
+  require_exit((wrapped_seq & shm_pubsub::detail::kCellMarkSeqMask) != 9);
+  const uint32_t free_before = free_blocks(s.topic);
+  const uint32_t redelivered_before = s.topic.snapshot().group(1)->redelivered;
+  const uint32_t discarded_before = s.topic.snapshot().group(1)->discarded;
+
+  // has_flushable(): a collection must not retire the row either.
+  s.topic.collect_garbage();
+  ok &= expect_true(parked->state.load() == bad_state && parked->ticket.load() == bad_ticket &&
+                        parked->cell.load() == row_cell,
+                    "damage_beyond/collect_row", "collect_garbage() retired the row");
+  ok &= refs_are(raw, s.a, 1, 0, 0, "damage_beyond/collect");
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    shm_pubsub::RecoveryReport report;
+    const Status status = s.topic.recover(&report);
+    ok &= expect_true(status == Status::kCorrupted && report.inconsistencies == 1,
+                      "damage_beyond/status", shm_pubsub::to_string(status));
+    ok &= expect_true(parked->state.load() == bad_state && parked->ticket.load() == bad_ticket &&
+                          parked->cell.load() == row_cell,
+                      "damage_beyond/row", "the row was modified");
+    ok &= expect_true(
+        q.cell(1).sequence.load() == wrapped_seq && q.cell(1).value.load() == wrapped_value,
+        "damage_beyond/cell", "the wrapped cell was modified");
+    ok &= expect_true(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 5,
+                      "damage_beyond/positions", "the queue positions moved");
+    ok &= refs_are(raw, s.a, 1, 0, 0, "damage_beyond/refs");
+    ok &= expect_true(free_blocks(s.topic) == free_before, "damage_beyond/free",
+                      "the parked block was freed");
+    ok &= expect_true(s.topic.snapshot().group(1)->redelivered == redelivered_before &&
+                          s.topic.snapshot().group(1)->discarded == discarded_before,
+                      "damage_beyond/counters", "the row was counted as retired");
+    ok &= expect_true(raw.region().repair_pending.load() == 0, "damage_beyond/request",
+                      "an unapplied scan left a request");
+  }
+  return ok;
+}
+
 // S3/W3: a dead member's reclamation fills the hole at the head; the single
 // exit wakes a reader that slept on it so the message behind is delivered
 // without waiting for the receive timeout.
@@ -3241,6 +3305,7 @@ const Case kCases[] = {
     {"park_claimed_counts_zero_recount_cell", park_claimed_counts_zero_recount_cell, nullptr},
     {"damage_resolve_queues_corrupted", damage_resolve_queues_corrupted, nullptr},
     {"damage_repair_before_commit", damage_repair_before_commit, nullptr},
+    {"damage_committed_row_beyond_enqueue_pos", damage_committed_row_beyond_enqueue_pos, nullptr},
     {"wake_reclaim_after_tombstone", wake_reclaim_after_tombstone, nullptr},
     {"wake_recovery_compensates", wake_recovery_compensates, nullptr},
     {"takeover_after_match_with_room", takeover_after_match_with_room, nullptr},
