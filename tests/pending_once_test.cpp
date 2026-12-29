@@ -3272,7 +3272,7 @@ bool finish_take_holder(Child& c) {
 
 // Joins a durable group, says it is ready, waits for 'g', then takes one
 // message and stops inside take() at `point`. After SIGCONT it writes the
-// payload byte (0 when none was taken) and 'd', then exits.
+// payload byte (0 when none was taken) and exits.
 template <class TopicType>
 Child stop_in_take_on_signal(const shm_pubsub::Options& o, const char* point) {
   int fds[2];
@@ -3300,8 +3300,6 @@ Child stop_in_take_on_signal(const shm_pubsub::Options& o, const char* point) {
       shm_pubsub::detail::fault_hook() = nullptr;
     }
     if (write(fds[1], &taken, 1) != 1) _exit(4);
-    const char done = 'd';
-    if (write(fds[1], &done, 1) != 1) _exit(5);
     _exit(0);
   }
   close(fds[1]);
