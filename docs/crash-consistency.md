@@ -111,7 +111,9 @@ and every transition compares the full `state`, so a stale owner cannot finish a
 row. A takeover between matching and enqueue is serialised by the `Committed` phase:
 the old executor's ticket or commit CAS fails against the new generation, and
 `help_finish()` clears a `Committed` row only after its ticket group and queue
-position agree with the committed cell.
+position agree with the committed cell. The row must also name a valid block, and the
+ticket position must be below `enqueue_pos`; otherwise the row is preserved and an
+explicit `recover()` reports `kCorrupted`.
 
 `recover()`:
 

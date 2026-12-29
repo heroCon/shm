@@ -2710,6 +2710,11 @@ class Topic {
       rep.states_repaired = full.states_repaired;
       rep.members_cleared = full.members_cleared;
       rep.inconsistencies = full.inconsistencies;
+    } else {
+      // W3 + W4: recover_locked() wakes waiters on every return path, so a
+      // collect that runs no recovery must do the same itself. An earlier
+      // recoverer may have cleared repair_pending and died before waking.
+      wake_after_recovery();
     }
     if (report) *report = rep;
     return reclaimed;
@@ -3575,6 +3580,12 @@ class Topic {
     auto row = region_->pending[k];
     const uint64_t ticket = row.ticket.load(std::memory_order_acquire);
     if (detail::pending_ticket_group(ticket) != row_group) return kFlushSkip;
+    // Row 2, as in repair(): a Committed row whose cell names no block cannot
+    // be counted, so it is damage. Retiring it would drop the row that
+    // repair() must report as kCorrupted.
+    const uint32_t cell = row.cell.load(std::memory_order_acquire);
+    const uint32_t id = detail::cell_block(cell);
+    if (cell == detail::kNoEntry || id >= kBlockIds) return kFlushSkip;
     const uint64_t pos = detail::pending_ticket_pos(ticket);
     // N-4: a Committed row's position was reserved before the commit, so it
     // lies below enqueue_pos. Reading the cell of an out-of-range position
@@ -3750,6 +3761,11 @@ class Topic {
       if (g < 1 || g > kMaxGroups) continue;
       const uint64_t ticket = region_->pending.ticket[k].load(std::memory_order_acquire);
       if (detail::pending_ticket_group(ticket) != g) continue;
+      // Row 2, as in help_finish() and repair(): an invalid block id is
+      // damage, not a cell to judge. It is left for repair() to report.
+      const uint32_t cell = region_->pending.cell[k].load(std::memory_order_acquire);
+      const uint32_t id = detail::cell_block(cell);
+      if (cell == detail::kNoEntry || id >= kBlockIds) continue;
       const uint64_t pos = detail::pending_ticket_pos(ticket);
       // N-4, as in help_finish(): a position at or beyond enqueue_pos is
       // damage, not a cell to read. It is left for repair() to report.

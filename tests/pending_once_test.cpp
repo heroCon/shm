@@ -2285,6 +2285,108 @@ bool wait_for_waiter(RawType& raw, uint32_t group, const char* label) {
   return true;
 }
 
+// A durable group whose policy blocks publishers on a full queue.
+SubscriberOptions blocking_durable(uint32_t g = 1) {
+  SubscriberOptions w = durable_group(g);
+  w.overflow = shm_pubsub::Overflow::kBlock;
+  return w;
+}
+
+// A waiter that has registered may still be on its way into futex_wait();
+// give it time to be asleep before the state it waits for changes.
+void let_waiter_sleep() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+
+// Waits until a kBlock publisher has registered on group `group`'s space word.
+template <class RawType>
+bool wait_for_space_waiter(RawType& raw, uint32_t group, const char* label) {
+  const uint64_t deadline = shm_pubsub::detail::monotonic_ns() + 1000000000ULL;
+  while (raw.region().groups[group].space.waiters.load(std::memory_order_acquire) == 0) {
+    if (shm_pubsub::detail::monotonic_ns() > deadline) {
+      std::fprintf(stderr, "  %s: publisher never slept\n", label);
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  return true;
+}
+
+// Publisher child: publishes one byte, waiting up to timeout_ms for room in a
+// full kBlock group queue. Writes 1 when the message was queued, 0 when it
+// gave up, then 'd', and exits.
+Child wide_publish_blocking(const shm_pubsub::Options& o, char payload, int timeout_ms) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    unsigned char queued = 0;
+    {
+      Wide t(o);
+      Wide::Publisher p(t);
+      Wide::WriteLoan loan;
+      if (p.loan(1, loan) == Status::kOk) {
+        loan.data()[0] = payload;
+        const shm_pubsub::PublishResult r =
+            p.publish(std::move(loan), std::chrono::milliseconds(timeout_ms));
+        queued = r.status == Status::kOk ? 1 : 0;
+      }
+    }
+    if (write(fds[1], &queued, 1) != 1) _exit(2);
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(3);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  return c;
+}
+
+// Reads the result byte and 'd' from a publisher child, waiting for it to exit.
+bool finish_publisher(Child& c, unsigned char& queued) {
+  if (read(c.fd, &queued, 1) != 1) return false;
+  char done = 0;
+  const bool finished = read(c.fd, &done, 1) == 1 && done == 'd';
+  close_child(c);
+  int code = 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  c.pid = -1;
+  return finished && exited;
+}
+
+// Frees the cell at the head of `q` without waking anyone: the cell is
+// claimed and released directly, as a consumer does, but no subscriber call
+// runs, so no space waiter is woken. The claimed message is dropped; its
+// block keeps a stale queue reference for the next repair to recount.
+void free_head_cell_without_waking(shm_pubsub::detail::MpmcQueue<Wide::kQueueCapacity>& q) {
+  uint64_t pos = 0;
+  uint32_t value = 0;
+  require_exit(q.try_claim(pos, value));
+  q.release(pos);
+}
+
+// recover() must find nothing left to repair, the free list must be
+// consistent and every block must be back in it.
+template <class TopicType>
+bool all_blocks_free(TopicType& topic, const char* label) {
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  const bool ok = status == Status::kOk && report.inconsistencies == 0 &&
+                  topic.snapshot().free_list_consistent &&
+                  free_blocks(topic) == TopicType::kBlockCount;
+  if (!ok) {
+    std::fprintf(stderr, "  %s: recover=%s inconsistencies=%u free=%u/%u consistent=%d\n", label,
+                 shm_pubsub::to_string(status), report.inconsistencies, free_blocks(topic),
+                 TopicType::kBlockCount, topic.snapshot().free_list_consistent ? 1 : 0);
+  }
+  return ok;
+}
+
 // S2: a Committed row naming a hole with a mismatched ticket group is
 // persistent damage. resolve_queues() must not tombstone the hole, the
 // damage must reach collect_garbage()'s full repair and recover(), and the
@@ -2449,6 +2551,94 @@ bool damage_committed_row_beyond_enqueue_pos() {
   return ok;
 }
 
+// Row 2: a Committed row whose cell names no block is damage even when its
+// ticket is valid and the queue cell at `pos` is no longer a hole. Neither
+// help_finish() nor has_flushable() may retire such a row: the parked block's
+// unit would lose its last trace, so recover() would free the block and report
+// nothing. The row must be left intact for repair() to report, through
+// repeated calls. `pos_seq` is the sequence the cell at `pos` must carry.
+bool damaged_block_row_stays(const char* tag, uint32_t bad_cell, uint64_t pos, uint64_t pos_seq) {
+  ParkedRoom s(tag);
+  Raw& raw = s.raw;
+  auto& q = raw.region().groups[1].queue;
+  bool ok = true;
+  // A was dequeued at position 0 and B at position 1; C..E are still queued at
+  // positions 2..4 and the row still parks A.
+  require_exit(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 5);
+  require_exit(pos < q.enqueue_pos.load() && q.cell(pos).sequence.load() == pos_seq);
+  auto* parked = raw.find_row(1, shm_pubsub::detail::kPendingArmed);
+  require_exit(parked != nullptr && shm_pubsub::detail::cell_block(parked->cell.load()) == s.a);
+  require_exit(refs_are(raw, s.a, 1, 0, 0, tag));
+  const uint64_t armed = parked->state.load();
+  const uint64_t bad_state = shm_pubsub::detail::make_pending_state(
+      shm_pubsub::detail::pending_gen(armed), shm_pubsub::detail::kPendingCommitted, 0, 1);
+  const uint64_t ticket = shm_pubsub::detail::make_pending_ticket(1, pos);
+  parked->cell.store(bad_cell, std::memory_order_release);
+  parked->ticket.store(ticket, std::memory_order_release);
+  parked->state.store(bad_state, std::memory_order_release);
+  const uint32_t pos_value = q.cell(pos).value.load();
+  const uint32_t free_before = free_blocks(s.topic);
+  const uint32_t redelivered_before = s.topic.snapshot().group(1)->redelivered;
+  const uint32_t discarded_before = s.topic.snapshot().group(1)->discarded;
+
+  auto unchanged = [&](const char* step) {
+    const std::string where = std::string(tag) + "/" + step;
+    bool same = expect_true(parked->state.load() == bad_state && parked->ticket.load() == ticket &&
+                                parked->cell.load() == bad_cell,
+                            where.c_str(), "the row was modified");
+    same &= refs_are(raw, s.a, 1, 0, 0, where.c_str());
+    same &= expect_true(free_blocks(s.topic) == free_before, where.c_str(), "a block was freed");
+    same &= expect_true(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 5, where.c_str(),
+                        "the queue positions moved");
+    same &=
+        expect_true(q.cell(pos).sequence.load() == pos_seq && q.cell(pos).value.load() == pos_value,
+                    where.c_str(), "the queue cell was modified");
+    same &= expect_true(s.topic.snapshot().group(1)->redelivered == redelivered_before &&
+                            s.topic.snapshot().group(1)->discarded == discarded_before,
+                        where.c_str(), "the row was counted as retired");
+    same &= expect_true(s.requests() == 0, where.c_str(), "a repair request was left");
+    return same;
+  };
+
+  // has_flushable(): a collection must not retire the row either.
+  s.topic.collect_garbage();
+  ok &= unchanged("collect");
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    shm_pubsub::RecoveryReport report;
+    const Status status = s.topic.recover(&report);
+    ok &= expect_true(status == Status::kCorrupted && report.inconsistencies >= 1, tag,
+                      shm_pubsub::to_string(status));
+    ok &= unchanged(attempt == 0 ? "recover1" : "recover2");
+  }
+  return ok;
+}
+
+// An id past every block, with an attempt count that is itself valid.
+uint32_t out_of_range_cell() {
+  return shm_pubsub::detail::make_cell(Topic::kBlockCount + Topic::kLargeBlockCount + 5, 0);
+}
+
+// The cell at the head, position 2, is committed and not yet consumed.
+bool damage_committed_row_invalid_block_committed() {
+  const uint64_t pos = 2;
+  bool ok = damaged_block_row_stays("pending_damage_committed_none", shm_pubsub::detail::kNoEntry,
+                                    pos, pos + 1);
+  ok &=
+      damaged_block_row_stays("pending_damage_committed_range", out_of_range_cell(), pos, pos + 1);
+  return ok;
+}
+
+// The cell at position 1 was consumed and released. Position 0 cannot be used:
+// parking A takes a full queue, so position 4 has already reused its cell.
+bool damage_committed_row_invalid_block_consumed() {
+  const uint64_t pos = 1;
+  bool ok = damaged_block_row_stays("pending_damage_consumed_none", shm_pubsub::detail::kNoEntry,
+                                    pos, pos + Topic::kQueueCapacity);
+  ok &= damaged_block_row_stays("pending_damage_consumed_range", out_of_range_cell(), pos,
+                                pos + Topic::kQueueCapacity);
+  return ok;
+}
+
 // S3/W3: a dead member's reclamation fills the hole at the head; the single
 // exit wakes a reader that slept on it so the message behind is delivered
 // without waiting for the receive timeout.
@@ -2543,6 +2733,216 @@ bool wake_recovery_compensates() {
   ok &= expect_true(c == 'C', "wake_recovery/drain", "C not received");
   ok &= recover_fixes(topic, 0, 0, "wake_recovery_compensates");
   ok &= topic.snapshot().free_list_consistent && free_blocks(topic) == Wide::kBlockCount;
+  return ok;
+}
+
+// Finding 2, reader side: recover() fills the hole at the head and wakes the
+// reader that slept on it, so the message behind the hole arrives without
+// waiting for the receive timeout.
+bool hole_wake_repair_reader() {
+  ScopedName name("pending_hole_wake_repair_read");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = durable();
+  Child waiter = wide_wait_receive_on_signal(o, w1, 5000);
+  wide_publish(pub, 'B');
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 1);
+  // Move B behind a hole at the head.
+  const uint32_t b_cell = q.cell(0).value.load();
+  q.cell(1).value.store(b_cell, std::memory_order_relaxed);
+  q.cell(1).sequence.store(2, std::memory_order_release);
+  q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+  q.cell(0).sequence.store(0, std::memory_order_relaxed);
+  q.enqueue_pos.store(2, std::memory_order_release);
+
+  const char go = 'g';
+  require_exit(write(waiter.fd, &go, 1) == 1);
+  bool ok = wait_for_waiter(raw, 1, "hole_wake_repair");
+  let_waiter_sleep();
+  const uint64_t gen_before = q.wake.generation.load();
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  shm_pubsub::RecoveryReport rep;
+  const Status status = topic.recover(&rep);
+  unsigned char got = 0;
+  ok &= finish_waiter(waiter, got);
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &=
+      expect_true(status == Status::kOk, "hole_wake_repair/status", shm_pubsub::to_string(status));
+  ok &= expect_true(q.wake.generation.load() > gen_before, "hole_wake_repair/wake",
+                    "the reader was not woken");
+  ok &= expect_true(got == static_cast<unsigned char>('B') && elapsed < 1500000000ULL,
+                    "hole_wake_repair/waiter", got == 'B' ? "slow wake" : "timeout");
+  // The waiter claimed the tombstone the repair wrote and released the cell:
+  // pos 0 + capacity.
+  ok &= expect_true(q.cell(0).sequence.load() == Wide::kQueueCapacity &&
+                        q.cell(0).value.load() == shm_pubsub::detail::kTombstone,
+                    "hole_wake_repair/hole", "the hole was not filled");
+  ok &= all_blocks_free(topic, "hole_wake_repair");
+  return ok;
+}
+
+// Finding 2, publisher side: a kBlock publisher asleep on the group's space
+// word is woken by recover() once a cell has been freed without a wake, so
+// its message is queued without waiting for the publish timeout.
+bool hole_wake_repair_publisher() {
+  ScopedName name("pending_hole_wake_repair_pub");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = blocking_durable();
+  Wide::Subscriber sub(topic, w1);
+  WideRaw raw(o);
+  auto& rec = raw.region().groups[1];
+  require_exit(rec.queue.dequeue_pos.load() == 0 && rec.queue.enqueue_pos.load() == 0);
+  wide_publish(pub, 'b');
+  wide_publish(pub, 'c');
+  wide_publish(pub, 'd');
+  wide_publish(pub, 'e');
+  require_exit(rec.queue.enqueue_pos.load() - rec.queue.dequeue_pos.load() == Wide::kQueueCapacity);
+
+  Child blocked = wide_publish_blocking(o, 'X', 5000);
+  bool ok = wait_for_space_waiter(raw, 1, "hole_wake_repair_pub");
+  let_waiter_sleep();
+  const uint64_t space_gen_before = rec.space.generation.load();
+  // Free a cell without waking the sleeping publisher.
+  free_head_cell_without_waking(rec.queue);
+  require_exit(rec.queue.enqueue_pos.load() - rec.queue.dequeue_pos.load() ==
+               Wide::kQueueCapacity - 1);
+
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  shm_pubsub::RecoveryReport rep;
+  const Status status = topic.recover(&rep);
+  unsigned char queued = 0;
+  ok &= finish_publisher(blocked, queued);
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(status == Status::kOk, "hole_wake_repair_pub/status",
+                    shm_pubsub::to_string(status));
+  ok &= expect_true(rec.space.generation.load() > space_gen_before, "hole_wake_repair_pub/wake",
+                    "the publisher was not woken");
+  ok &= expect_true(queued == 1 && elapsed < 1500000000ULL, "hole_wake_repair_pub/publisher",
+                    queued == 1 ? "slow wake" : "timeout");
+  // The subscriber receives every message once, the blocked one last.
+  const std::string got = wide_drain_all(sub);
+  ok &= expect_true(got == "cdeX", "hole_wake_repair_pub/drain", got.c_str());
+  ok &= all_blocks_free(topic, "hole_wake_repair_pub");
+  return ok;
+}
+
+bool hole_wake_repair() {
+  bool ok = hole_wake_repair_reader();
+  ok &= hole_wake_repair_publisher();
+  return ok;
+}
+
+// Finding 2, reader side: the state a repairer leaves when it filled the
+// hole at the head and died before waking: repair_pending is clear, no slot
+// is dead and no row can be flushed, so collect_garbage() runs no recovery
+// and still has to wake the reader that sleeps on the filled hole.
+bool hole_wake_filler_dies_reader() {
+  ScopedName name("pending_hole_filler_read");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = durable();
+  Child waiter = wide_wait_receive_on_signal(o, w1, 5000);
+  wide_publish(pub, 'B');
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 1);
+  // Move B behind a hole at the head, so the reader goes to sleep on it.
+  const uint32_t b_cell = q.cell(0).value.load();
+  q.cell(1).value.store(b_cell, std::memory_order_relaxed);
+  q.cell(1).sequence.store(2, std::memory_order_release);
+  q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+  q.cell(0).sequence.store(0, std::memory_order_relaxed);
+  q.enqueue_pos.store(2, std::memory_order_release);
+
+  const char go = 'g';
+  require_exit(write(waiter.fd, &go, 1) == 1);
+  bool ok = wait_for_waiter(raw, 1, "hole_wake_filler");
+  let_waiter_sleep();
+  // The repairer wrote the tombstone and died before waking anyone.
+  q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+  q.cell(0).sequence.store(1, std::memory_order_release);
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "hole_wake_filler/request",
+                    "a repair request is pending");
+  ok &= expect_true(raw.occupied_rows() == 0, "hole_wake_filler/rows", "a pending row is occupied");
+
+  const uint64_t gen_before = q.wake.generation.load();
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  shm_pubsub::RecoveryReport rep;
+  const size_t reclaimed = topic.collect_garbage(&rep);
+  unsigned char got = 0;
+  ok &= finish_waiter(waiter, got);
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(reclaimed == 0 && !rep.full_repair, "hole_wake_filler/collect",
+                    "collect_garbage() ran a recovery");
+  ok &= expect_true(q.wake.generation.load() > gen_before, "hole_wake_filler/wake",
+                    "the reader was not woken");
+  ok &= expect_true(got == static_cast<unsigned char>('B') && elapsed < 1500000000ULL,
+                    "hole_wake_filler/waiter", got == 'B' ? "slow wake" : "timeout");
+  ok &= all_blocks_free(topic, "hole_wake_filler");
+  return ok;
+}
+
+// Finding 2, publisher side: the same state for a blocked publisher. The
+// cell it waits for has already been freed without a wake, repair_pending is
+// clear, no slot is dead and no row can be flushed, so collect_garbage()
+// runs no recovery and still has to wake it.
+bool hole_wake_filler_dies_publisher() {
+  ScopedName name("pending_hole_filler_pub");
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  const SubscriberOptions w1 = blocking_durable();
+  Wide::Subscriber sub(topic, w1);
+  WideRaw raw(o);
+  auto& rec = raw.region().groups[1];
+  require_exit(rec.queue.dequeue_pos.load() == 0 && rec.queue.enqueue_pos.load() == 0);
+  wide_publish(pub, 'b');
+  wide_publish(pub, 'c');
+  wide_publish(pub, 'd');
+  wide_publish(pub, 'e');
+  require_exit(rec.queue.enqueue_pos.load() - rec.queue.dequeue_pos.load() == Wide::kQueueCapacity);
+
+  Child blocked = wide_publish_blocking(o, 'X', 5000);
+  bool ok = wait_for_space_waiter(raw, 1, "hole_wake_filler_pub");
+  let_waiter_sleep();
+  // The repairer freed a cell and died before waking anyone.
+  free_head_cell_without_waking(rec.queue);
+  require_exit(rec.queue.enqueue_pos.load() - rec.queue.dequeue_pos.load() ==
+               Wide::kQueueCapacity - 1);
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "hole_wake_filler_pub/request",
+                    "a repair request is pending");
+  ok &= expect_true(raw.occupied_rows() == 0, "hole_wake_filler_pub/rows",
+                    "a pending row is occupied");
+
+  const uint64_t space_gen_before = rec.space.generation.load();
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  shm_pubsub::RecoveryReport rep;
+  const size_t reclaimed = topic.collect_garbage(&rep);
+  unsigned char queued = 0;
+  ok &= finish_publisher(blocked, queued);
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(reclaimed == 0 && !rep.full_repair, "hole_wake_filler_pub/collect",
+                    "collect_garbage() ran a recovery");
+  ok &= expect_true(rec.space.generation.load() > space_gen_before, "hole_wake_filler_pub/wake",
+                    "the publisher was not woken");
+  ok &= expect_true(queued == 1 && elapsed < 1500000000ULL, "hole_wake_filler_pub/publisher",
+                    queued == 1 ? "slow wake" : "timeout");
+  // The subscriber receives every message once, the blocked one last.
+  const std::string got = wide_drain_all(sub);
+  ok &= expect_true(got == "cdeX", "hole_wake_filler_pub/drain", got.c_str());
+  ok &= all_blocks_free(topic, "hole_wake_filler_pub");
+  return ok;
+}
+
+bool hole_wake_filler_dies() {
+  bool ok = hole_wake_filler_dies_reader();
+  ok &= hole_wake_filler_dies_publisher();
   return ok;
 }
 
@@ -3080,6 +3480,294 @@ bool recount_during_commit_hole(bool slotless) {
 bool recount_during_commit_hole_take() { return recount_during_commit_hole(false); }
 bool recount_during_commit_hole_collect() { return recount_during_commit_hole(true); }
 
+// Direct coverage of recount_units() Committed branch (return 0 path):
+// The flusher commits A's queue cell (sequence == pos + 1, no hole) and dies
+// at pending.after_enqueue before retiring the Committed row, while a dead
+// publisher slot still has kOpPublish on A. collect_garbage() reclaims the
+// dead publisher slot first, running recount_block(A) -> recount_units() on
+// the Committed row. Because the cell holds P+1 in both snapshots,
+// recount_units() returns 0 so the unit is not double-counted; flush then
+// retires the row and the message is delivered intact with zero leak.
+bool recount_committed_stably_committed() {
+  const char* tag = "recount_committed_stable";
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Raw raw(o);
+
+  Child holder = arm_holder(o);
+  Child publisher = stop_in_publish(o, 'A', "publish.before_release");
+  require_exit(wait_stopped(publisher));
+  release_holder(holder);
+  require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+  for (char c = 'B'; c <= 'E'; ++c) publish(pub, c);
+  require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+  kill_child(holder);
+  require_exit(topic.collect_garbage() >= 1);
+  const uint32_t a = raw.parked_block();
+  bool ok = refs_are(raw, a, 1, 1, 0, "parked with dead publisher bit");
+
+  Topic::Subscriber consumer(topic, durable());
+  Topic::ReadLoan loan;
+  require_exit(take_one(consumer, loan) == 'B');
+  loan.reset();
+
+  // Flusher commits A's cell (seq = pos + 1) and stops before retiring the row.
+  Child flusher = take_on_signal(o, "pending.after_enqueue");
+  const char go = 'g';
+  require_exit(write(flusher.fd, &go, 1) == 1);
+  require_exit(wait_stopped(flusher));
+  kill_child(flusher);
+  kill_child(publisher);
+
+  auto* row = raw.find_row(1, shm_pubsub::detail::kPendingCommitted);
+  ok &= expect_true(row != nullptr, tag, "the row is not Committed");
+  if (row != nullptr) {
+    const uint64_t pos = shm_pubsub::detail::pending_ticket_pos(row->ticket.load());
+    const uint64_t seq = raw.region().groups[1].queue.cell(pos).sequence.load();
+    ok &= expect_true(seq == pos + 1, tag, "cell is not stably committed");
+  }
+  ok &= expect_true(raw.region().repair_pending.load() == 0, tag, "unexpected repair_pending");
+
+  // Simulate the dead publisher's undelivered unit (+1) so recount_block(a)
+  // must actually decrement units from 2 -> 1 (proving recount_units() returns
+  // 0, not 1). collect_garbage() reclaims publisher slot 0 BEFORE
+  // flush_for_collect() and before full repair, so recount_block(a) runs while
+  // the Committed row is still live with seq == pos + 1.
+  raw.add_unit(a);
+  ok &= refs_are(raw, a, 2, 1, 0, "leaked publisher unit before recount");
+
+  shm_pubsub::RecoveryReport rep;
+  const size_t reclaimed = topic.collect_garbage(&rep);
+  ok &= expect_true(reclaimed >= 2, tag, "expected dead publisher and dead flusher reclaimed");
+  // The local recount itself must drop the extra unit; a later full repair
+  // must not be what normalises the count.
+  ok &= expect_true(rep.blocks_recounted == 1 && rep.states_repaired == 0 && rep.orphans_freed == 0,
+                    tag, "local recount did not remove the duplicate unit");
+  ok &= expect_true(raw.occupied_rows() == 0, tag, "Committed row was not retired");
+  ok &= refs_are(raw, a, 1, 0, 0, "exact refcount 1 (not double-counted)");
+  ok &= expect_true(raw.times_free(a) == 0, tag, "block freed early");
+
+  const std::string got = drain_all(consumer);
+  ok &= expect_true(got == "CDEA", tag, got.c_str());
+  ok &= refs_are(raw, a, 0, 0, 1, "released after consume");
+  ok &= recover_fixes(topic, 0, 0, tag);
+  ok &= free_blocks(topic) == Topic::kBlockCount;
+  return ok;
+}
+
+// Direct coverage of recount_units() Committed conservative return-1 paths:
+// (a) ticket cell is already consumed (seq != pos + 1) while recount_block()
+//     runs: recount_units() conservatively returns 1 so the block is not freed
+//     early; flush retires the row and recover() converges with zero leak.
+// (b) ticket group mismatches the row's state group while recount_block()
+//     runs: recount_units() hits the bad-ticket return-1 path, keeping the
+//     block out of the free list, and recover() reports Status::kCorrupted.
+bool recount_committed_consumed_and_bad_ticket() {
+  bool ok = true;
+
+  // Sub-case (a): consumed cell (seq != pos + 1) -> final `return 1;`
+  {
+    const char* tag = "recount_committed_consumed";
+    ScopedName name(tag);
+    const shm_pubsub::Options o = options_for(name);
+    Topic topic(o);
+    Topic::Publisher pub(topic);
+    Raw raw(o);
+
+    Child holder = arm_holder(o);
+    Child publisher = stop_in_publish(o, 'A', "publish.before_release");
+    require_exit(wait_stopped(publisher));
+    release_holder(holder);
+    require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+    for (char c = 'B'; c <= 'E'; ++c) publish(pub, c);
+    kill_child(holder);
+    require_exit(topic.collect_garbage() >= 1);
+    const uint32_t a = raw.parked_block();
+
+    Topic::Subscriber consumer(topic, durable());
+    Topic::ReadLoan loan;
+    require_exit(take_one(consumer, loan) == 'B');
+    loan.reset();
+
+    Child flusher = take_on_signal(o, "pending.after_enqueue");
+    const char go = 'g';
+    require_exit(write(flusher.fd, &go, 1) == 1);
+    require_exit(wait_stopped(flusher));
+    kill_child(flusher);
+    kill_child(publisher);
+
+    auto* row = raw.find_row(1, shm_pubsub::detail::kPendingCommitted);
+    ok &= expect_true(row != nullptr, tag, "row is not Committed");
+    if (row != nullptr) {
+      // Simulate the cell at pos having already been consumed (seq = pos + cap)
+      // before recount_block(a) runs, while the Committed row still exists.
+      auto& q = raw.region().groups[1].queue;
+      const uint64_t pos = shm_pubsub::detail::pending_ticket_pos(row->ticket.load());
+      // Drain C, D, E cleanly from raw queue head and consume pos so dequeue_pos == enqueue_pos.
+      for (uint64_t p = q.dequeue_pos.load(); p <= pos; ++p) {
+        q.cell(p).sequence.store(p + Topic::kQueueCapacity, std::memory_order_release);
+      }
+      q.dequeue_pos.store(pos + 1, std::memory_order_release);
+    }
+
+    // Artificial white-box state isolating recount_block(); B..E are left for
+    // the final recover(). Clear the dead flusher's kOpFlush activity so that
+    // collect_garbage() runs only
+    // recount_block(a) + flush_for_collect() without triggering full_repair,
+    // letting us directly observe the conservative count before recover().
+    for (uint32_t j = Topic::kMaxPublishers; j < Topic::kSlots; ++j) {
+      if (shm_pubsub::detail::activity_op(raw.region().slots[j].activity.load()) ==
+          shm_pubsub::detail::kOpFlush) {
+        raw.region().slots[j].activity.store(shm_pubsub::detail::kOpIdle,
+                                             std::memory_order_release);
+      }
+    }
+
+    // collect_garbage() runs recount_block(a) while the Committed row sees
+    // seq == pos + cap != pos + 1 -> recount_units() returns 1 (conservative),
+    // keeping A out of the free list even though the queue scan saw 0 refs.
+    // Then flush_for_collect() retires the Committed row.
+    shm_pubsub::RecoveryReport rep;
+    topic.collect_garbage(&rep);
+    ok &= expect_true(!rep.full_repair, tag, "unexpected full_repair");
+    ok &= expect_true(raw.occupied_rows() == 0, tag, "Committed row was not retired");
+    ok &= refs_are(raw, a, 1, 0, 0, "conservative unit kept A out of free list");
+    ok &= expect_true(raw.times_free(a) == 0, tag, "A freed early");
+
+    // Full recover() now sees 0 queue refs and 0 rows, converging cleanly with 0 leaks.
+    shm_pubsub::RecoveryReport full;
+    const Status st = topic.recover(&full);
+    ok &= expect_true(st == Status::kOk && full.inconsistencies == 0 &&
+                          topic.snapshot().free_list_consistent &&
+                          free_blocks(topic) == Topic::kBlockCount,
+                      tag, shm_pubsub::to_string(st));
+  }
+
+  // Sub-case (b): bad ticket group -> `pending_ticket_group(a.ticket) != g` `return 1;`
+  {
+    const char* tag = "recount_committed_bad_ticket";
+    ScopedName name(tag);
+    const shm_pubsub::Options o = options_for(name);
+    Topic topic(o);
+    Topic::Publisher pub(topic);
+    Raw raw(o);
+
+    Child holder = arm_holder(o);
+    Child publisher = stop_in_publish(o, 'A', "publish.before_release");
+    require_exit(wait_stopped(publisher));
+    release_holder(holder);
+    require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+    for (char c = 'B'; c <= 'E'; ++c) publish(pub, c);
+    kill_child(holder);
+    require_exit(topic.collect_garbage() >= 1);
+    const uint32_t a = raw.parked_block();
+
+    Topic::Subscriber consumer(topic, durable());
+    Topic::ReadLoan loan;
+    require_exit(take_one(consumer, loan) == 'B');
+    loan.reset();
+
+    Child flusher = take_on_signal(o, "pending.after_enqueue");
+    const char go = 'g';
+    require_exit(write(flusher.fd, &go, 1) == 1);
+    require_exit(wait_stopped(flusher));
+    kill_child(flusher);
+    kill_child(publisher);
+
+    auto* row = raw.find_row(1, shm_pubsub::detail::kPendingCommitted);
+    ok &= expect_true(row != nullptr, tag, "row is not Committed");
+    if (row != nullptr) {
+      const uint64_t pos = shm_pubsub::detail::pending_ticket_pos(row->ticket.load());
+      // Corrupt ticket group to 2 while state group remains 1.
+      row->ticket.store(shm_pubsub::detail::make_pending_ticket(2, pos), std::memory_order_release);
+    }
+
+    shm_pubsub::RecoveryReport rep;
+    topic.collect_garbage(&rep);
+    // recount_units() saw bad ticket group and returned 1 (plus 1 from the
+    // committed queue cell = 2 > observed 1); recount_block() only decrements,
+    // so units stay at 1 (never freed early) after the expected full
+    // kReclaimWaitNs (100 ms) of retries, and the full repair triggered by
+    // the unsettled recount reports kCorrupted while keeping the damaged row.
+    ok &= expect_true(rep.full_repair && rep.full_repair_status == Status::kCorrupted, tag,
+                      "expected full repair to report kCorrupted");
+    ok &= refs_are(raw, a, 1, 0, 0, "conservative count kept A out of free list");
+    ok &= expect_true(raw.times_free(a) == 0, tag, "A freed early");
+    ok &= expect_true(raw.find_row(1, shm_pubsub::detail::kPendingCommitted) != nullptr, tag,
+                      "damaged row was retired");
+
+    shm_pubsub::RecoveryReport full;
+    const Status st = topic.recover(&full);
+    ok &= expect_true(st == Status::kCorrupted && full.inconsistencies >= 1, tag,
+                      shm_pubsub::to_string(st));
+    ok &= expect_true(raw.times_free(a) == 0, tag, "A freed by corrupted recover");
+  }
+
+  return ok;
+}
+
+// End-to-end dead-commit recount (slotless collect_garbage() flusher dies at
+// pending.after_enqueue after committing A's cell while a publisher also died
+// mid-publish on A). collect_garbage() recounts A while the Committed row is
+// live, flushes the row, and runs the pending repair cleanly: A is neither
+// freed early nor leaked, and every message payload is delivered intact.
+bool recount_after_dead_commit() {
+  const char* tag = "recount_after_dead_commit";
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  Raw raw(o);
+
+  Child holder = arm_holder(o);
+  Child publisher = stop_in_publish(o, 'A', "publish.before_release");
+  require_exit(wait_stopped(publisher));
+  release_holder(holder);
+  require_exit(held_byte(holder) == static_cast<unsigned char>('A'));
+  for (char c = 'B'; c <= 'E'; ++c) publish(pub, c);
+  require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+  kill_child(holder);
+  require_exit(topic.collect_garbage() >= 1);
+  const uint32_t a = raw.parked_block();
+  bool ok = refs_are(raw, a, 1, 1, 0, "parked with dead publisher bit");
+
+  Topic::Subscriber consumer(topic, durable());
+  Topic::ReadLoan loan;
+  require_exit(take_one(consumer, loan) == 'B');
+  loan.reset();
+
+  // Slotless collect_garbage() commits A's cell and dies at pending.after_enqueue.
+  Child flusher = stop_in_collect(o, "pending.after_enqueue");
+  require_exit(wait_stopped(flusher));
+  kill_child(flusher);
+  kill_child(publisher);
+
+  ok &= expect_true(raw.find_row(1, shm_pubsub::detail::kPendingCommitted) != nullptr, tag,
+                    "row is not Committed");
+  ok &= refs_are(raw, a, 1, 1, 0, "committed with dead publisher bit");
+  ok &= expect_true(raw.times_free(a) == 0, tag, "freed before collect");
+
+  // collect_garbage() reclaims publisher (recount_block -> recount_units on
+  // Committed row), flushes the Committed row, and clears repair_pending.
+  shm_pubsub::RecoveryReport rep;
+  topic.collect_garbage(&rep);
+  ok &= expect_true(rep.blocks_recounted == 1 && rep.states_repaired == 0 && rep.orphans_freed == 0,
+                    tag, "local recount did not count the committed block correctly");
+  ok &= expect_true(raw.occupied_rows() == 0, tag, "Committed row survived collect");
+  ok &= expect_true(raw.region().repair_pending.load() == 0, tag, "repair_pending remained set");
+  ok &= refs_are(raw, a, 1, 0, 0, "exact refcount 1 after dead-commit recount");
+  ok &= expect_true(raw.times_free(a) == 0, tag, "block freed early");
+
+  const std::string got = drain_all(consumer);
+  ok &= expect_true(got == "CDEA", tag, got.c_str());
+  ok &= refs_are(raw, a, 0, 0, 1, "released after drain");
+  ok &= recover_fixes(topic, 0, 0, tag);
+  ok &= free_blocks(topic) == Topic::kBlockCount;
+  return ok;
+}
+
 // S7 row: a reclaimer dies at pending.after_arm, before forget_loan(). The row
 // is Armed and owns the unit, and the dead member's loan table still names A.
 // The next reclamation clears the residual loan without delivering A twice.
@@ -3306,8 +3994,14 @@ const Case kCases[] = {
     {"damage_resolve_queues_corrupted", damage_resolve_queues_corrupted, nullptr},
     {"damage_repair_before_commit", damage_repair_before_commit, nullptr},
     {"damage_committed_row_beyond_enqueue_pos", damage_committed_row_beyond_enqueue_pos, nullptr},
+    {"damage_committed_row_invalid_block_committed", damage_committed_row_invalid_block_committed,
+     nullptr},
+    {"damage_committed_row_invalid_block_consumed", damage_committed_row_invalid_block_consumed,
+     nullptr},
     {"wake_reclaim_after_tombstone", wake_reclaim_after_tombstone, nullptr},
     {"wake_recovery_compensates", wake_recovery_compensates, nullptr},
+    {"hole_wake_repair", hole_wake_repair, nullptr},
+    {"hole_wake_filler_dies", hole_wake_filler_dies, nullptr},
     {"takeover_after_match_with_room", takeover_after_match_with_room, nullptr},
     {"takeover_after_match_queue_full", takeover_after_match_queue_full, nullptr},
     {"collect_alone_reclaims_cell_clear_crash", collect_alone_reclaims_cell_clear_crash, nullptr},
@@ -3336,6 +4030,10 @@ const Case kCases[] = {
     {"full_rollback_wakes", full_rollback_wakes, nullptr},
     {"recount_during_commit_hole_take", recount_during_commit_hole_take, nullptr},
     {"recount_during_commit_hole_collect", recount_during_commit_hole_collect, nullptr},
+    {"recount_committed_stably_committed", recount_committed_stably_committed, nullptr},
+    {"recount_committed_consumed_and_bad_ticket", recount_committed_consumed_and_bad_ticket,
+     nullptr},
+    {"recount_after_dead_commit", recount_after_dead_commit, nullptr},
     {"park_crash_after_arm", park_crash_after_arm, nullptr},
     {"park_crash_before_discard", park_crash_before_discard, nullptr},
     {"park_crash_after_resume_parks", park_crash_after_resume_parks, nullptr},

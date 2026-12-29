@@ -80,9 +80,16 @@ every process and rebuild the region when moving to layout 12.
 - `repair()` now rejects a `Committed` row whose ticket names a position at or
   past the group queue's `enqueue_pos`, and `resolve_queues()`/`repair()` report a
   mismatched ticket group or an out-of-range cell as persistent damage instead of
-  counting or overwriting it. `recover()` and `collect_garbage()` wake readers and
-  blocked publishers on every return path, including when a filler died before
-  its wake-up.
+  counting or overwriting it. For a `Committed` row, `help_finish()` (also used by
+  `discard_pending()`), `has_flushable()` and `repair()` require a valid block id
+  and a ticket position below `enqueue_pos`. A damaged row is left in place for
+  `repair()` to report as `kCorrupted` rather than being retired.
+- `recover()` and `collect_garbage()` wake readers and blocked publishers on
+  every return path. `collect_garbage()` previously woke them when it reclaimed a
+  slot or ran a full repair; it now also wakes when it runs no full repair, so a
+  recovery that filled queue holes and died before its wake-up no longer leaves
+  readers and blocked publishers asleep. With no waiters a wake is a `seq_cst`
+  fence and a relaxed load, with no system call.
 - A non-durable group is closed, and its epoch advanced, when the reclaimer confirms
   every member is dead, before the dead slot is freed. The backlog and a hold that
   was waiting to be requeued are then discarded (`GroupInfo::discarded`). A member
