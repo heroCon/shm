@@ -84,6 +84,21 @@ every process and rebuild the region when moving to layout 12.
   `discard_pending()`), `has_flushable()` and `repair()` require a valid block id
   and a ticket position below `enqueue_pos`. A damaged row is left in place for
   `repair()` to report as `kCorrupted` rather than being retired.
+- An `Armed` or `Flushing` pending row whose cell is `kNoEntry` or names a block
+  id out of range is now treated as persistent damage, like a damaged `Committed`
+  row. `flush_row()` (also reached from `take()` and `collect_garbage()`),
+  `has_flushable()` and `discard_pending()` (also used when a non-durable group is
+  closed) leave such a row unchanged instead of clearing it and requesting a
+  repair, and do not open the flush journal for it. `repair()` reports it as
+  `kCorrupted`, so `recover()` keeps returning `kCorrupted` while the row exists.
+  The row keeps occupying its pending entry, and the queue-unit it may own is not
+  reclaimed; rebuild the region to clear it. A damaged row does not stop other
+  healthy rows from being flushed or discarded. While such a row exists,
+  `recover()` repairs nothing else, so leaks from other crashes can accumulate
+  until the region is rebuilt. `resume_parks()` still clears a damaged
+  `Published` row: if `recover()` finds it, that call reports `kCorrupted`; if
+  `collect_garbage()` finds it, the row is cleared without reporting
+  `kCorrupted`. Later calls have no row left to report.
 - `recover()` and `collect_garbage()` wake readers and blocked publishers on
   every return path. `collect_garbage()` previously woke them when it reclaimed a
   slot or ran a full repair; it now also wakes when it runs no full repair, so a

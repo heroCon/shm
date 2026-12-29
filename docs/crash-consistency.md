@@ -115,6 +115,20 @@ position agree with the committed cell. The row must also name a valid block, an
 ticket position must be below `enqueue_pos`; otherwise the row is preserved and an
 explicit `recover()` reports `kCorrupted`.
 
+The same holds for a parked row that has not been committed yet. An `Armed` or
+`Flushing` row whose cell is `kNoEntry` or names a block id out of range is damage:
+`flush_row()`, `has_flushable()` and `discard_pending()` (including the discard when
+a non-durable group is closed) leave it unchanged, and `repair()` reports it as
+`kCorrupted`. The check happens before the flush journal is opened and before the
+row's state changes, so polling an empty queue that only has such a row writes
+nothing. The row keeps its pending entry, and the queue-unit it may own is not
+reclaimed, until the region is rebuilt; other healthy rows are still flushed or
+discarded. While such a row exists, `recover()` repairs nothing else, so leaks from
+other crashes can accumulate until the region is rebuilt. `resume_parks()` still
+clears a damaged `Published` row: if `recover()` finds it, that call reports
+`kCorrupted`; if `collect_garbage()` finds it, the row is cleared without reporting
+`kCorrupted`. Later calls have no row left to report.
+
 `recover()`:
 
 1. takes the maintenance lock byte. If anyone else is flushing it returns `kBusy` without
@@ -301,6 +315,9 @@ These are known and deliberate; none silently loses capacity.
   newer row because every transition compares the full `state`.
 - **Lost wake-ups.** A publisher killed after enqueueing but before waking a reader
   delays that reader until the next publish, `stop()`, or its timeout.
+  A repairer that filled a queue hole and died before waking is compensated:
+  `recover()` and `collect_garbage()` wake readers and blocked publishers on every
+  return path, including a collection that runs no full repair.
 - **Lost messages.** Private subscribers and at-most-once groups do not get the message
   a dead endpoint was publishing or taking. An at-least-once group puts a message a
   dead member had claimed or was holding back on the group queue; a crash in the middle

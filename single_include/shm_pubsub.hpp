@@ -2713,7 +2713,9 @@ class Topic {
     } else {
       // W3 + W4: recover_locked() wakes waiters on every return path, so a
       // collect that runs no recovery must do the same itself. An earlier
-      // recoverer may have cleared repair_pending and died before waking.
+      // recoverer may have cleared repair_pending and died before waking. The
+      // wake_after_recovery() call starts with a seq_cst fence, so this is
+      // not only relaxed loads.
       wake_after_recovery();
     }
     if (report) *report = rep;
@@ -2761,8 +2763,9 @@ class Topic {
   Status recover_locked(RecoveryReport* report, uint64_t wait_ns = kReclaimWaitNs) {
     const Status status = recover_locked_body(report, wait_ns);
     // W3 + W4: every return path compensates for a repairer that died after
-    // modifying shared state and before waking waiters. Without waiters this
-    // is only relaxed loads.
+    // modifying shared state and before waking waiters. Each wake takes a
+    // seq_cst fence and then reads its wake word with a relaxed load; without
+    // waiters it makes no system call.
     wake_after_recovery();
     return status;
   }
@@ -3366,7 +3369,9 @@ class Topic {
   }
 
   // W3 + W4: every recovery return wakes all readers and space waiters
-  // unconditionally. Without waiters these are only relaxed loads.
+  // unconditionally. Each wake (readers and space waiters) takes a seq_cst
+  // fence that orders all state changes before its wake word read; without
+  // waiters the reads themselves are relaxed.
   void wake_after_recovery() {
     for (uint32_t g = 1; g <= kMaxGroups; ++g) {
       wake_readers(group(g).queue);
@@ -3425,6 +3430,15 @@ class Topic {
   bool at_least_once(uint32_t g) {
     return detail::policy_delivery(group(g).policy.load(std::memory_order_relaxed)) ==
            static_cast<uint32_t>(Delivery::kAtLeastOnce);
+  }
+
+  // A pending row whose cell names no block cannot be counted, so it is
+  // damage: repair() reports it as kCorrupted. No flush, discard or finish
+  // path may modify such a row, whatever its phase; the row and the unit it
+  // may own stay until the region is rebuilt. Shared by flush_row(),
+  // has_flushable() and discard_pending(); repair() keeps its own copy.
+  static bool pending_cell_damaged(uint32_t cell) {
+    return cell == detail::kNoEntry || detail::cell_block(cell) >= kBlockIds;
   }
 
   static uint64_t pending_empty(uint64_t state) {
@@ -3500,6 +3514,13 @@ class Topic {
     return true;
   }
 
+  // Documented difference from flush_row()/discard_pending(): resume_parks()
+  // still clears a Published row whose cell names no block or whose group is
+  // out of range. Such a row is never the result of a torn write; it is
+  // persistent damage, and the reclamation sets `corrupted_here` and requests a
+  // repair. Only recover_locked_body() reads `corrupted_here` and reports
+  // kCorrupted; collect_locked() does not, and its full repair no longer sees
+  // the cleared row.
   // Resolves the rows slot i owned when it died (protocol 2). Claimed rows and
   // Published rows whose holder bit is still set go back to Empty, leaving the
   // holder bit and loan for requeue_held(); a Published row whose holder bit is
@@ -3618,6 +3639,15 @@ class Topic {
     const uint32_t phase = detail::pending_phase(s);
     if (phase == detail::kPendingCommitted) return help_finish(k, g, s);
     if (phase != detail::kPendingArmed && phase != detail::kPendingFlushing) return kFlushSkip;
+    // S4: a damaged row is left for repair() to report. The cell is read and
+    // validated before the journal is opened and before the CAS: a take() that
+    // finds only a damaged row must not write the activity word, or an empty
+    // poll would keep recover() from observing a quiescent snapshot. `cell` is
+    // only written while the row is Claimed, and every claim bumps the
+    // generation, so a successful CAS proves this value belongs to this
+    // generation.
+    const uint32_t cell = row.cell.load(std::memory_order_acquire);
+    if (pending_cell_damaged(cell)) return kFlushSkip;
     // The journal or kFlushByte must be visible before the acquire CAS.
     if (journal) journal->open();
     const uint64_t mine = detail::make_pending_state(detail::pending_gen(s) + 1,
@@ -3628,20 +3658,9 @@ class Topic {
       return kFlushSkip;
     }
     SHM_PUBSUB_FAULT_POINT("pending.before_temp_ref");
-    const uint32_t cell = row.cell.load(std::memory_order_acquire);
     const uint64_t ticket = row.ticket.load(std::memory_order_acquire);
     SHM_PUBSUB_FAULT_POINT("pending.before_enqueue");
     if (row.state.load(std::memory_order_acquire) != mine) return kFlushLost;
-    const uint32_t id = detail::cell_block(cell);
-    if (id >= kBlockIds) {
-      // Corrupt cell: clear the row without touching any block.
-      uint64_t exp = mine;
-      if (row.state.compare_exchange_strong(exp, pending_empty(mine), std::memory_order_acq_rel,
-                                            std::memory_order_relaxed)) {
-        request_repair();
-      }
-      return kFlushSkip;
-    }
     SHM_PUBSUB_FAULT_POINT("pending.after_match");
     auto decide = [&](uint64_t pos) {
       uint64_t t = ticket;
@@ -3724,6 +3743,9 @@ class Topic {
     if (woke) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
       Publisher::wake(region_->groups[g].queue.wake, INT_MAX);
+      // Not in kFaultPoints: only a dedicated test reaches it, to stop between
+      // this wake and any later one. A no-op in normal builds.
+      SHM_PUBSUB_FAULT_POINT("pending.after_flush_wake");
     }
   }
 
@@ -3755,10 +3777,17 @@ class Topic {
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
       const uint64_t state = states[k].load(std::memory_order_acquire);
       const uint32_t phase = detail::pending_phase(state);
-      if (phase == detail::kPendingArmed || phase == detail::kPendingFlushing) return true;
-      if (phase != detail::kPendingCommitted) continue;
       const uint32_t g = detail::pending_group(state);
       if (g < 1 || g > kMaxGroups) continue;
+      if (phase == detail::kPendingArmed || phase == detail::kPendingFlushing) {
+        // S4, as in flush_row(): a damaged row is not flushable and is left
+        // for repair() to report.
+        if (pending_cell_damaged(region_->pending.cell[k].load(std::memory_order_acquire))) {
+          continue;
+        }
+        return true;
+      }
+      if (phase != detail::kPendingCommitted) continue;
       const uint64_t ticket = region_->pending.ticket[k].load(std::memory_order_acquire);
       if (detail::pending_ticket_group(ticket) != g) continue;
       // Row 2, as in help_finish() and repair(): an invalid block id is
@@ -3782,7 +3811,8 @@ class Topic {
   // incarnation has ended, and finishes Committed rows whose cell is already
   // committed. A Committed row whose cell is still a hole is left for repair; a
   // published row still belongs to a slot holder, whose reclamation resumes or
-  // discards it.
+  // discards it. A row whose cell names no block is damage and is left intact
+  // in every phase.
   void discard_pending(uint32_t g) {
     bool woke = false;
     for (uint32_t k = 0; k < kMaxSubscribers * kLoanEntries; ++k) {
@@ -3796,18 +3826,18 @@ class Topic {
       if (phase != detail::kPendingArmed && phase != detail::kPendingFlushing) continue;
       auto entry = region_->pending[k];
       const uint32_t cell = entry.cell.load(std::memory_order_acquire);
+      // S4, as in flush_row(): a damaged row is not discarded either. No
+      // repair request is raised for it: the request could never be cleared
+      // while the row stays, so every collect would run a full repair.
+      if (pending_cell_damaged(cell)) continue;
       const uint32_t id = detail::cell_block(cell);
       SHM_PUBSUB_FAULT_POINT("pending.before_discard");
       if (!entry.state.compare_exchange_strong(
               state, pending_empty(state), std::memory_order_acq_rel, std::memory_order_relaxed)) {
         continue;
       }
-      if (id < kBlockIds) {
-        release_bits(id, detail::kQueueUnit);
-        region_->groups[g].discarded.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        request_repair();
-      }
+      release_bits(id, detail::kQueueUnit);
+      region_->groups[g].discarded.fetch_add(1, std::memory_order_relaxed);
     }
     if (woke) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
