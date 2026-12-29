@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "test_util.hpp"
 
@@ -256,6 +257,25 @@ class RawT {
                             std::memory_order_acq_rel);
   }
   uint64_t holders(uint32_t id) const { return state(id) & shm_pubsub::detail::kHolderMask; }
+  // The first payload byte of block `id`.
+  char payload(uint32_t id) const {
+    const char* blocks =
+        reinterpret_cast<const char*>(region_) + shm_pubsub::detail::blocks_offset<Config>();
+    return blocks[static_cast<size_t>(id) * Config::kBlockSize +
+                  sizeof(shm_pubsub::detail::BlockHeader)];
+  }
+  // The active slot whose owner is `pid`, or the slot count when there is none.
+  uint32_t slot_of_pid(pid_t pid) const {
+    const uint32_t slots = Config::kMaxPublishers + Config::kMaxSubscribers;
+    for (uint32_t i = 0; i < slots; ++i) {
+      if (region_->slots[i].pid.load(std::memory_order_relaxed) == static_cast<uint32_t>(pid) &&
+          shm_pubsub::detail::lifecycle_state(region_->slots[i].lifecycle.load(
+              std::memory_order_acquire)) == shm_pubsub::detail::kSlotActive) {
+        return i;
+      }
+    }
+    return slots;
+  }
   // How often the free list names `id`; 1000 when the list itself is broken.
   uint32_t times_free(uint32_t id) const {
     uint32_t n = 0;
@@ -2639,6 +2659,1165 @@ bool damage_committed_row_invalid_block_consumed() {
   return ok;
 }
 
+// ---- PR-0.6 Part A (S4): damaged Armed/Flushing rows ----------------------
+
+// The pending table as three parallel arrays, so a test can address one row's
+// words directly (region_->pending[k] only hands out a view by value).
+template <class Config>
+struct RawRow {
+  using Region = shm_pubsub::detail::Region<Config>;
+  explicit RawRow(Region& region)
+      : state(region.pending.state), ticket(region.pending.ticket), cell(region.pending.cell) {}
+  uint32_t rows() const {
+    return Config::kMaxSubscribers * shm_pubsub::detail::loan_entries<Config>();
+  }
+  uint32_t index_of(uint32_t group, uint32_t phase) const {
+    for (uint32_t k = 0; k < rows(); ++k) {
+      const uint64_t s = state[k].load(std::memory_order_acquire);
+      if (shm_pubsub::detail::pending_group(s) == group &&
+          shm_pubsub::detail::pending_phase(s) == phase) {
+        return k;
+      }
+    }
+    return rows();
+  }
+  std::atomic<uint64_t>* state;
+  std::atomic<uint64_t>* ticket;
+  std::atomic<uint32_t>* cell;
+};
+
+// A parked row in `phase` whose cell names no block. `bad_cell` is kNoEntry or
+// a cell with an out-of-range block id. The row must survive every driver
+// untouched: a subscriber's take(), collect_garbage() (has_flushable()), a
+// non-durable group's discard_pending() and recover(), which must report
+// kCorrupted with the row still in place.
+bool damaged_parked_row_stays(const char* tag, uint32_t phase, uint32_t bad_cell,
+                              bool non_durable) {
+  ParkedRoom s(tag);
+  Raw& raw = s.raw;
+  auto& q = raw.region().groups[1].queue;
+  bool ok = true;
+  // A was dequeued at position 0; B was taken by the consumer; C..E are queued.
+  require_exit(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 5);
+  RawRow<PendingConfig> table(raw.region());
+  const uint32_t k = table.index_of(1, shm_pubsub::detail::kPendingArmed);
+  require_exit(k < table.rows() && shm_pubsub::detail::cell_block(table.cell[k].load()) == s.a);
+  require_exit(refs_are(raw, s.a, 1, 0, 0, tag));
+  const uint64_t armed = table.state[k].load(std::memory_order_acquire);
+  const uint64_t bad_state =
+      shm_pubsub::detail::make_pending_state(shm_pubsub::detail::pending_gen(armed), phase, 0, 1);
+  table.cell[k].store(bad_cell, std::memory_order_release);
+  table.state[k].store(bad_state, std::memory_order_release);
+  if (non_durable) {
+    raw.region().groups[1].policy.fetch_and(~(1u << 4));
+    require_exit(!s.topic.snapshot().group(1)->durable);
+  }
+  // take(): a durable member flushes first and must skip the damaged row.
+  if (!non_durable) {
+    Topic::ReadLoan loan;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      const char c = take_one(*s.consumer, loan);
+      if (c == 0) break;
+      loan.reset();
+    }
+    require_exit(q.dequeue_pos.load() == 5 && q.enqueue_pos.load() == 5);
+  }
+  // Baselines are taken after the queue is drained: every step below must
+  // leave these values alone.
+  const uint32_t free_before = free_blocks(s.topic);
+  const uint64_t redelivered_before = s.topic.snapshot().group(1)->redelivered;
+  const uint64_t discarded_before = s.topic.snapshot().group(1)->discarded;
+  const uint64_t dequeue_before = q.dequeue_pos.load();
+  const uint64_t enqueue_before = q.enqueue_pos.load();
+  const uint64_t activity_before = raw.region().slots[s.consumer->slot()].activity.load();
+
+  auto unchanged = [&](const char* step) {
+    const std::string where = std::string(tag) + "/" + step;
+    bool same = expect_true(table.state[k].load() == bad_state && table.cell[k].load() == bad_cell,
+                            where.c_str(), "the row was modified");
+    same &= refs_are(raw, s.a, 1, 0, 0, where.c_str());
+    same &= expect_true(free_blocks(s.topic) == free_before, where.c_str(), "a block was freed");
+    same &= expect_true(
+        q.dequeue_pos.load() == dequeue_before && q.enqueue_pos.load() == enqueue_before,
+        where.c_str(), "the queue positions moved");
+    same &= expect_true(s.topic.snapshot().group(1)->redelivered == redelivered_before &&
+                            s.topic.snapshot().group(1)->discarded == discarded_before,
+                        where.c_str(), "the row was counted as retired");
+    same &= expect_true(s.requests() == 0, where.c_str(), "a repair request was left");
+    return same;
+  };
+
+  s.topic.collect_garbage();
+  ok &= unchanged("collect");
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    shm_pubsub::RecoveryReport report;
+    const Status status = s.topic.recover(&report);
+    ok &= expect_true(status == Status::kCorrupted && report.inconsistencies >= 1, tag,
+                      shm_pubsub::to_string(status));
+    ok &= unchanged(attempt == 0 ? "recover1" : "recover2");
+  }
+  // The empty poll that ended the take loop, and every poll since, must not
+  // have opened the flush journal.
+  ok &= expect_true(raw.region().slots[s.consumer->slot()].activity.load() == activity_before, tag,
+                    "an empty take() wrote the activity word");
+  return ok;
+}
+
+bool damage_armed_row_invalid_block() {
+  bool ok = damaged_parked_row_stays("pending_damage_armed_none", shm_pubsub::detail::kPendingArmed,
+                                     shm_pubsub::detail::kNoEntry, false);
+  ok &= damaged_parked_row_stays("pending_damage_armed_range", shm_pubsub::detail::kPendingArmed,
+                                 out_of_range_cell(), false);
+  return ok;
+}
+
+bool damage_flushing_row_invalid_block() {
+  bool ok =
+      damaged_parked_row_stays("pending_damage_flushing_none", shm_pubsub::detail::kPendingFlushing,
+                               shm_pubsub::detail::kNoEntry, false);
+  ok &= damaged_parked_row_stays("pending_damage_flushing_range",
+                                 shm_pubsub::detail::kPendingFlushing, out_of_range_cell(), false);
+  return ok;
+}
+
+// A non-durable group's discard_pending() leaves a damaged Armed or Flushing
+// row alone too (the same has_flushable() gate reaches it through
+// collect_garbage(), and flush_all_pending() through recover()).
+bool damage_nondurable_parked_row_stays() {
+  bool ok = damaged_parked_row_stays("pending_damage_nd_armed", shm_pubsub::detail::kPendingArmed,
+                                     shm_pubsub::detail::kNoEntry, true);
+  ok &= damaged_parked_row_stays("pending_damage_nd_flushing", shm_pubsub::detail::kPendingFlushing,
+                                 out_of_range_cell(), true);
+  return ok;
+}
+
+// I-D3: a damaged row does not stop a healthy row behind it. The damaged row
+// is parked first (row 0) and a second hold is parked after it (row 1); a
+// take() must flush the healthy row, and recover() must report the damage
+// without touching either row.
+bool damage_row_does_not_block_healthy_row() {
+  ScopedName name("pending_damage_healthy");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  bool ok = true;
+  // Two holders take A and B and die; C..F fill the queue. The reclamation
+  // parks A first, then B: park_loan() takes the first empty row.
+  Child first = arm_holder(o);
+  Child second = arm_holder(o);
+  // The holders take one message each, strictly in turn: they compete for
+  // the same queue, so the first one's byte is read before B is published.
+  publish(pub, 'A');
+  release_holder(first);
+  require_exit(held_byte(first) == static_cast<unsigned char>('A'));
+  publish(pub, 'B');
+  release_holder(second);
+  require_exit(held_byte(second) == static_cast<unsigned char>('B'));
+  const std::string backlog = fill_queue(pub);
+  require_exit(backlog == std::string("BCDE"));
+  require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+  kill_child(first);
+  kill_child(second);
+  require_exit(topic.collect_garbage() >= 2);
+  Raw raw(o);
+  RawRow<PendingConfig> table(raw.region());
+  const uint32_t k0 = table.index_of(1, shm_pubsub::detail::kPendingArmed);
+  require_exit(k0 == 0);
+  const uint32_t a = shm_pubsub::detail::cell_block(table.cell[0].load());
+  const uint32_t b = shm_pubsub::detail::cell_block(table.cell[1].load());
+  require_exit(a != b);
+  const uint64_t armed = table.state[0].load(std::memory_order_acquire);
+  const uint64_t bad_state = shm_pubsub::detail::make_pending_state(
+      shm_pubsub::detail::pending_gen(armed), shm_pubsub::detail::kPendingArmed, 0, 1);
+  const uint64_t armed_b = table.state[1].load(std::memory_order_acquire);
+  require_exit(shm_pubsub::detail::pending_phase(armed_b) == shm_pubsub::detail::kPendingArmed);
+  table.cell[0].store(shm_pubsub::detail::kNoEntry, std::memory_order_release);
+  table.state[0].store(bad_state, std::memory_order_release);
+  const auto damaged_untouched = [&](const char* step) {
+    return expect_true(
+        table.state[0].load() == bad_state && table.cell[0].load() == shm_pubsub::detail::kNoEntry,
+        step, "the damaged row was modified");
+  };
+
+  // The first take() finds the queue full (B..E at positions 2..5): the
+  // healthy row rolls back to Armed and B is taken, which frees one cell.
+  Topic::Subscriber consumer(topic, durable());
+  Topic::ReadLoan loan;
+  require_exit(take_one(consumer, loan) == 'B');
+  loan.reset();
+  ok &= damaged_untouched("damage_healthy/take1");
+  ok &= expect_true(
+      shm_pubsub::detail::pending_phase(table.state[1].load()) == shm_pubsub::detail::kPendingArmed,
+      "damage_healthy/rollback", "the healthy row did not roll back to Armed");
+  ok &= expect_true(topic.snapshot().group(1)->redelivered == 0, "damage_healthy/redelivered1",
+                    "a redelivery was counted");
+  // The second take() skips the damaged row without stopping the scan and
+  // flushes the healthy row behind it into the freed cell.
+  require_exit(take_one(consumer, loan) == 'C');
+  loan.reset();
+  ok &= damaged_untouched("damage_healthy/take2");
+  // flush_row() bumps the generation each time it takes the row over: once
+  // for the attempt the full queue rolled back, once for the flush.
+  const uint64_t after_b = table.state[1].load();
+  ok &= expect_true(
+      shm_pubsub::detail::pending_phase(after_b) == shm_pubsub::detail::kPendingEmpty &&
+          shm_pubsub::detail::pending_gen(after_b) == shm_pubsub::detail::pending_gen(armed_b) + 2,
+      "damage_healthy/healthy", "the healthy row was not flushed");
+  ok &= expect_true(topic.snapshot().group(1)->redelivered == 1, "damage_healthy/redelivered2",
+                    "the healthy row was not counted once");
+  ok &= refs_are(raw, a, 1, 0, 0, "damage_healthy/damaged");
+  ok &= refs_are(raw, b, 1, 0, 0, "damage_healthy/healthy");
+
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kCorrupted && report.inconsistencies >= 1,
+                    "damage_healthy/status", shm_pubsub::to_string(status));
+  ok &= damaged_untouched("damage_healthy/recover");
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "damage_healthy/request",
+                    "a repair request was left");
+  // B and C were taken, then D and E, then the flushed hold: every message
+  // arrived once.
+  std::string got("BC");
+  got += drain_all(consumer);
+  ok &= expect_true(got == std::string("BCDEB"), "damage_healthy/drain", got.c_str());
+  ok &= refs_are(raw, b, 0, 0, 1, "damage_healthy/after");
+  return ok;
+}
+
+// An empty queue and a damaged row: repeated take() calls must write nothing
+// to shared memory. A take() that opened its flush journal would bump the
+// slot's activity counter and keep recover() from observing a quiescent
+// snapshot.
+bool damage_take_writes_nothing() {
+  ScopedName name("pending_damage_quiet");
+  const shm_pubsub::Options o = options_for(name);
+  Topic topic(o);
+  Topic::Publisher pub(topic);
+  bool ok = true;
+  // A is parked behind a full queue; the row is then damaged by hand and the
+  // queue is drained, so the table holds one damaged row and nothing else.
+  std::string expect;
+  std::string backlog;
+  park_a(o, topic, pub, expect, backlog);
+  Raw raw(o);
+  const uint32_t a = raw.parked_block();
+  RawRow<PendingConfig> table(raw.region());
+  const uint32_t k = table.index_of(1, shm_pubsub::detail::kPendingArmed);
+  require_exit(k < table.rows());
+  const uint64_t armed = table.state[k].load(std::memory_order_acquire);
+  const uint64_t bad_state = shm_pubsub::detail::make_pending_state(
+      shm_pubsub::detail::pending_gen(armed), shm_pubsub::detail::kPendingArmed, 0, 1);
+  table.cell[k].store(shm_pubsub::detail::kNoEntry, std::memory_order_release);
+  table.state[k].store(bad_state, std::memory_order_release);
+  Topic::Subscriber consumer(topic, durable());
+  const std::string got = drain_all(consumer);
+  require_exit(got == std::string("BCDE"));
+  require_exit(raw.region().groups[1].queue.dequeue_pos.load() == 5);
+  require_exit(refs_are(raw, a, 1, 0, 0, "damage_quiet/parked"));
+
+  const uint64_t activity_before = raw.region().slots[consumer.slot()].activity.load();
+  const uint64_t state_before = table.state[k].load();
+  const uint64_t ticket_before = table.ticket[k].load();
+  const uint32_t cell_before = table.cell[k].load();
+  const uint64_t enqueue_before = raw.region().groups[1].queue.enqueue_pos.load();
+  const uint64_t dequeue_before = raw.region().groups[1].queue.dequeue_pos.load();
+  const uint32_t free_before = free_blocks(topic);
+  const uint64_t redelivered_before = topic.snapshot().group(1)->redelivered;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    Topic::ReadLoan loan;
+    ok &= expect_true(consumer.take(loan) == Status::kWouldBlock, "damage_quiet/take",
+                      "a message was returned");
+  }
+  ok &= expect_true(raw.region().slots[consumer.slot()].activity.load() == activity_before,
+                    "damage_quiet/activity", "an empty take() wrote the activity word");
+  ok &= expect_true(table.state[k].load() == state_before &&
+                        table.ticket[k].load() == ticket_before &&
+                        table.cell[k].load() == cell_before,
+                    "damage_quiet/row", "the row was modified");
+  ok &= expect_true(raw.region().groups[1].queue.enqueue_pos.load() == enqueue_before &&
+                        raw.region().groups[1].queue.dequeue_pos.load() == dequeue_before,
+                    "damage_quiet/positions", "the queue positions moved");
+  ok &= expect_true(free_blocks(topic) == free_before &&
+                        topic.snapshot().group(1)->redelivered == redelivered_before,
+                    "damage_quiet/counters", "a block or a counter changed");
+  // The damaged row holds the only trace of A's unit: repair() must not free
+  // the block and must report the damage.
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kCorrupted && report.inconsistencies >= 1,
+                    "damage_quiet/status", shm_pubsub::to_string(status));
+  ok &= expect_true(table.state[k].load() == state_before, "damage_quiet/recover_row",
+                    "recover() modified the row");
+  ok &= refs_are(raw, a, 1, 0, 0, "damage_quiet/refs");
+  ok &= expect_true(free_blocks(topic) == free_before, "damage_quiet/free",
+                    "the parked block was freed");
+  ok &= expect_true(raw.region().repair_pending.load() == 0, "damage_quiet/request",
+                    "a repair request was left");
+  return ok;
+}
+
+// ---- PR-0.6 Part B (S5): non-durable discard keeps a damaged Committed row --
+
+// A non-durable group with a Committed row whose ticket is valid and whose
+// target cell is no longer a hole, but whose cell names no block. No public
+// call produces such a row, so it is parked under a durable policy and then
+// edited in place. discard_pending() must leave it for repair() to report.
+struct NondurableDamaged {
+  NondurableDamaged(const char* tag, uint32_t bad)
+      : name(tag),
+        o(options_for(name)),
+        topic(o),
+        pub(topic),
+        raw(o),
+        table(raw.region()),
+        bad_cell(bad) {
+    // A third member joins and waits: the group must keep a live member, so
+    // it is not closed (and its backlog not drained) before the drivers run.
+    keeper = arm_holder(o);
+    // Two holders take A and B and die; B..E fill the queue. The reclamation
+    // parks A in row 0 and B in row 1.
+    Child first = arm_holder(o);
+    Child second = arm_holder(o);
+    // The holders take one message each, strictly in turn: they compete for
+    // the same queue, so the first one's byte is read before B is published.
+    publish(pub, 'A');
+    release_holder(first);
+    require_exit(held_byte(first) == static_cast<unsigned char>('A'));
+    publish(pub, 'B');
+    release_holder(second);
+    require_exit(held_byte(second) == static_cast<unsigned char>('B'));
+    require_exit(fill_queue(pub) == std::string("BCDE"));
+    require_exit(topic.snapshot().group(1)->queue_depth == Topic::kQueueCapacity);
+    kill_child(first);
+    kill_child(second);
+    require_exit(topic.collect_garbage() >= 2);
+    k = table.index_of(1, shm_pubsub::detail::kPendingArmed);
+    require_exit(k == 0);
+    a = shm_pubsub::detail::cell_block(table.cell[0].load());
+    b = shm_pubsub::detail::cell_block(table.cell[1].load());
+    require_exit(a != b);
+    auto& q = raw.region().groups[1].queue;
+    // Position 2 holds B: committed, below enqueue_pos, not a hole.
+    require_exit(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 6);
+    require_exit(q.cell(2).sequence.load() == 3);
+    const uint64_t armed = table.state[0].load(std::memory_order_acquire);
+    bad_state = shm_pubsub::detail::make_pending_state(shm_pubsub::detail::pending_gen(armed),
+                                                       shm_pubsub::detail::kPendingCommitted, 0, 1);
+    ticket = shm_pubsub::detail::make_pending_ticket(1, 2);
+    table.cell[0].store(bad_cell, std::memory_order_release);
+    table.ticket[0].store(ticket, std::memory_order_release);
+    table.state[0].store(bad_state, std::memory_order_release);
+    raw.region().groups[1].policy.fetch_and(~(1u << 4));
+    require_exit(!topic.snapshot().group(1)->durable);
+    require_exit(refs_are(raw, a, 1, 0, 0, tag));
+    require_exit(refs_are(raw, b, 1, 0, 0, tag));
+    free_before = free_blocks(topic);
+    discarded_before = topic.snapshot().group(1)->discarded;
+    redelivered_before = topic.snapshot().group(1)->redelivered;
+  }
+  ~NondurableDamaged() { kill_child(keeper); }
+
+  // The damaged row, its block's references, the group's counters and the
+  // repair request are exactly what they were before the driver ran. Only
+  // the healthy companion's block (and, for the sealing driver, the drained
+  // backlog) may have been freed.
+  bool intact(const char* step, uint32_t freed) {
+    bool same =
+        expect_true(table.state[0].load() == bad_state && table.ticket[0].load() == ticket &&
+                        table.cell[0].load() == bad_cell,
+                    step, "the damaged row was modified");
+    same &= refs_are(raw, a, 1, 0, 0, step);
+    same &= expect_true(free_blocks(topic) == free_before + freed, step, "a block was freed");
+    same &= expect_true(topic.snapshot().group(1)->redelivered == redelivered_before, step,
+                        "the row was counted as redelivered");
+    same &= expect_true(raw.region().repair_pending.load() == 0, step, "a repair request was left");
+    return same;
+  }
+  // The healthy companion row was discarded exactly once; `others` more
+  // discards are the drained backlog of a sealed group.
+  bool companion_discarded_once(const char* step, uint64_t others) {
+    bool same = expect_true(shm_pubsub::detail::pending_phase(table.state[1].load()) ==
+                                shm_pubsub::detail::kPendingEmpty,
+                            step, "the healthy companion row was not discarded");
+    same &= refs_are(raw, b, 0, 0, 1, step);
+    const uint64_t discarded = topic.snapshot().group(1)->discarded;
+    same &= expect_true(discarded == discarded_before + 1 + others, step,
+                        "the companion row was not counted exactly once");
+    return same;
+  }
+  bool recover_reports(const char* step, uint32_t freed) {
+    shm_pubsub::RecoveryReport report;
+    const Status status = topic.recover(&report);
+    bool same = expect_true(status == Status::kCorrupted && report.inconsistencies >= 1, step,
+                            shm_pubsub::to_string(status));
+    same &= intact(step, freed);
+    return same;
+  }
+
+  ScopedName name;
+  shm_pubsub::Options o;
+  Topic topic;
+  Topic::Publisher pub;
+  Raw raw;
+  RawRow<PendingConfig> table;
+  uint32_t bad_cell;
+  Child keeper;
+  uint32_t k = 0;
+  uint32_t a = 0;
+  uint32_t b = 0;
+  uint64_t bad_state = 0;
+  uint64_t ticket = 0;
+  uint32_t free_before = 0;
+  uint64_t discarded_before = 0;
+  uint64_t redelivered_before = 0;
+};
+
+// Path 1: recover() enters discard_pending() for a non-durable group through
+// flush_all_pending() and must leave the row. Path 2: collect_garbage() only
+// looks at the table because a healthy Armed companion row makes
+// has_flushable() true; the companion is discarded once and the damaged row
+// stays. Path 3: the last member dies and its reclamation closes the group
+// through seal_non_durable(), which calls discard_pending(); the seal also
+// drains the four queued messages.
+bool nondurable_discard_keeps_damaged_row_path(const char* tag, uint32_t bad_cell, int path) {
+  NondurableDamaged s(tag, bad_cell);
+  const std::string base(tag);
+  bool ok = true;
+  if (path == 1) {
+    ok &= s.recover_reports((base + "/path1_recover").c_str(), 1);
+    ok &= s.companion_discarded_once((base + "/path1_recover_companion").c_str(), 0);
+    ok &= s.recover_reports((base + "/path1_recover_again").c_str(), 1);
+  } else if (path == 2) {
+    shm_pubsub::RecoveryReport rep;
+    s.topic.collect_garbage(&rep);
+    ok &= expect_true(!rep.full_repair, (base + "/path2_collect").c_str(),
+                      "collect_garbage() ran a full repair");
+    ok &= s.intact((base + "/path2_collect").c_str(), 1);
+    ok &= s.companion_discarded_once((base + "/path2_collect_companion").c_str(), 0);
+    ok &= s.recover_reports((base + "/path2_recover").c_str(), 1);
+  } else {
+    kill_child(s.keeper);
+    s.topic.collect_garbage();
+    ok &= s.intact((base + "/path3_seal").c_str(), 5);
+    ok &= s.companion_discarded_once((base + "/path3_seal_companion").c_str(), 4);
+    ok &= s.recover_reports((base + "/path3_recover").c_str(), 5);
+  }
+  return ok;
+}
+
+bool nondurable_discard_keeps_damaged_row() {
+  bool ok = true;
+  const uint32_t bad[2] = {shm_pubsub::detail::kNoEntry, out_of_range_cell()};
+  const char* tags[2] = {"pending_nd_damage_none", "pending_nd_damage_range"};
+  for (int i = 0; i < 2; ++i) {
+    for (int path = 1; path <= 3; ++path) {
+      ok &= nondurable_discard_keeps_damaged_row_path(tags[i], bad[i], path);
+    }
+  }
+  return ok;
+}
+
+// ---- PR-0.6 Part C: queued_then_full_wakes ---------------------------------
+
+// A two-cell queue: both cells can be claimed at once, so a reader can sleep
+// on an empty queue whose cells are all taken.
+struct TwoCell : shm_pubsub::DefaultConfig {
+  static constexpr uint32_t kBlockCount = 32;
+  static constexpr uint32_t kQueueCapacity = 2;
+  static constexpr uint32_t kMaxPublishers = 2;
+  static constexpr uint32_t kMaxSubscribers = 4;
+  static constexpr uint32_t kMaxGroups = 1;
+  static constexpr uint32_t kMaxLoansPerPublisher = 1;
+  static constexpr uint32_t kMaxLoansPerSubscriber = 1;
+};
+
+using Two = shm_pubsub::Topic<TwoCell>;
+using TwoRaw = RawT<TwoCell>;
+
+void publish(Two::Publisher& pub, char c) {
+  const shm_pubsub::PublishResult r = pub.publish_copy(&c, 1);
+  require_exit(r.status == Status::kOk && r.delivered >= 1);
+}
+
+// Kills every child still alive when a test returns, however it returns.
+struct ChildScope {
+  ~ChildScope() {
+    for (auto& child : children) kill_child(*child);
+  }
+  Child& add(Child c) {
+    children.emplace_back(new Child(c));
+    return *children.back();
+  }
+  std::vector<std::unique_ptr<Child>> children;
+};
+
+bool read_all(int fd, void* out, size_t n) {
+  char* p = static_cast<char*>(out);
+  while (n) {
+    const ssize_t got = read(fd, p, n);
+    if (got <= 0) return false;
+    p += got;
+    n -= static_cast<size_t>(got);
+  }
+  return true;
+}
+
+// Joins, writes 'j', waits for 'g', takes one message, writes its byte and
+// pauses.
+template <class TopicType>
+Child arm_holder_t(const shm_pubsub::Options& o, const SubscriberOptions& w) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    TopicType t(o);
+    typename TopicType::Subscriber s(t, w);
+    const char joined = 'j';
+    if (write(fds[1], &joined, 1) != 1) _exit(2);
+    char go = 0;
+    if (read(fds[1], &go, 1) != 1) _exit(3);
+    typename TopicType::ReadLoan loan;
+    unsigned char held = 0;
+    for (;;) {
+      if (s.take(loan) == Status::kOk) {
+        held = static_cast<unsigned char>(loan.data()[0]);
+        break;
+      }
+    }
+    if (write(fds[1], &held, 1) != 1) _exit(4);
+    pause();
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char joined = 0;
+  require_exit(read(c.fd, &joined, 1) == 1 && joined == 'j');
+  return c;
+}
+
+// Joins a durable group, says it is ready, waits for 'g', then takes one
+// message and stops inside take() at `point`. After SIGCONT it writes the
+// payload byte (0 when none was taken), then waits for 'r': it releases the
+// loan, writes 'd' and exits. The process stays alive between the two, so its
+// slot is not reclaimed: a graceful reclamation wakes sleeping readers, which
+// would hide whether the flush woke them.
+template <class TopicType>
+Child stop_in_take_and_hold(const shm_pubsub::Options& o, const char* point) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    unsigned char taken = 0;
+    {
+      TopicType t(o);
+      typename TopicType::Subscriber s(t, durable());
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(2);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(3);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      typename TopicType::ReadLoan loan;
+      if (s.take(loan) == Status::kOk && loan.size() == 1) {
+        taken = static_cast<unsigned char>(loan.data()[0]);
+      }
+      shm_pubsub::detail::fault_hook() = nullptr;
+      if (write(fds[1], &taken, 1) != 1) _exit(4);
+      char release = 0;
+      if (read(fds[1], &release, 1) != 1) _exit(5);
+      loan.reset();
+    }
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(6);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
+  return c;
+}
+
+// Resumes a stopped take(); the child stays alive holding its message.
+bool resume_take_holder(Child& c, unsigned char& taken) {
+  if (kill(c.pid, SIGCONT) != 0) return false;
+  return read(c.fd, &taken, 1) == 1;
+}
+
+// The holder releases its loan and exits.
+bool finish_take_holder(Child& c) {
+  const char release = 'r';
+  if (write(c.fd, &release, 1) != 1) return false;
+  char done = 0;
+  const bool finished = read(c.fd, &done, 1) == 1 && done == 'd';
+  close_child(c);
+  int code = 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  c.pid = -1;
+  return finished && exited;
+}
+
+// Joins a durable group, says it is ready, waits for 'g', then takes one
+// message and stops inside take() at `point`. After SIGCONT it writes the
+// payload byte (0 when none was taken) and exits.
+template <class TopicType>
+Child stop_in_take_on_signal(const shm_pubsub::Options& o, const char* point) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    unsigned char taken = 0;
+    {
+      TopicType t(o);
+      typename TopicType::Subscriber s(t, durable());
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(2);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(3);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      typename TopicType::ReadLoan loan;
+      if (s.take(loan) == Status::kOk && loan.size() == 1) {
+        taken = static_cast<unsigned char>(loan.data()[0]);
+      }
+      shm_pubsub::detail::fault_hook() = nullptr;
+    }
+    if (write(fds[1], &taken, 1) != 1) _exit(4);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
+  return c;
+}
+
+// A durable member that waits up to timeout_ms for one byte and writes it (0
+// on timeout). On each of three further 'g' bytes it drains what take()
+// returns and writes a 4-byte count followed by the bytes; every take() also
+// flushes parked rows. Then it writes 'd' and exits.
+template <class TopicType>
+Child queued_reader(const shm_pubsub::Options& o, int timeout_ms) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    {
+      TopicType t(o);
+      typename TopicType::Subscriber s(t, durable());
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(2);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(3);
+      char buf[1] = {0};
+      const shm_pubsub::ReceiveResult r =
+          s.wait_receive(buf, 1, std::chrono::milliseconds(timeout_ms));
+      const char got = (r.status == Status::kOk && r.size == 1) ? buf[0] : 0;
+      if (write(fds[1], &got, 1) != 1) _exit(4);
+      for (int round = 0; round < 3; ++round) {
+        if (read(fds[1], &go, 1) != 1) _exit(5);
+        std::string drained;
+        s.drain([&](const typename TopicType::ReadLoan& loan) { drained.push_back(*loan.data()); });
+        const uint32_t n = static_cast<uint32_t>(drained.size());
+        if (write(fds[1], &n, sizeof n) != static_cast<ssize_t>(sizeof n)) _exit(6);
+        if (n && write(fds[1], drained.data(), n) != static_cast<ssize_t>(n)) _exit(7);
+      }
+      const char done = 'd';
+      if (write(fds[1], &done, 1) != 1) _exit(8);
+    }
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
+  return c;
+}
+
+// Asks the reader for one drain.
+bool drain_queued_reader(Child& c, std::string& got) {
+  const char go = 'g';
+  if (write(c.fd, &go, 1) != 1) return false;
+  uint32_t n = 0;
+  if (!read_all(c.fd, &n, sizeof n)) return false;
+  got.assign(n, '\0');
+  return n == 0 || read_all(c.fd, &got[0], n);
+}
+
+// Waits for the reader to exit.
+bool finish_queued_reader(Child& c) {
+  char done = 0;
+  const bool finished = read(c.fd, &done, 1) == 1 && done == 'd';
+  close_child(c);
+  int code = 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  c.pid = -1;
+  return finished && exited;
+}
+
+// A reader sleeps on a queue that is empty only because both cells are
+// claimed. A flush then queues A and finds the queue full for B; the reader
+// must be woken for A, and B must stay parked.
+//
+// Slot order: collect_locked() reclaims in slot order and park_loan() takes
+// the first empty row, so the holder with the lower slot parks first. The
+// test creates D1 before D2 and checks both the slots and the rows.
+//
+// Premise of the take-driven variant: releasing a cell does not wake group
+// readers. take()'s release path only wakes publishers waiting for room; only
+// a slot reclamation and a flush wake readers. If a reader wake is ever added
+// to the release path, this variant has to be redesigned.
+bool queued_then_full_wakes_variant(const char* tag, bool take_driven) {
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for(name);
+  Two topic(o);
+  Two::Publisher pub(topic);
+  TwoRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  RawRow<TwoCell> table(raw.region());
+  bool ok = true;
+  ChildScope scope;
+
+  // A and B are held by D1 and D2; C and D fill the two cells.
+  Child& d1 = scope.add(arm_holder_t<Two>(o, durable()));
+  Child& d2 = scope.add(arm_holder_t<Two>(o, durable()));
+  publish(pub, 'A');
+  release_holder(d1);
+  require_exit(held_byte(d1) == static_cast<unsigned char>('A'));
+  publish(pub, 'B');
+  release_holder(d2);
+  require_exit(held_byte(d2) == static_cast<unsigned char>('B'));
+  publish(pub, 'C');
+  publish(pub, 'D');
+  require_exit(q.dequeue_pos.load() == 2 && q.enqueue_pos.load() == 4);
+  const uint32_t slot_d1 = raw.slot_of_pid(d1.pid);
+  const uint32_t slot_d2 = raw.slot_of_pid(d2.pid);
+  ok &= expect_true(slot_d1 >= Two::kMaxPublishers && slot_d1 < slot_d2, tag,
+                    "D1's slot is not below D2's");
+
+  // Both holders die; the full queue parks A and then B, in that order.
+  kill_child(d1);
+  kill_child(d2);
+  require_exit(topic.collect_garbage() >= 2);
+  require_exit(table.index_of(1, shm_pubsub::detail::kPendingArmed) == 0 &&
+               shm_pubsub::detail::pending_phase(table.state[1].load()) ==
+                   shm_pubsub::detail::kPendingArmed);
+  const uint32_t a = shm_pubsub::detail::cell_block(table.cell[0].load());
+  const uint32_t b = shm_pubsub::detail::cell_block(table.cell[1].load());
+  ok &= expect_true(a != b && raw.payload(a) == 'A' && raw.payload(b) == 'B', tag,
+                    "the rows are not in slot order");
+  ok &= refs_are(raw, a, 1, 0, 0, tag);
+  ok &= refs_are(raw, b, 1, 0, 0, tag);
+  const uint64_t armed_b = table.state[1].load();
+  const uint32_t cell_b = table.cell[1].load();
+
+  // T1 and T2 claim C and D and stop before releasing the cells: the queue
+  // is empty and both cells are taken.
+  const char go = 'g';
+  Child& t1 = scope.add(stop_in_take_and_hold<Two>(o, "take.after_claim"));
+  require_exit(write(t1.fd, &go, 1) == 1);
+  require_exit(wait_stopped(t1));
+  Child& t2 = scope.add(stop_in_take_and_hold<Two>(o, "take.after_claim"));
+  require_exit(write(t2.fd, &go, 1) == 1);
+  require_exit(wait_stopped(t2));
+  require_exit(q.dequeue_pos.load() == 4 && q.enqueue_pos.load() == 4);
+  ok &= expect_true(q.cell(2).sequence.load() == 3 && q.cell(3).sequence.load() == 4, tag,
+                    "T1 and T2 do not hold the two cells");
+
+  Child* flusher = nullptr;
+  if (take_driven) {
+    flusher = &scope.add(stop_in_take_on_signal<Two>(o, "pending.after_flush_wake"));
+  }
+
+  // The reader's own flush finds the queue full and it goes to sleep.
+  Child& reader = scope.add(queued_reader<Two>(o, 5000));
+  require_exit(write(reader.fd, &go, 1) == 1);
+  ok &= wait_for_waiter(raw, 1, tag);
+  let_waiter_sleep();
+  const uint64_t gen_before = q.wake.generation.load();
+  ok &= expect_true(shm_pubsub::detail::pending_phase(table.state[0].load()) ==
+                            shm_pubsub::detail::kPendingArmed &&
+                        shm_pubsub::detail::pending_phase(table.state[1].load()) ==
+                            shm_pubsub::detail::kPendingArmed,
+                    tag, "the reader's own flush changed a row");
+
+  // T1 releases C's cell and stays alive. That must not wake the reader.
+  unsigned char taken = 0;
+  ok &= resume_take_holder(t1, taken) &&
+        expect_true(taken == static_cast<unsigned char>('C'), tag, "T1 did not take C");
+  require_exit(q.cell(2).sequence.load() == 4);
+  ok &=
+      expect_true(q.wake.generation.load() == gen_before, tag, "releasing a cell woke the reader");
+
+  // The flush: A goes into the freed cell, B finds the other one taken.
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  if (take_driven) {
+    require_exit(write(flusher->fd, &go, 1) == 1);
+    require_exit(wait_stopped(*flusher));
+  } else {
+    shm_pubsub::RecoveryReport rep;
+    topic.collect_garbage(&rep);
+    ok &= expect_true(!rep.full_repair, tag, "collect_garbage() ran a full repair");
+  }
+  unsigned char got = 0;
+  const bool read_ok = read(reader.fd, &got, 1) == 1;
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(read_ok && got == static_cast<unsigned char>('A') && elapsed < 1500000000ULL,
+                    tag, got == 'A' ? "slow wake" : "timeout");
+  ok &= expect_true(q.wake.generation.load() > gen_before, tag, "the reader was not woken");
+
+  // B is still parked with its one unit, and A was delivered exactly once.
+  ok &= expect_true(
+      shm_pubsub::detail::pending_phase(table.state[0].load()) == shm_pubsub::detail::kPendingEmpty,
+      tag, "A's row was not retired");
+  // The rollback to Armed bumps the generation, so only the phase and the
+  // cell are compared: B is still parked where it was.
+  const uint64_t after_b = table.state[1].load();
+  ok &= expect_true(
+      shm_pubsub::detail::pending_phase(after_b) == shm_pubsub::detail::kPendingArmed &&
+          shm_pubsub::detail::pending_group(after_b) == 1 &&
+          shm_pubsub::detail::pending_gen(after_b) >= shm_pubsub::detail::pending_gen(armed_b) &&
+          table.cell[1].load() == cell_b,
+      tag, "B's row changed");
+  ok &= refs_are(raw, a, 0, 0, 1, tag);
+  ok &= refs_are(raw, b, 1, 0, 0, tag);
+  ok &= expect_true(topic.snapshot().group(1)->redelivered == 1, tag, "A was not counted once");
+  std::string drained;
+  ok &= drain_queued_reader(reader, drained) &&
+        expect_true(drained.empty(), tag, "A was delivered more than once");
+
+  if (take_driven) {
+    unsigned char flushed = 0;
+    ok &= resume_child(*flusher, flushed) &&
+          expect_true(flushed == 0, tag, "the flusher took a message");
+  }
+
+  // T2 releases D's cell; B can be flushed now. Then E is published.
+  ok &= resume_take_holder(t2, taken) &&
+        expect_true(taken == static_cast<unsigned char>('D'), tag, "T2 did not take D");
+  require_exit(q.cell(3).sequence.load() == 5);
+  ok &= drain_queued_reader(reader, drained) &&
+        expect_true(drained == std::string("B"), tag, drained.c_str());
+  publish(pub, 'E');
+  ok &= drain_queued_reader(reader, drained) &&
+        expect_true(drained == std::string("E"), tag, drained.c_str());
+  ok &= finish_take_holder(t1) && finish_take_holder(t2);
+  ok &= finish_queued_reader(reader);
+
+  for (uint32_t id = 0; id < Two::kBlockCount; ++id) ok &= refs_are(raw, id, 0, 0, 1, tag);
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  ok &= expect_true(status == Status::kOk && report.inconsistencies == 0 &&
+                        topic.snapshot().free_list_consistent &&
+                        free_blocks(topic) == Two::kBlockCount,
+                    tag, shm_pubsub::to_string(status));
+  return ok;
+}
+
+// The collect-driven variant: collect_garbage()'s flush_for_collect() runs
+// the flush. It satisfies the acceptance criterion end to end; collect's own
+// compensating wake (collect_locked()) also fires, so it does not isolate the
+// flush's wake.
+bool queued_then_full_wakes() {
+  return queued_then_full_wakes_variant("pending_queued_full_collect", false);
+}
+
+// The take-driven variant: a member's take() runs the flush and stops right
+// after flush_pending()'s wake, so no other wake can cover for it.
+bool queued_then_full_wakes_take() {
+  return queued_then_full_wakes_variant("pending_queued_full_take", true);
+}
+
+// ---- PR-0.6 Part D: reclaim_pin_timeout_wakes ------------------------------
+
+// A hook that kills the process at `g_stop_at` instead of stopping it.
+void die_at(const char* name) {
+  if (g_stop_at != nullptr && std::strcmp(name, g_stop_at) == 0) {
+    g_stop_at = nullptr;
+    kill(getpid(), SIGKILL);
+  }
+}
+
+// A process without an endpoint whose collect_garbage() is killed at `point`.
+bool die_in_collect(const shm_pubsub::Options& o, const char* point) {
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close_inherited_fds(-1);
+    Wide t(o);
+    g_stop_at = point;
+    shm_pubsub::detail::fault_hook() = die_at;
+    t.collect_garbage();
+    _exit(3);
+  }
+  int code = 0;
+  return waitpid(pid, &code, 0) == pid && WIFSIGNALED(code) && WTERMSIG(code) == SIGKILL;
+}
+
+// A publisher that takes its loan, says it is ready, waits for 'g', then
+// publishes and stops at `point`. After SIGCONT it finishes the publish,
+// writes 'd' and exits.
+Child wide_publish_on_signal(const shm_pubsub::Options& o, char payload, const char* point) {
+  int fds[2];
+  require_exit(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const pid_t pid = fork();
+  require_exit(pid >= 0);
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close(fds[0]);
+    close_inherited_fds(fds[1]);
+    {
+      Wide t(o);
+      Wide::Publisher p(t);
+      Wide::WriteLoan loan;
+      if (p.loan(1, loan) != Status::kOk) _exit(2);
+      loan.data()[0] = payload;
+      const char ready = 'r';
+      if (write(fds[1], &ready, 1) != 1) _exit(3);
+      char go = 0;
+      if (read(fds[1], &go, 1) != 1) _exit(4);
+      g_stop_at = point;
+      shm_pubsub::detail::fault_hook() = stop_at;
+      p.publish(std::move(loan));
+      shm_pubsub::detail::fault_hook() = nullptr;
+    }
+    const char done = 'd';
+    if (write(fds[1], &done, 1) != 1) _exit(5);
+    _exit(0);
+  }
+  close(fds[1]);
+  Child c;
+  c.pid = pid;
+  c.fd = fds[0];
+  char ready = 0;
+  require_exit(read(c.fd, &ready, 1) == 1 && ready == 'r');
+  return c;
+}
+
+bool finish_stopped_publisher(Child& c) {
+  if (kill(c.pid, SIGCONT) != 0) return false;
+  char done = 0;
+  const bool finished = read(c.fd, &done, 1) == 1 && done == 'd';
+  close_child(c);
+  int code = 0;
+  const bool exited =
+      waitpid(c.pid, &code, 0) == c.pid && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+  c.pid = -1;
+  return finished && exited;
+}
+
+uint64_t slot_state(WideRaw& raw, uint32_t i) {
+  return shm_pubsub::detail::lifecycle_state(
+      raw.region().slots[i].lifecycle.load(std::memory_order_acquire));
+}
+
+// recover() must find nothing left to repair, with every counter at zero.
+bool recover_finds_nothing(Wide& topic, const char* label) {
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  const bool ok = status == Status::kOk && report.inconsistencies == 0 &&
+                  report.slots_reclaimed == 0 && report.orphans_freed == 0 &&
+                  report.states_repaired == 0 && report.holes_filled == 0 &&
+                  report.cells_released == 0 && report.pins_cleared == 0 &&
+                  report.members_cleared == 0 && report.blocks_recounted == 0 &&
+                  topic.snapshot().free_list_consistent && free_blocks(topic) == Wide::kBlockCount;
+  if (!ok) {
+    std::fprintf(stderr, "  %s: recover=%s inconsistencies=%u\n", label,
+                 shm_pubsub::to_string(status), report.inconsistencies);
+  }
+  return ok;
+}
+
+// Every block is unreferenced and named by the free list exactly once.
+bool wide_blocks_all_free(WideRaw& raw, Wide& topic, const char* label) {
+  bool ok = true;
+  for (uint32_t id = 0; id < Wide::kBlockCount; ++id) ok &= refs_are(raw, id, 0, 0, 1, label);
+  ok &=
+      expect_true(topic.snapshot().free_list_consistent && free_blocks(topic) == Wide::kBlockCount,
+                  label, "the free list is not consistent");
+  return ok;
+}
+
+// A reader sleeps on a hole a dead repairer filled without waking it, and the
+// only event that can wake it is a reclamation that gives up: the dead
+// private subscriber D is pinned by a live publisher P, so reclaim_slot(D)
+// times out and returns with D still RECLAIMING.
+//
+// Common constraints: P's endpoint and loan exist before any slot dies,
+// because acquire_slot() reclaims a dead slot it scans and would wake the
+// reader early; D is created after the group messages are published, so they
+// do not land in its private queue; P's first publish.after_ref is D's
+// private delivery, before the group queue is touched, and after P resumes it
+// also queues Y for the group, which the reader takes last.
+bool reclaim_pin_timeout_wakes_variant(const char* tag, bool isolation) {
+  ScopedName name(tag);
+  const shm_pubsub::Options o = options_for(name);
+  Wide topic(o);
+  Wide::Publisher pub(topic);
+  WideRaw raw(o);
+  auto& q = raw.region().groups[1].queue;
+  const SubscriberOptions private_sub;
+  bool ok = true;
+  ChildScope scope;
+
+  Child& reader = scope.add(queued_reader<Wide>(o, 5000));
+  Child& p = scope.add(wide_publish_on_signal(o, 'Y', "publish.after_ref"));
+  const char go = 'g';
+
+  if (!isolation) {
+    // H dies with the head cell of the group queue reserved: a hole. B is
+    // queued behind it.
+    Child& h = scope.add(wide_publish_stop(o, 'A', "queue.after_reserve"));
+    require_exit(wait_stopped(h));
+    kill_child(h);
+    require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 1 &&
+                 q.cell(0).sequence.load() == 0);
+    wide_publish(pub, 'B');
+  } else {
+    // No H and no filler: B is moved behind a hole by hand.
+    wide_publish(pub, 'B');
+    require_exit(q.dequeue_pos.load() == 0 && q.enqueue_pos.load() == 1);
+    const uint32_t b_cell = q.cell(0).value.load();
+    q.cell(1).value.store(b_cell, std::memory_order_relaxed);
+    q.cell(1).sequence.store(2, std::memory_order_release);
+    q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+    q.cell(0).sequence.store(0, std::memory_order_relaxed);
+    q.enqueue_pos.store(2, std::memory_order_release);
+  }
+  const uint32_t b = shm_pubsub::detail::cell_block(q.cell(1).value.load());
+  ok &= expect_true(raw.payload(b) == 'B', tag, "B is not behind the hole");
+
+  // The private subscriber D; the reader sleeps on the hole at the head.
+  Child& d = scope.add(wide_join_and_pause(o, private_sub));
+  const uint32_t d_slot = raw.slot_of_pid(d.pid);
+  const uint32_t p_slot = raw.slot_of_pid(p.pid);
+  require_exit(d_slot >= Wide::kMaxPublishers && p_slot < Wide::kMaxPublishers);
+  require_exit(write(reader.fd, &go, 1) == 1);
+  ok &= wait_for_waiter(raw, 1, tag);
+  let_waiter_sleep();
+  const uint64_t gen_before = q.wake.generation.load();
+
+  if (!isolation) {
+    // A filler reclaims H: it writes the tombstone over the hole and dies
+    // before waking anyone.
+    ok &= expect_true(die_in_collect(o, "repair.after_tombstone"), tag,
+                      "the filler did not die at repair.after_tombstone");
+    ok &= expect_true(
+        q.cell(0).sequence.load() == 1 && q.cell(0).value.load() == shm_pubsub::detail::kTombstone,
+        tag, "the hole was not filled with a tombstone");
+    ok &= expect_true(q.wake.waiters.load(std::memory_order_acquire) != 0, tag,
+                      "the reader is no longer waiting");
+    ok &=
+        expect_true(q.wake.generation.load() == gen_before, tag, "the dead filler woke the reader");
+  }
+
+  // P publishes and stops on D's private delivery, with D pinned.
+  require_exit(write(p.fd, &go, 1) == 1);
+  require_exit(wait_stopped(p));
+  ok &= expect_true((raw.region().slots[p_slot].pinned.load(std::memory_order_acquire) &
+                     (1ULL << (d_slot - Wide::kMaxPublishers))) != 0,
+                    tag, "P does not pin D");
+  if (isolation) {
+    // The repairer wrote the tombstone and died before waking anyone; D is
+    // the only dead slot.
+    q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
+    q.cell(0).sequence.store(1, std::memory_order_release);
+    const uint32_t slots = Wide::kMaxPublishers + Wide::kMaxSubscribers;
+    for (uint32_t i = 0; i < slots; ++i) {
+      if (i == d_slot || slot_state(raw, i) == shm_pubsub::detail::kSlotFree) continue;
+      const pid_t owner = static_cast<pid_t>(raw.region().slots[i].pid.load());
+      ok &= expect_true(owner > 0 && kill(owner, 0) == 0, tag, "D is not the only dead slot");
+    }
+  }
+  kill_child(d);
+
+  // D's reclamation waits out its pin and gives up; that alone has to wake
+  // the reader.
+  const uint64_t start = shm_pubsub::detail::monotonic_ns();
+  shm_pubsub::RecoveryReport rep;
+  const size_t reclaimed = topic.collect_garbage(&rep);
+  unsigned char got = 0;
+  const bool read_ok = read(reader.fd, &got, 1) == 1;
+  const uint64_t elapsed = shm_pubsub::detail::monotonic_ns() - start;
+  ok &= expect_true(read_ok && got == static_cast<unsigned char>('B') && elapsed < 1500000000ULL,
+                    tag, got == 'B' ? "slow wake" : "timeout");
+  ok &= expect_true(q.wake.generation.load() > gen_before, tag, "the reader was not woken");
+  ok &= expect_true(slot_state(raw, d_slot) == shm_pubsub::detail::kSlotReclaiming, tag,
+                    "D's slot is not RECLAIMING");
+  if (isolation) {
+    ok &= expect_true(reclaimed == 0 && !rep.full_repair, tag,
+                      "collect_garbage() reclaimed a slot or ran a recovery");
+  }
+
+  // P finishes: Y reaches the group. The reader takes it and exits, and D's
+  // slot can be reclaimed now that no live publisher pins it.
+  ok &= finish_stopped_publisher(p);
+  std::string drained;
+  ok &= drain_queued_reader(reader, drained) &&
+        expect_true(drained == std::string("Y"), tag, drained.c_str());
+  // queued_reader() serves three drain rounds before it writes 'd'.
+  for (int round = 0; round < 2; ++round) {
+    ok &= drain_queued_reader(reader, drained) &&
+          expect_true(drained.empty(), tag, "unexpected extra message");
+  }
+  ok &= finish_queued_reader(reader);
+  topic.collect_garbage();
+  ok &= expect_true(slot_state(raw, d_slot) == shm_pubsub::detail::kSlotFree, tag,
+                    "D's slot is not FREE");
+
+  // recover() cleans up whatever the dead publisher left: nothing
+  // inconsistent, and a second call repairs nothing.
+  shm_pubsub::RecoveryReport report;
+  const Status status = topic.recover(&report);
+  ok &= expect_true(
+      status == Status::kOk && report.inconsistencies == 0 && topic.snapshot().free_list_consistent,
+      tag, shm_pubsub::to_string(status));
+  ok &= recover_finds_nothing(topic, tag);
+  ok &= wide_blocks_all_free(raw, topic, tag);
+  return ok;
+}
+
+// End-to-end acceptance with a real crash at each step. It does not say
+// which layer woke the reader: the same collect_garbage() also finishes H's
+// reclamation, which wakes it too.
+bool reclaim_pin_timeout_wakes() {
+  return reclaim_pin_timeout_wakes_variant("pending_pin_timeout_crash", false);
+}
+
+// White-box isolation: the only dead slot is D and collect_garbage() runs no
+// recovery, so only reclaim_slot()'s own wake and collect_locked()'s
+// compensating wake can reach the reader. Either one alone is enough.
+bool reclaim_pin_timeout_wakes_isolation() {
+  return reclaim_pin_timeout_wakes_variant("pending_pin_timeout_isolation", true);
+}
+
 // S3/W3: a dead member's reclamation fills the hole at the head; the single
 // exit wakes a reader that slept on it so the message behind is delivered
 // without waiting for the receive timeout.
@@ -2658,10 +3837,11 @@ bool wake_reclaim_after_tombstone() {
   q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
   q.cell(0).sequence.store(0, std::memory_order_relaxed);
 
-  Child waiter = wide_wait_receive_on_signal(o, w1, 2000);
+  Child waiter = wide_wait_receive_on_signal(o, w1, 5000);
   const char go = 'g';
   require_exit(write(waiter.fd, &go, 1) == 1);
   bool ok = wait_for_waiter(raw, 1, "wake_reclaim");
+  let_waiter_sleep();
   kill_child(dead);
   const uint64_t start = shm_pubsub::detail::monotonic_ns();
   topic.collect_garbage();
@@ -2692,7 +3872,7 @@ bool wake_recovery_compensates() {
   Wide topic(o);
   Wide::Publisher pub(topic);
   const SubscriberOptions w1 = durable();
-  Child waiter = wide_wait_receive_on_signal(o, w1, 2000);
+  Child waiter = wide_wait_receive_on_signal(o, w1, 5000);
   wide_publish(pub, 'B');
   WideRaw raw(o);
   auto& q = raw.region().groups[1].queue;
@@ -2708,6 +3888,7 @@ bool wake_recovery_compensates() {
   const char go = 'g';
   require_exit(write(waiter.fd, &go, 1) == 1);
   bool ok = wait_for_waiter(raw, 1, "wake_recovery");
+  let_waiter_sleep();
   // A previous repairer wrote the tombstone and died before waking.
   q.cell(0).value.store(shm_pubsub::detail::kTombstone, std::memory_order_relaxed);
   q.cell(0).sequence.store(1, std::memory_order_release);
@@ -3998,6 +5179,16 @@ const Case kCases[] = {
      nullptr},
     {"damage_committed_row_invalid_block_consumed", damage_committed_row_invalid_block_consumed,
      nullptr},
+    {"nondurable_discard_keeps_damaged_row", nondurable_discard_keeps_damaged_row, nullptr},
+    {"queued_then_full_wakes", queued_then_full_wakes, nullptr},
+    {"queued_then_full_wakes_take", queued_then_full_wakes_take, nullptr},
+    {"reclaim_pin_timeout_wakes", reclaim_pin_timeout_wakes, nullptr},
+    {"reclaim_pin_timeout_wakes_isolation", reclaim_pin_timeout_wakes_isolation, nullptr},
+    {"damage_armed_row_invalid_block", damage_armed_row_invalid_block, nullptr},
+    {"damage_flushing_row_invalid_block", damage_flushing_row_invalid_block, nullptr},
+    {"damage_nondurable_parked_row_stays", damage_nondurable_parked_row_stays, nullptr},
+    {"damage_row_does_not_block_healthy_row", damage_row_does_not_block_healthy_row, nullptr},
+    {"damage_take_writes_nothing", damage_take_writes_nothing, nullptr},
     {"wake_reclaim_after_tombstone", wake_reclaim_after_tombstone, nullptr},
     {"wake_recovery_compensates", wake_recovery_compensates, nullptr},
     {"hole_wake_repair", hole_wake_repair, nullptr},

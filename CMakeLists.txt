@@ -94,6 +94,8 @@ if(SHM_PUBSUB_BUILD_TESTS)
                park_claimed_counts_zero_recount_cell
                damage_resolve_queues_corrupted
                damage_repair_before_commit
+               queued_then_full_wakes
+               reclaim_pin_timeout_wakes
                wake_reclaim_after_tombstone
                wake_recovery_compensates
                recover_keeps_live_take_flush
