@@ -24,11 +24,11 @@ constexpr uint64_t kMagic = 0x53484d5055425355ULL;
 // GroupRecord::epoch. 8 kept the incarnation only as the tag packed into the
 // membership word, which is 8 bits when a topic has 55 subscriber slots.
 constexpr uint32_t kLayoutVersion = 12;
-// Protocol 1 keeps the temporary-reference parking protocol. Protocol 2 (a
-// later release) moves the row's unit onto the queue cell and removes the
-// temporary reference. Both use layout 12, so the protocol number is part of
-// the configuration hash and the two cannot share a region.
-constexpr uint64_t kPendingProtocol = 1;
+// Protocol 1 kept the temporary-reference parking protocol. Protocol 2 moves
+// the row's unit onto the queue cell and removes the temporary reference. Both
+// use layout 12, so the protocol number is part of the configuration hash and
+// the two cannot share a region.
+constexpr uint64_t kPendingProtocol = 2;
 constexpr uint32_t kReady = 2;
 
 // Slot lifecycle word: state (bits 0-1) and generation (bits 32-63). Before
@@ -87,15 +87,16 @@ constexpr uint32_t kNoBlock = 0xffffff;
 constexpr uint32_t kNoEntry = 0xffffffffu;
 
 // A hold that could not be requeued because the group queue was full. The
-// row, not the dead endpoint's slot, owns the block: `cell` names it, and once
-// the row is published the block word carries one queue-unit for this row (in
-// protocol 1 the slot's holder bit still owns the block while Published and is
-// dropped before Armed). The table has one row per subscriber loan, so the
-// same block parked for two groups occupies two rows. A row has a generation,
-// an owner and a group packed into `state`, which is the only word that grants
-// ownership: every transition compares the full 64-bit state. `ticket` is
-// reserved for protocol 2 and stays zero in protocol 1. Entering Empty leaves
-// `cell` and `ticket` untouched; only the phase says whether a row is in use.
+// row, not the dead endpoint's slot, owns the block: `cell` names it. In
+// protocol 2 the row's queue-unit is installed while the row is Published (the
+// slot's holder bit is converted to one queue-unit before the row is Armed);
+// once Committed, `ticket` names the queue position whose cell owns that unit
+// until the cell is committed. The table has one row per subscriber loan, so
+// the same block parked for two groups occupies two rows. A row has a
+// generation, an owner and a group packed into `state`, which is the only word
+// that grants ownership: every transition compares the full 64-bit state.
+// Entering Empty leaves `cell` and `ticket` untouched; only the phase says
+// whether a row is in use.
 //
 // The rows are stored as three parallel arrays, not as an array of 24-byte
 // rows: the hot scan in flush_pending() reads only `state`, so it sweeps 8R
@@ -104,7 +105,9 @@ constexpr uint32_t kNoEntry = 0xffffffffu;
 // state[8R] + ticket[8R] + cell[4R] = 20R bytes.
 //
 // state: bits 0-6 group, 7-9 phase, 10-15 owner, 16-63 generation.
-// ticket: bits 57-63 group, bits 0-56 queue position (protocol 2).
+// ticket: bits 57-63 group, bits 0-56 queue position. Meaningful only while a
+// row is Flushing or Committed; a stale executor may still write it before
+// rechecking state, which is harmless because that recheck then fails.
 constexpr uint32_t kPendingEmpty = 0;
 constexpr uint32_t kPendingClaimed = 1;
 constexpr uint32_t kPendingPublished = 2;
@@ -129,9 +132,6 @@ class PendingWord {
   bool compare_exchange_strong(T& expected, T desired, std::memory_order success,
                                std::memory_order failure) const {
     return word_->compare_exchange_strong(expected, desired, success, failure);
-  }
-  bool compare_exchange_strong(T& expected, T desired, std::memory_order success) const {
-    return word_->compare_exchange_strong(expected, desired, success);
   }
 
  private:

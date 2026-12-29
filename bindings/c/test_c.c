@@ -210,6 +210,18 @@ int main(void) {
   shm_pubsub_topic_close(none);
   shm_pubsub_destroy(v11);
 
+  /* Same layout version, protocol 1 hash: only the hash differs. */
+  char p1[64];
+  snprintf(p1, sizeof(p1), "/shm_pubsub_c_p1_%d", (int)getpid());
+  shm_pubsub_destroy(p1);
+  CHECK(write_layout_file(p1, 12, 0x681271e817d4ee35ULL, 1069056ULL) == 0);
+  CHECK(shm_pubsub_topic_open(p1, &bad) == SHM_PUBSUB_NOT_SUPPORTED);
+  CHECK(bad == NULL);
+  err = shm_pubsub_last_error();
+  CHECK(err != NULL);
+  CHECK(strcmp(err, "shared-memory layout or configuration mismatch") == 0);
+  shm_pubsub_destroy(p1);
+
   /* Two threads keep separate error texts, in both orders. */
   CHECK(two_thread_versions(name, 11, 10));
   CHECK(two_thread_versions(name, 10, 11));

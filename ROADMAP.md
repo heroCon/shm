@@ -1,6 +1,7 @@
 # Roadmap
 
-Done in 0.4: layout 12, group membership bitmaps and a fixed group policy, local
+Done in 0.4: layout 12 with protocol 2 zero-temporary-reference parked-hold
+takeover, group membership bitmaps and a fixed group policy, local
 repair in `collect_garbage()` with self-heal, durable and at-least-once groups,
 `Overflow::kBlock`, an optional large block class, a TLA+ model, a C API, a Python
 ctypes package, Conan and vcpkg recipes, and an amalgamation.

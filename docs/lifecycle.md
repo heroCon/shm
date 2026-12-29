@@ -96,9 +96,10 @@ or choose a new name, and start the new processes. Destroying the region discard
 messages, including durable backlogs and parked holds. Rollback follows the same steps.
 Update the C library, the Python package and every C++ program together.
 
-Layout 12 has two incompatible parking protocols, protocol 1 (this release) and
-protocol 2 (a later release). Both report layout version 12, but they cannot share a
-region and there is no in-place upgrade between them. Upgrading or rolling back between
+Layout 12 has two incompatible parking protocols, protocol 1 and protocol 2 (this
+release). Protocol 1 was used by earlier 0.4 development builds. Both report layout
+version 12, but they cannot share a region and there is no in-place upgrade between
+them. Upgrading or rolling back between
 them also requires stopping every process and destroying or renaming the region.
 `config_hash` includes the protocol number, so the attach is rejected. Because the
 layout version is the same, the error is `shared-memory layout or configuration

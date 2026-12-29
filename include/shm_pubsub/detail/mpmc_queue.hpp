@@ -11,6 +11,15 @@ namespace detail {
 
 constexpr uint32_t kTombstone = 0xffffffffu;
 
+// Result of try_enqueue_decide(): the queue was full and nothing was reserved,
+// the callback kept the reserved cell and its value was committed, or the
+// callback withdrew it and a tombstone was committed in its place.
+enum EnqueueDecision {
+  kEnqueueFull,
+  kEnqueueCommitted,
+  kEnqueueWithdrawn,
+};
+
 // A committed cell that a kDropOldest publisher is deciding whether to
 // evict: bit 63, the publisher's slot in bits 57..62, and the low 57 bits of
 // the committed sequence. No reader, enqueuer or other evictor takes a
@@ -92,6 +101,21 @@ struct MpmcQueue {
     SHM_PUBSUB_FAULT_POINT("group.after_recheck");
     commit(pos, kept ? value : kTombstone);
     return true;
+  }
+
+  // As try_enqueue_if(), with a seq_cst reservation and decide(pos) called
+  // between reserving and committing the cell. decide() returns true to
+  // commit `value` and false to commit a tombstone; the return value says
+  // which happened, or that the queue was full.
+  template <class Decide>
+  EnqueueDecision try_enqueue_decide(uint32_t value, Decide&& decide) {
+    uint64_t pos;
+    SHM_PUBSUB_FAULT_POINT("queue.before_reserve");
+    if (!reserve(pos, std::memory_order_seq_cst)) return kEnqueueFull;
+    SHM_PUBSUB_FAULT_POINT("queue.after_reserve");
+    const bool kept = decide(pos);
+    commit(pos, kept ? value : kTombstone);
+    return kept ? kEnqueueCommitted : kEnqueueWithdrawn;
   }
 
   // On success the caller owns position pos and must call release(pos).

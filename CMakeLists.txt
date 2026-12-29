@@ -53,7 +53,8 @@ if(SHM_PUBSUB_BUILD_TESTS)
                        wait_set_test header_collision_test membership_test
                        slot_contention_test local_repair_test work_queue_test
                        chaos_test typed_test io_uring_test group_epoch_test
-                       delivery_regression_test takeover_test pending_once_test)
+                       delivery_regression_test takeover_test pending_once_test
+                       pending_shared_block_test)
   foreach(test ${SHM_PUBSUB_TESTS})
     add_executable(${test} tests/${test}.cpp)
     shm_pubsub_internal_target(${test})
@@ -67,15 +68,15 @@ if(SHM_PUBSUB_BUILD_TESTS)
   target_compile_definitions(delivery_regression_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(takeover_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   target_compile_definitions(pending_once_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  target_compile_definitions(pending_shared_block_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   add_test(NAME pending_row_reuse_test COMMAND pending_once_test --case cross_generation_row_reuse)
   set_tests_properties(pending_row_reuse_test PROPERTIES TIMEOUT 60)
-  # PR-0.5: takeover commit protocol. Expected to fail until then.
   add_test(NAME pending_p1_takeover_room_test
            COMMAND pending_once_test --case takeover_after_match_with_room)
   add_test(NAME pending_p1_takeover_full_test
            COMMAND pending_once_test --case takeover_after_match_queue_full)
   set_tests_properties(pending_p1_takeover_room_test pending_p1_takeover_full_test
-                       PROPERTIES DISABLED TRUE LABELS "p1-blocker")
+                       PROPERTIES TIMEOUT 60)
   add_test(NAME pending_p0_4_collect_leak_test
            COMMAND pending_once_test --case collect_alone_reclaims_cell_clear_crash)
   add_test(NAME pending_p0_4_live_finish_test
@@ -108,7 +109,18 @@ if(SHM_PUBSUB_BUILD_TESTS)
                recover_reports_referenced_free_block
                collect_reclaims_dead_publisher_during_live_flush
                recount_skips_flush_started_after_gate
-               recover_reports_unreadable_queue_positions)
+               recover_reports_unreadable_queue_positions
+               nondurable_commit_hole_after_commit
+               nondurable_commit_hole_after_enqueue
+               committed_consumed_repair
+               same_queue_two_copies
+               repair_restores_mark_wakes
+               full_rollback_wakes
+               recount_during_commit_hole_take
+               recount_during_commit_hole_collect
+               park_crash_after_arm
+               park_crash_before_discard
+               park_crash_after_resume_parks)
     add_test(NAME recovery_${case} COMMAND pending_once_test --case ${case})
     set_tests_properties(recovery_${case} PROPERTIES TIMEOUT 60)
   endforeach()
