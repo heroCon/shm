@@ -208,7 +208,7 @@ The harness is tested offline by `tests/compare_commits_test.py` (CTest:
 1. **Structural optimization**: `wake_after_recovery()` reduces the number of `seq_cst`
    fences per call from one per wake word to one at the start of the function (see
    [lock-free design](lock-free-design.md#wake-ups)).
-2. **Measurements so far are `INVALID`**. The two PR-0.7 runs on ARM (ERC60F) and x86
+2. **Measurements so far are `INVALID`**. The two PR-0.7 runs on ARM (Semidrive D9 board) and x86
    (i9-13900H), 30 rounds each, baseline `2addcb4` against candidate `e02e207`, were
    `INVALID` under the rules in effect when they ran, and **they remain `INVALID`**. Gate v3
    does not apply to them retroactively. They may be re-analyzed for diagnosis, but

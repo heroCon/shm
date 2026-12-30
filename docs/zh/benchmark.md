@@ -146,5 +146,5 @@ ROUNDS=6 scripts/compare-commits.sh --diagnostic --reference 34819ad . /tmp/smok
 ### 0.4 唤醒 fence 性能评估状态
 
 1. **结构性优化**：`wake_after_recovery()` 将每次调用的 `seq_cst` fence 数量从"每个 wake word 一次"减少为"函数开头一次"（内存序证明见 [无锁设计](lock-free-design.md)）。
-2. **已有测量均为 `INVALID`**。PR-0.7 在 ARM（ERC60F）和 x86（i9-13900H）上的两次运行（各 30 轮，基线 `2addcb4`，候选 `e02e207`）按运行当时的规则判为 `INVALID`，**现在仍然是 `INVALID`**。Gate v3 不追溯适用于它们。可以为诊断目的重新分析，但无论结果如何都不能作为验收证据。更早在共享虚拟机上的两组 30 轮 x86 数据同样如此。以上数据都不得用来宣称性能提升或没有回退。
+2. **已有测量均为 `INVALID`**。PR-0.7 在 ARM（Semidrive D9 开发板）和 x86（i9-13900H）上的两次运行（各 30 轮，基线 `2addcb4`，候选 `e02e207`）按运行当时的规则判为 `INVALID`，**现在仍然是 `INVALID`**。Gate v3 不追溯适用于它们。可以为诊断目的重新分析，但无论结果如何都不能作为验收证据。更早在共享虚拟机上的两组 30 轮 x86 数据同样如此。以上数据都不得用来宣称性能提升或没有回退。
 3. **正式验收待完成**：需要在 x86_64 和 AArch64 硬件上重新进行正式的 Gate v3 测量，且判定为 `PASS`。
