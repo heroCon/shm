@@ -108,8 +108,21 @@ jobs:
         run: build/chaos_test 10
 
   model:
-    name: tla
+    name: tla ${{ matrix.config }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: ShmPubsub
+            module: ShmPubsub
+          - config: PendingSafety
+            module: PendingProtocol2
+          - config: PendingLiveness
+            module: PendingProtocol2
+          - config: PendingLivenessDirect
+            module: PendingProtocol2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -120,7 +133,36 @@ jobs:
         run: |
           curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.3/tla2tools.jar
           echo 'ae7a33bbe99e5a3783c28d826d20e0028fc87f5a8cc8f9520afab00eabbc0bb1  /tmp/tla2tools.jar' | sha256sum -c
-      - run: java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers 2 -config spec/ShmPubsub.cfg spec/ShmPubsub.tla
+      # -deadlock turns deadlock checking off: waiting forever is a valid state here.
+      - run: >
+          java -XX:+UseParallelGC -jar /tmp/tla2tools.jar -deadlock -workers auto
+          -config spec/${{ matrix.config }}.cfg spec/${{ matrix.module }}.tla
+
+  model-mutations:
+    name: tla mutations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install TLC 1.7.3
+        run: |
+          curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.3/tla2tools.jar
+          echo 'ae7a33bbe99e5a3783c28d826d20e0028fc87f5a8cc8f9520afab00eabbc0bb1  /tmp/tla2tools.jar' | sha256sum -c
+      - run: spec/check_mutations.sh /tmp/tla2tools.jar
+
+  # The one check branch protection needs. It always runs, because a skipped
+  # required check counts as passed.
+  tla:
+    name: tla
+    if: always()
+    needs: [model, model-mutations]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.model.result }}" = success && test "${{ needs.model-mutations.result }}" = success
 
   bindings:
     name: c python package
