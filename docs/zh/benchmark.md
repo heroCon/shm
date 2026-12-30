@@ -20,59 +20,131 @@ cmake --build build-rel -j --target throughput_benchmark latency_benchmark contr
 ## 比较多个版本：`scripts/compare-commits.sh`
 
 `scripts/compare-commits.sh [选项] REPO OUT_DIR BASELINE CANDIDATE [CANDIDATE...]`
-在同一台机器上测量一个或多个候选版本相对基线的性能，并给出严格判定。每次运行都在独立的全新构建目录（`OUT_DIR/build.<随机>/bin/`）里重新编译，绝不复用旧二进制。所有 benchmark 都使用对应版本自己的源码和 `include/`、相同编译器与参数编译（`CXX` 默认 `g++`，`CXXFLAGS` 默认 `-O3 -DNDEBUG -std=c++11 -pthread -lrt`）；`collect_idle_benchmark.cpp` 取自脚本所在检出目录并针对各版本头文件编译。编译并行、测量严格串行，装有 `taskset` 时绑核，每轮轮换版本顺序（`ROUNDS` 默认 30）。
+在同一台机器上测量一个或多个候选版本相对基线的性能，并按 **Gate v3** 判定是否回退。
 
-### 运行模式与历史版本隔离
-
-- `--formal`（默认）：正式验收模式。要求仓库工作区干净且所有版本参数均为可追溯的 git 提交 SHA；传目录路径或存在未提交改动时直接以退出码 `3`（`ERROR`）拒绝。
-- `--diagnostic`：显式诊断（非验收）模式。允许目录路径与 dirty 工作区；所有输出（`summary.txt`、`verdict.json`、标准输出）永久标注 `NON-ACCEPTANCE / DIAGNOSTIC`。
-- `--reference REV`（可重复）：添加历史参考版本。正常测量并展示结果，但从候选版本的总判定中隔离，历史版本的回退或缺失不会导致候选版本判为 `FAIL` 或 `INVALID`。
+| 脚本 | 用途 |
+|---|---|
+| `scripts/perf-env-check.sh` | 检查机器是否适合测量，并推荐绑核方案 |
+| `scripts/compare-commits.sh` | 编译、测量、记录溯源信息、给出判定 |
+| `scripts/perf_verdict.py` | 判定引擎，判定规则只在这里实现 |
+| `scripts/analyze-perf.py` | 按 Gate v3 重新分析已有数据，仅供诊断 |
 
 ```bash
-# 裸机正式验收（干净工作区，已提交 SHA）：
-scripts/compare-commits.sh --formal . /tmp/perf <baseline_sha> <candidate_sha>
+# 1. 检查机器，输出警告和绑核建议。
+scripts/perf-env-check.sh
 
-# 附带历史参考版本（不参与总判定）：
-scripts/compare-commits.sh --formal --reference 34819ad --reference aaa6633 \
-  . /tmp/perf <baseline_sha> <candidate_sha>
+# 2. 在安静的裸机上、干净的检出目录中做正式验收。
+CPU=2 SUB_CPU=4 ALL_CPUS=0,2,4,6,8,10 \
+  scripts/compare-commits.sh . /tmp/perf <baseline_sha> <candidate_sha>
 
-# 工作区快速诊断（非验收）：
-ROUNDS=2 scripts/compare-commits.sh --diagnostic . /tmp/smoke 2addcb4 .
+# 3. 仅当判定为 INCONCLUSIVE 时：总轮数加到 60，再到 90。
+scripts/compare-commits.sh --extend-dir /tmp/perf --target-rounds 60
+
+# 对工作区做诊断测量，并附带一个历史参考版本。
+ROUNDS=6 scripts/compare-commits.sh --diagnostic --reference 34819ad . /tmp/smoke 2addcb4 .
 ```
 
-### 指标与门槛
+### 编译与测量
 
-| 指标 | 命令 | 角色 / 门槛 |
+- 每个版本都编译到全新的 `OUT_DIR/build.<随机>/bin/`，编译器和参数相同（`CXX` 默认 `g++`，`CXXFLAGS` 默认 `-O3 -DNDEBUG -std=c++11 -pthread -lrt`），使用该版本自己的源码和 `include/`。只有 `collect_idle_benchmark.cpp` 取自脚本所在的检出目录。
+- 脚本自动加入 **A/A 对照**：基线的第二次独立编译，标记为 `<基线>-AA`。
+- 先运行 `WARMUP_ROUNDS`（默认 1）轮预热，结果丢弃。
+- **版本顺序均衡且随机**。三个版本时，每 6 轮为一块，恰好是全部 6 种顺序的一次随机排列，因此每个版本排在第一、第二、第三位的次数相同；版本更多时使用随机化的拉丁方。顺序由 `ORDER_SEED`（默认 20261230）决定，种子和生成的 `round_schedule` 都会记录。
+- 测量严格串行。`CPU` 用于单线程基准，`CPU` 与 `SUB_CPU` 用于延迟基准的两个进程，`ALL_CPUS`（默认为全部允许的 CPU）用于多线程基准。
+
+### 正式模式与诊断模式
+
+默认是 `--formal`，只接受以提交形式给出的基线和候选版本，外加自动生成的 A/A 对照。以下情况一律报错（退出码 3）：仓库或测量脚本有未提交的改动、用目录代替提交、`--reference`、`--only-metrics`、`ROUNDS` 小于 30、`BOOTSTRAP_RESAMPLES` 小于 10000、`WARMUP_ROUNDS` 小于 1、设置任何门槛变量，以及 `OUT_DIR` 中已有 `verdict.json`。判定引擎会再次检查记录下来的配置，因此用其他设置或在 Gate v3 之前采集的数据，无法通过重新分析得到验收结论。
+
+`--diagnostic` 允许以上全部做法，包括修改门槛 `AA_IDEAL_PCT`、`AA_INVALID_PCT`、`AA_IDLE_NS`、`REGRESS_PCT` 和 `IDLE_REGRESS_NS`。其输出永久标注 `NON-ACCEPTANCE / DIAGNOSTIC`，`formal_acceptance` 始终为 `false`。用 `--reference` 加入的版本会被测量和展示，但它们的回退、缺失和失败都不影响判定。
+
+### 指标
+
+| 指标 | 命令 | 并发数 | 角色 |
+|---|---|---|---|
+| `empty_take_ns` | `empty_take_benchmark 2000000` | 1 | 设门槛，5% |
+| `control_ctor_dtor_us`、`control_recover_us` | `control_path_benchmark` 的 default 配置行 | 1 | 设门槛，5% |
+| `throughput_1p_1s_{64,4000}B` | `throughput_benchmark 1 1000000 {64,4000}` | 2 | 设门槛，5% |
+| `throughput_1p_4s_{64,4000}B` | `throughput_benchmark 4 1000000 {64,4000}` | 5 | 设门槛，5% |
+| `throughput_4p_4s_{64,4000}B` | 同上，加 `--publishers 4` | 8 | 设门槛，5% |
+| `throughput_2p_2s_64B_batch2` | `throughput_benchmark 2 1000000 64 --publishers 2 --batch 2` | 4 | 设门槛，5% |
+| `latency_{futex,spin}_p50_us` | `latency_benchmark 20000 64 {futex,spin}` | 2 | 设门槛，5% |
+| `collect_idle_{0,1,16}_ns` | `collect_idle_benchmark`，每次约 60 ms | 1 | 设门槛，max(5%, 25 ns) |
+| `latency_{futex,spin}_{p99,p999,max}_us` | 同一次延迟测量 | 2 | `REPORT_ONLY`（仅报告） |
+| `control_collect_us` | 同一次控制面测量 | 1 | `OBSERVE`（仅观察） |
+
+- **v3 改名**：v3 之前叫 `4p_4s` 的测量实际只有一个发布者。同样的负载现在叫 `1p_4s`，而 `4p_4s` 真正运行四个发布者。脚本会核对基准程序输出的发布者和订阅者数量，与指标不符即为 `ERROR`。
+- **吞吐**以 `publish_per_sec` 设门槛，同时报告 `delivered_per_sec`（`delivered / seconds`）、`delivery_ratio`（`delivered / (messages * subscribers)`）、`partial` 和 `retries`。只要有一个订阅者收到，一次发布就计数，所以发布速率上升而投递比例下降并不是提升。
+- **尾延迟**（p99、p99.9、max）单独成节，不设门槛。
+- **`control_collect_us`** 不参与 A/A 和 A/B：`control_path_benchmark` 在杀掉一个订阅者后只调用一次 `collect_garbage()`，这种以系统调用为主的单次测量，噪声远大于要分辨的差异。要重新设门槛，须先改为多次重复取中位数。
+
+不设门槛的数值同样必须存在且为有限值。
+
+### Gate v3 判定规则
+
+**A/A 可重复性**比较基线与其第二次编译的中位数：
+
+| 状态 | 数据面与控制面 | 空闲 collect | 后果 |
+|---|---|---|---|
+| `IDEAL` | 不超过 2% | 不超过 max(2%, 10 ns) | 由 A/B 判定 |
+| `CONDITIONAL` | 大于 2%，不超过 5% | 不超过 max(5%, 10 ns) | 同样由 A/B 判定，并在报告中列出 |
+| `INVALID` | 大于 5% | 大于 max(5%, 10 ns) | 该指标不作判定；改善环境后重测 |
+
+**A/B** 使用配对 bootstrap。基线第 *r* 轮与候选第 *r* 轮配成一对，对整对数据做有放回重采样（`BOOTSTRAP_RESAMPLES`，默认值和正式模式下限均为 10000；`BOOTSTRAP_SEED` 默认 20261230，会被记录），每次重采样得到两个中位数之间的一个差值，其 2.5 和 97.5 百分位数构成 95% 置信区间。绝不把两个版本各自的置信区间当作差值的区间。A/A 也报告同样的区间，仅供参考。
+
+一切都按**回退方向**判定，正值表示变差：时间类为 `(候选 - 基线) / 基线`，吞吐为 `(基线 - 候选) / 基线`。空闲 collect 则在每次重采样中计算超出允许增量的部分：`(候选 - 基线) - max(基线的 5%, 25 ns)`。
+
+| 指标判定 | 数据面与控制面 | 空闲 collect |
 |---|---|---|
-| 空 take | `empty_take_benchmark 2000000` | 设门槛，≤ 5% |
-| 控制面 ctor/dtor、`recover()` | `control_path_benchmark`（default 配置行） | 设门槛，≤ 5% |
-| 吞吐（越高越好，按下降计算） | `throughput_benchmark 1 1000000 64`、`4 1000000 64`、`1 1000000 4000`、`4 1000000 4000`、`2 1000000 64 --publishers 2 --batch 2` | 设门槛，下降 ≤ 5% |
-| 延迟 p50 | `latency_benchmark 20000 64 futex` 与 `spin`，绑核 | 设门槛，≤ 5% |
-| 空闲 collect | `collect_idle_benchmark`（0、1、16 个订阅者；迭代次数在基线上校准到约 60 ms） | 设门槛，增量 ≤ max(基线中位数的 5%, 25 ns) |
-| 延迟 p99 | 同上 | `REPORT`（仅报告，不设门槛） |
-| 控制面 collect | `control_path_benchmark` 的 `collect_garbage_us` | `OBSERVE`（观察指标，暂不参与正式 A/A 与回退门槛；见下） |
+| `PASS` | 区间上界 ≤ 5% | 超出量的上界 ≤ 0 |
+| `FAIL` | 区间下界 > 5% | 超出量的下界 > 0 |
+| `INCONCLUSIVE` | 区间跨过门槛 | 区间跨过 0 |
 
-`control_collect_us` 保留为观察指标（`OBSERVE`），暂不参与正式 A/A 与回退门槛：`control_path_benchmark` 只在杀掉一个订阅者后调用一次 `collect_garbage()`，单次测量受系统调用与回收抖动支配，噪声远大于几十纳秒级别的 fence 变化，而空闲路径的重复测量已由 `collect_idle_benchmark` 承担。后续改进方式是在 `control_path_benchmark` 中改为多次重复并取 N 次调用的中位数，待稳定性达标后再重新纳入正式门槛。此调整**不追溯修改**此前在共享虚拟机上得到的两组 `INVALID` 结论（那两组运行在其他多个正式指标上同样超出 2% 的 A/A 门槛）。
-
-### 总判定、退出码与溯源记录
-
-脚本总会加入基线的第二次独立编译作为 A/A 对照（`<基线>-AA`）。必测指标缺失、样本不足（`< ROUNDS`）、`NaN`/`Inf`、非正基线以及测量失败均不得静默通过。
-
-总判定与退出码严格按优先级 **`ERROR (3) > INVALID (2) > FAIL (1) > PASS (0)`** 执行：
+**总判定**取最严重的一项，优先级为 `ERROR > INVALID > FAIL > INCONCLUSIVE > PASS`：
 
 | 判定 | 退出码 | 含义 |
 |---|---|---|
-| `PASS` | `0` | 数据有效、所有设门槛指标的 A/A 偏差 ≤ `AA_MAX`（默认 2%），且候选版本所有设门槛指标满足门槛。 |
-| `FAIL` | `1` | 数据有效且 A/A 合格，但候选版本至少有一项设门槛指标出现超限回退。 |
-| `INVALID` | `2` | 设门槛指标的 A/A 偏差超过 `AA_MAX`，或必测数据缺失 / 样本不足 / `NaN` / `Inf` / 基线非法。 |
-| `ERROR` | `3` | 参数、git、`--formal` 模式下的 dirty 工作区、编译、benchmark 运行或解析异常。 |
+| `PASS` | 0 | 所有候选版本的所有设门槛指标都通过。 |
+| `FAIL` | 1 | 有设门槛指标的回退超过门槛。 |
+| `INVALID` | 2 | A/A 偏差过大；缺少指标或轮次；出现 `NaN`、无穷、负值或零；正式模式下缺少提交 SHA 或二进制哈希。 |
+| `ERROR` | 3 | 参数、git、编译、基准运行或解析错误；发布者或订阅者数量不符；改动了锁定的设置。 |
+| `INCONCLUSIVE` | 4 | 数据有效，但不足以得出结论。 |
 
-`OUT_DIR` 下生成：`provenance.json`（运行模式、基线/候选/参考提交 SHA、编译器及版本、编译参数、独立构建目录、各二进制 SHA-256、主机/内核/CPU/虚拟机检测环境）、`raw_runs.txt`、`raw.csv`、`summary.txt`、`summary.csv` 与 `verdict.json`。自动化单元测试位于 `tests/compare_commits_test.py`（已注册为 CTest 的 `compare_commits_test`），离线覆盖全部判定状态、退出码、优先级、旧二进制防复用、dirty 拒绝与历史版本隔离。
+只有正式模式且判定为 `PASS` 时，`formal_acceptance` 才为 `true`。
+
+### 追加轮次：30、60、90
+
+`INCONCLUSIVE` 的唯一处理办法是这里预先规定的追加方案：总轮数先到 60，再到 90。`--extend-dir DIR --target-rounds N` 用相同的二进制、设置和顺序种子，把新轮次追加到同一个 `raw_runs.txt`，然后对全部轮次一起判定。如果二进制与记录的 SHA-256 不符、提交不存在、设置不同，或（正式模式下）测量脚本或机器有变化，脚本会拒绝执行。之前的判定保存为 `verdict_round<N>.json`，并记录在 `provenance.json` 的 `escalations` 中。新轮次全部测完后才会追加，因此中途打断不会改变任何内容。
+
+到 90 轮仍为 `INCONCLUSIVE` 则不予验收。不要为了得到更好的结果而给 `FAIL` 追加轮次：脚本会发出警告，并记录追加前的判定。
+
+### 超额订阅
+
+指标的并发数大于 `environment.cpu_count`（即 `ALL_CPUS` 中的 CPU 数）时，视为超额订阅，结果中也包含了调度器的影响。这些指标仍计入总判定，但 `summary.txt` 会单独列出，`verdict.json` 也分别给出 `non_oversubscribed_verdict` 和 `oversubscribed_verdict`。
+
+### 环境检查：`scripts/perf-env-check.sh`
+
+脚本报告 CPU 拓扑、P/E 核或大小核容量、SMT 兄弟线程、cpufreq、睿频、供电、温度、负载、中断、虚拟化和允许使用的 CPU。遇到电池供电、调速器不是 `performance`、负载或温度过高、虚拟机、所选 CPU 含 SMT 兄弟线程、混用不同类型的核心以及超额订阅时会发出警告，并从同一类型的不同物理核中推荐 `CPU`、`SUB_CPU` 和 `ALL_CPUS`。相邻编号的 CPU 往往是 SMT 兄弟线程或不同类型的核心，所以 `compare-commits.sh` 的默认值（前两个允许的 CPU）通常不是最佳选择。`--json` 输出机器可读的完整结果，`compare-commits.sh` 会把它存入 `provenance.json`。
+
+### 输出文件
+
+| `OUT_DIR` 中的文件 | 内容 |
+|---|---|
+| `provenance.json` | 提交、二进制与测量脚本的 SHA-256、编译器和参数、种子、轮次顺序、判定规则、追加记录、环境 |
+| `raw_runs.txt`、`raw.csv` | 基准程序原始输出；逐轮解析后的数值 |
+| `summary.txt`、`summary.csv` | 供人阅读的报告；按指标和版本列出的同样内容 |
+| `verdict.json` | 判定、原因，以及每个指标的 A/A 与 A/B 结果 |
+
+已有的 `verdict.json` 不会被悄悄覆盖：`perf_verdict.py` 和 `--analyze-only` 需要显式加 `--overwrite-verdict`。
+
+### 重新分析已有数据：`scripts/analyze-perf.py`
+
+`scripts/analyze-perf.py DATA_DIR` 按 Gate v3 分析已有数据，结果写入 `DATA_DIR/analysis-v3`，不改动原来的判定，并且始终标注 `NON-ACCEPTANCE / DIAGNOSTIC`。v3 之前的数据需要加 `--legacy-v2-raw`，把名称有误的 `4p_4s` 当作 `1p_4s` 读取。这类数据没有真正的 4P4S 测量，版本顺序只是轮换而非随机，没有预热，也没有顺序种子；报告会列出这些局限。
+
+测量脚本的离线测试位于 `tests/compare_commits_test.py`（CTest 名称 `compare_commits_test`）。
 
 ### 0.4 唤醒 fence 性能评估状态
 
-请严格区分以下三个层面：
-
 1. **结构性优化**：`wake_after_recovery()` 将每次调用的 `seq_cst` fence 数量从"每个 wake word 一次"减少为"函数开头一次"（内存序证明见 [无锁设计](lock-free-design.md)）。
-2. **共享虚拟机实测结果（`INVALID`）**：此前在共享虚拟机上收集的两组 30 轮 x86 数据，因多项设门槛指标的 A/A 对照超过 2%，已统一标记为 **`INVALID`**。原始数据仅保留作为诊断证据，不得用于正式性能验收，亦不得据此宣称性能提升或已证明无性能回退。
-3. **正式验收结论**：**待完成（pending）**——需在安静的 x86_64 与 AArch64 裸机环境上，以 `--formal` 模式对已提交的候选 SHA 重新运行并通过 A/A 校准（≤ 2%）。
+2. **已有测量均为 `INVALID`**。PR-0.7 在 ARM（ERC60F）和 x86（i9-13900H）上的两次运行（各 30 轮，基线 `2addcb4`，候选 `e02e207`）按运行当时的规则判为 `INVALID`，**现在仍然是 `INVALID`**。Gate v3 不追溯适用于它们。可以为诊断目的重新分析，但无论结果如何都不能作为验收证据。更早在共享虚拟机上的两组 30 轮 x86 数据同样如此。以上数据都不得用来宣称性能提升或没有回退。
+3. **正式验收待完成**：需要在 x86_64 和 AArch64 硬件上重新进行正式的 Gate v3 测量，且判定为 `PASS`。

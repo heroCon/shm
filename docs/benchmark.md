@@ -17,105 +17,206 @@ latency benchmark's processes.
 ## Comparing versions: `scripts/compare-commits.sh`
 
 `scripts/compare-commits.sh [OPTIONS] REPO OUT_DIR BASELINE CANDIDATE [CANDIDATE...]`
-measures one or more candidate versions against a baseline on one machine and
-decides whether any candidate regressed. Each run compiles every version in a
-fresh independent build directory (`OUT_DIR/build.<random>/bin/`) so stale
-binaries from earlier runs can never be measured. Every benchmark is compiled
-from that version's own sources and `include/` with the same compiler and flags
-(`CXX`, default `g++`; `CXXFLAGS`, default `-O3 -DNDEBUG -std=c++11 -pthread -lrt`);
-`collect_idle_benchmark.cpp` is taken from the checkout the script lives in and
-compiled against each version's headers. Compilation is parallel; measurement is
-strictly serial, pinned with `taskset` when installed, rotating the version
-order every round (`ROUNDS` defaults to 30).
+measures one or more candidates against a baseline on one machine and decides under
+**Gate v3** whether any of them regressed.
 
-### Modes and historical reference isolation
-
-- `--formal` (default): formal acceptance mode. Requires a clean git working
-  tree and traceable commit SHAs for every version argument; directory paths and
-  dirty working trees are rejected with exit code `3` (`ERROR`).
-- `--diagnostic`: explicit non-acceptance mode. Allows directory paths and
-  dirty working trees; every output (`summary.txt`, `verdict.json`, stdout) is
-  permanently stamped `NON-ACCEPTANCE / DIAGNOSTIC`.
-- `--reference REV` (repeatable): measures and reports a historical version for
-  reference only, without allowing its regressions or data gaps to fail or
-  invalidate the candidate's overall verdict.
+| Script | Purpose |
+|---|---|
+| `scripts/perf-env-check.sh` | Is this machine fit for a measurement, and which CPUs should it use? |
+| `scripts/compare-commits.sh` | Build, measure, record provenance, judge. |
+| `scripts/perf_verdict.py` | The verdict engine; the only place where the policy is implemented. |
+| `scripts/analyze-perf.py` | Re-analyze existing data under Gate v3, for diagnosis only. |
 
 ```bash
-# Formal acceptance on a quiet bare-metal host (clean tree, committed SHAs):
-scripts/compare-commits.sh --formal . /tmp/perf <baseline_sha> <candidate_sha>
+# 1. Check the machine; prints warnings and a CPU recommendation.
+scripts/perf-env-check.sh
 
-# With historical reference versions (non-gating):
-scripts/compare-commits.sh --formal --reference 34819ad --reference aaa6633 \
-  . /tmp/perf <baseline_sha> <candidate_sha>
+# 2. Formal acceptance on a quiet bare-metal host, from a clean checkout.
+CPU=2 SUB_CPU=4 ALL_CPUS=0,2,4,6,8,10 \
+  scripts/compare-commits.sh . /tmp/perf <baseline_sha> <candidate_sha>
 
-# Non-acceptance diagnostic smoke run on a working tree:
-ROUNDS=2 scripts/compare-commits.sh --diagnostic . /tmp/smoke 2addcb4 .
+# 3. Only if the verdict is INCONCLUSIVE: 60 rounds in total, then 90.
+scripts/compare-commits.sh --extend-dir /tmp/perf --target-rounds 60
+
+# Diagnostic run of a working tree with a historical reference.
+ROUNDS=6 scripts/compare-commits.sh --diagnostic --reference 34819ad . /tmp/smoke 2addcb4 .
 ```
 
-### Metrics and thresholds
+### Build and measurement
 
-| Metric | Command | Role / Limit |
+- Every version is compiled into a fresh `OUT_DIR/build.<random>/bin/`, with the same
+  compiler and flags (`CXX`, default `g++`; `CXXFLAGS`, default
+  `-O3 -DNDEBUG -std=c++11 -pthread -lrt`), from its own sources and `include/`. Only
+  `collect_idle_benchmark.cpp` comes from the checkout the script lives in.
+- The script adds an **A/A control**: a second, separate build of the baseline, labelled
+  `<baseline>-AA`.
+- `WARMUP_ROUNDS` (default 1) rounds run first and are discarded.
+- The **version order is balanced and randomized**. With three versions, each block of
+  6 rounds is a shuffled copy of all 6 orders, so each version runs first, second and
+  third equally often. With more versions, blocks are randomized Latin squares. The order
+  follows from `ORDER_SEED` (default 20261230); the seed and the resulting
+  `round_schedule` are recorded.
+- Measurement is serial. `CPU` pins the single-threaded benchmarks, `CPU` and `SUB_CPU`
+  the two latency processes, and `ALL_CPUS` (default: every allowed CPU) the
+  multi-threaded benchmarks.
+
+### Formal and diagnostic mode
+
+`--formal` is the default. It accepts a baseline and candidates given as commits, plus the
+automatic A/A control, and nothing else. These are errors (exit code 3): a dirty repository
+or uncommitted harness files, a directory instead of a commit, `--reference`,
+`--only-metrics`, `ROUNDS` below 30, `BOOTSTRAP_RESAMPLES` below 10000, `WARMUP_ROUNDS`
+below 1, any threshold variable, and an `OUT_DIR` that already has a `verdict.json`. The
+engine checks the recorded configuration again, so data collected with other settings, or
+before Gate v3, cannot be analyzed into an acceptance.
+
+`--diagnostic` allows all of that, including the thresholds `AA_IDEAL_PCT`,
+`AA_INVALID_PCT`, `AA_IDLE_NS`, `REGRESS_PCT` and `IDLE_REGRESS_NS`. Its output is
+permanently labelled `NON-ACCEPTANCE / DIAGNOSTIC` and `formal_acceptance` is always
+`false`. Versions added with `--reference` are measured and reported, but their
+regressions, gaps and failures never reach the verdict.
+
+### Metrics
+
+| Metric | Command | Participants | Role |
+|---|---|---|---|
+| `empty_take_ns` | `empty_take_benchmark 2000000` | 1 | gated, 5 % |
+| `control_ctor_dtor_us`, `control_recover_us` | `control_path_benchmark`, default config row | 1 | gated, 5 % |
+| `throughput_1p_1s_{64,4000}B` | `throughput_benchmark 1 1000000 {64,4000}` | 2 | gated, 5 % |
+| `throughput_1p_4s_{64,4000}B` | `throughput_benchmark 4 1000000 {64,4000}` | 5 | gated, 5 % |
+| `throughput_4p_4s_{64,4000}B` | the same with `--publishers 4` | 8 | gated, 5 % |
+| `throughput_2p_2s_64B_batch2` | `throughput_benchmark 2 1000000 64 --publishers 2 --batch 2` | 4 | gated, 5 % |
+| `latency_{futex,spin}_p50_us` | `latency_benchmark 20000 64 {futex,spin}` | 2 | gated, 5 % |
+| `collect_idle_{0,1,16}_ns` | `collect_idle_benchmark`, about 60 ms per run | 1 | gated, max(5 %, 25 ns) |
+| `latency_{futex,spin}_{p99,p999,max}_us` | same latency runs | 2 | `REPORT_ONLY` |
+| `control_collect_us` | same control-path run | 1 | `OBSERVE` |
+
+- **Renamed in v3:** the runs called `4p_4s` before v3 had one publisher. The same load is
+  now called `1p_4s`, and `4p_4s` really runs four publishers. The publisher and subscriber
+  counts printed by the benchmark are checked against the metric; a mismatch is an `ERROR`.
+- **Throughput** is gated on `publish_per_sec`. Reported next to it: `delivered_per_sec`
+  (`delivered / seconds`), `delivery_ratio` (`delivered / (messages * subscribers)`),
+  `partial` and `retries`. A publish counts once one subscriber got it, so a publish rate
+  that rises while the delivery ratio falls is not a gain.
+- **Tail latencies** (p99, p99.9, max) have their own section and are not gated.
+- **`control_collect_us`** is excluded from A/A and A/B: `control_path_benchmark` calls
+  `collect_garbage()` once after a killed subscriber, and a single syscall-heavy shot is
+  far noisier than the differences of interest. It would have to report a median of many
+  repetitions before it could be gated.
+
+Non-gated values must still be present and finite.
+
+### Gate v3
+
+**A/A repeatability** compares the medians of the baseline and its second build:
+
+| Status | Data and control path | Idle collect | Consequence |
+|---|---|---|---|
+| `IDEAL` | up to 2 % | up to max(2 %, 10 ns) | judged by A/B |
+| `CONDITIONAL` | above 2 %, up to 5 % | up to max(5 %, 10 ns) | also judged by A/B; listed in the report |
+| `INVALID` | above 5 % | above max(5 %, 10 ns) | metric not judged; improve the environment and measure again |
+
+**A/B** uses a paired bootstrap. Round *r* of the baseline is paired with round *r* of the
+candidate. Whole pairs are resampled with replacement (`BOOTSTRAP_RESAMPLES`, default and
+formal minimum 10000; `BOOTSTRAP_SEED`, default 20261230, recorded), and each resample
+gives one difference between the two medians. The 2.5th and 97.5th percentiles are the
+95 % confidence interval. Two separate per-version intervals are never used as an interval
+of the difference. The same interval is reported for A/A, for information only.
+
+Everything is judged in the **regression direction**, where positive means worse:
+`(candidate - baseline) / baseline` for times, `(baseline - candidate) / baseline` for
+throughput. For idle collect, each resample instead gives the excess over the allowance,
+`(candidate - baseline) - max(5 % of baseline, 25 ns)`.
+
+| Metric verdict | Data and control path | Idle collect |
 |---|---|---|
-| empty take | `empty_take_benchmark 2000000` | gated, <= 5 % |
-| control ctor/dtor, `recover()` | `control_path_benchmark` (default config row) | gated, <= 5 % |
-| throughput (higher is better; decrease measured) | `throughput_benchmark 1 1000000 64`, `4 1000000 64`, `1 1000000 4000`, `4 1000000 4000`, `2 1000000 64 --publishers 2 --batch 2` | gated, decrease <= 5 % |
-| latency p50 | `latency_benchmark 20000 64 futex` and `spin`, pinned CPUs | gated, <= 5 % |
-| idle collect | `collect_idle_benchmark` with 0, 1 and 16 subscribers, iteration count calibrated once on the baseline to ~60 ms | gated, increment <= max(5 % of baseline median, 25 ns) |
-| latency p99 | same `latency_benchmark` runs | `REPORT` (reported only, not gated) |
-| control collect | `control_path_benchmark` `collect_garbage_us` | `OBSERVE` (excluded from formal A/A and regression gates; see below) |
+| `PASS` | upper bound <= 5 % | upper bound of the excess <= 0 |
+| `FAIL` | lower bound > 5 % | lower bound of the excess > 0 |
+| `INCONCLUSIVE` | the interval contains the limit | the interval contains 0 |
 
-`control_collect_us` is kept as an observation-only metric (`OBSERVE`) rather
-than a formal A/A or regression gate because `control_path_benchmark` invokes
-`collect_garbage()` only once after a killed subscriber: that single-shot,
-syscall-heavy reclaim has run-to-run variance orders of magnitude larger than a
-tens-of-nanoseconds fence delta, whereas `collect_idle_benchmark` measures idle
-`collect_garbage()` over tens of thousands of iterations. Before re-enabling
-`control_collect_us` as a gated metric, `control_path_benchmark` should be
-updated to repeat the measurement many times and report a median of N calls.
-Moving `control_collect_us` to `OBSERVE` does **not** retroactively alter the
-`INVALID` verdict of earlier shared-VM x86 diagnostic runs (which also failed
-A/A calibration on multiple other gated metrics).
-
-### Overall verdicts, exit codes, and provenance
-
-The script always adds an A/A control — a second, separately compiled build of
-the baseline labelled `<baseline>-AA`. Missing required metrics, insufficient
-samples (`< ROUNDS`), `NaN`/`Inf`, non-positive baselines, and benchmark
-failures never silently pass.
-
-Exit codes follow the strict priority **`ERROR (3) > INVALID (2) > FAIL (1) > PASS (0)`**:
+The **overall verdict** is the worst one, in the order
+`ERROR > INVALID > FAIL > INCONCLUSIVE > PASS`:
 
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| `PASS` | `0` | Data valid, A/A within `AA_MAX` (default 2 %) on every gated metric, and every gated candidate metric within its threshold. |
-| `FAIL` | `1` | Data valid and A/A calibrated, but at least one gated candidate metric regressed past its threshold. |
-| `INVALID` | `2` | A/A deviation exceeded `AA_MAX` on a gated metric, or required data is missing / incomplete / `NaN` / `Inf` / invalid baseline. |
-| `ERROR` | `3` | Usage, git, dirty-tree (in `--formal` mode), compilation, benchmark execution, or parse error. |
+| `PASS` | 0 | Every gated metric of every candidate passed. |
+| `FAIL` | 1 | A gated metric regressed beyond its limit. |
+| `INVALID` | 2 | A/A deviation too large; missing metrics or rounds; `NaN`, infinite, negative or zero values; missing commit SHAs or binary hashes in formal mode. |
+| `ERROR` | 3 | Usage, git, build, benchmark or parse error; wrong participant counts; locked setting changed. |
+| `INCONCLUSIVE` | 4 | The data are valid but do not decide. |
 
-Output in `OUT_DIR`: `provenance.json` (mode, baseline/candidate/reference
-commit SHAs, compiler + version, build flags, fresh build directory, per-binary
-SHA-256 digests, and host/kernel/CPU/VM-vs-bare-metal environment),
-`raw_runs.txt`, `raw.csv`, `summary.txt`, `summary.csv`, and `verdict.json`.
-Automated offline tests for the verdict engine, exit codes, priority ordering,
-stale-binary prevention, dirty-tree rejection, and historical reference
-isolation live in `tests/compare_commits_test.py` (registered in CTest as
+`formal_acceptance` is `true` only for a formal run with verdict `PASS`.
+
+### Escalation: 30, 60, 90 rounds
+
+The only answer to `INCONCLUSIVE` is the escalation fixed here in advance: 60 rounds in
+total, then 90. `--extend-dir DIR --target-rounds N` appends rounds to the same
+`raw_runs.txt` with the same binaries, settings and order seed, and judges all rounds
+together. It refuses if the binaries do not match their recorded SHA-256, a commit is
+missing, a setting differs, or (formal) the harness or the machine changed. The previous
+verdict is kept as `verdict_round<N>.json` and recorded under `escalations` in
+`provenance.json`. New rounds are appended only once all of them are measured, so an
+interrupted extension changes nothing.
+
+A run still `INCONCLUSIVE` at 90 rounds is not accepted. Do not extend a `FAIL` in the hope
+of a better result: the script warns about it and records the verdict it started from.
+
+### Oversubscription
+
+A metric is oversubscribed if it has more participants than `environment.cpu_count`, the
+number of CPUs in `ALL_CPUS`. Such results also measure the scheduler. They still count
+towards the overall verdict, but `summary.txt` lists them separately, and `verdict.json`
+has a `non_oversubscribed_verdict` and an `oversubscribed_verdict`.
+
+### Checking the environment: `scripts/perf-env-check.sh`
+
+The script reports topology, P/E cores or big.LITTLE capacities, SMT siblings, cpufreq,
+turbo, power supply, temperature, load, interrupts, virtualization and the allowed CPUs. It
+warns about battery power, a governor other than `performance`, high load or temperature,
+virtual machines, selected SMT siblings, mixed core types and oversubscription. It
+recommends `CPU`, `SUB_CPU` and `ALL_CPUS` from distinct physical cores of one type.
+Neighbouring CPU numbers are often SMT siblings or different core types, so the defaults
+of `compare-commits.sh` (the first two allowed CPUs) are rarely the best choice.
+`--json` prints everything in machine-readable form; `compare-commits.sh` stores that in
+`provenance.json`.
+
+### Output
+
+| File in `OUT_DIR` | Contents |
+|---|---|
+| `provenance.json` | Commits, binary and harness SHA-256, compiler and flags, seeds, round schedule, policy, escalations, environment |
+| `raw_runs.txt`, `raw.csv` | Raw benchmark output; parsed values per round |
+| `summary.txt`, `summary.csv` | Report for people; the same per metric and version |
+| `verdict.json` | Verdict, reasons, and A/A and A/B results per metric |
+
+An existing `verdict.json` is never overwritten silently: `perf_verdict.py` and
+`--analyze-only` need `--overwrite-verdict`.
+
+### Re-analyzing existing data: `scripts/analyze-perf.py`
+
+`scripts/analyze-perf.py DATA_DIR` applies Gate v3 to an existing data set and writes to
+`DATA_DIR/analysis-v3`, leaving the original verdict alone. The result is always
+`NON-ACCEPTANCE / DIAGNOSTIC`. Data from before v3 need `--legacy-v2-raw`, which reads the
+misnamed `4p_4s` runs as `1p_4s`. Such data have no genuine 4P4S runs, a rotated instead of
+a randomized order, no warm-up and no order seed; the report lists these limitations.
+
+The harness is tested offline by `tests/compare_commits_test.py` (CTest:
 `compare_commits_test`).
 
-### Status of 0.4 wake-fence performance evaluation
+### Status of the 0.4 wake-fence performance evaluation
 
-Distinguish three things when reading PR-0.7 results:
-
-1. **Structural optimization**: `wake_after_recovery()` reduces the number of
-   `seq_cst` fences per call from one per wake word to one at the start of the
-   function (see [lock-free design](lock-free-design.md#wake-ups)).
-2. **Diagnostic measurements (shared VM, `INVALID`)**: two 30-round x86 runs
-   were collected on a shared virtual machine and marked **`INVALID`** because
-   the A/A control exceeded 2 % on multiple gated metrics. Raw data are retained
-   for diagnostics only and must not be used to claim a performance gain or to
-   prove the absence of a regression.
-3. **Formal acceptance conclusion**: **pending** — awaiting calibrated bare-metal
-   runs (A/A <= 2 %) on x86_64 and AArch64 using `--formal` against the
-   committed candidate SHA.
+1. **Structural optimization**: `wake_after_recovery()` reduces the number of `seq_cst`
+   fences per call from one per wake word to one at the start of the function (see
+   [lock-free design](lock-free-design.md#wake-ups)).
+2. **Measurements so far are `INVALID`**. The two PR-0.7 runs on ARM (ERC60F) and x86
+   (i9-13900H), 30 rounds each, baseline `2addcb4` against candidate `e02e207`, were
+   `INVALID` under the rules in effect when they ran, and **they remain `INVALID`**. Gate v3
+   does not apply to them retroactively. They may be re-analyzed for diagnosis, but
+   whatever that shows is not acceptance evidence. The same holds for the two earlier
+   30-round x86 runs on a shared virtual machine. None of these data may be used to claim a
+   gain or the absence of a regression.
+3. **Formal acceptance is pending**: it needs new formal Gate v3 runs with verdict `PASS`
+   on x86_64 and AArch64 hardware.
 
 ## 0.4 against 0.3
 

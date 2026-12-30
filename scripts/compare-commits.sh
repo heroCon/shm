@@ -1,986 +1,222 @@
 #!/usr/bin/env bash
 # compare-commits.sh: performance comparison of shm_pubsub versions on one
-# machine. Runs the same benchmarks against every version, round by round,
-# rotating the version order, and reports per-metric medians with a bootstrap
-# confidence interval, change against the baseline, provenance, and a strict
-# PASS/FAIL/INVALID/ERROR verdict with matching exit codes.
+# machine under Gate v3. Builds every version into a fresh directory, runs the
+# same benchmarks round by round in a balanced randomized order, records the
+# full provenance, and lets scripts/perf_verdict.py decide.
 #
 # Usage:
 #   scripts/compare-commits.sh [OPTIONS] REPO OUT_DIR BASELINE CANDIDATE [CANDIDATE...]
+#   scripts/compare-commits.sh --extend-dir DIR --target-rounds N [REPO [BASELINE CANDIDATE...]]
+#   scripts/compare-commits.sh --analyze-only [--diagnostic] [--overwrite-verdict] OUT_DIR
 #
 # Options:
-#   --formal             Formal acceptance mode (default). Rejects dirty working
-#                        trees and directory path versions; requires traceable
-#                        git commit SHAs.
-#   --diagnostic         Non-acceptance / diagnostic mode. Allows directory paths
-#                        and dirty working trees; output is permanently labelled
-#                        NON-ACCEPTANCE / DIAGNOSTIC.
-#   --reference REV      Add a historical reference version. Measured and
-#                        reported, but excluded from the candidate's overall
-#                        PASS/FAIL/INVALID verdict. Repeatable.
-#   --analyze-only       Skip building and measuring; evaluate OUT_DIR/raw_runs.txt
-#                        (used by automated verdict tests).
+#   --formal             Formal acceptance mode (default). Accepts only a
+#                        baseline and candidates given as commits, from a clean
+#                        checkout, with the locked configuration below.
+#   --diagnostic         Non-acceptance mode. Allows directory paths, dirty
+#                        trees, references, metric subsets and custom settings;
+#                        output is permanently labelled NON-ACCEPTANCE /
+#                        DIAGNOSTIC.
+#   --reference REV      Also measure a historical version; it never affects
+#                        the verdict. Repeatable. Diagnostic mode only.
+#   --only-metrics A,B   Measure and judge only these metrics. Diagnostic only.
+#   --order-seed N       Same as ORDER_SEED=N.
+#   --extend-dir DIR     Pre-registered escalation: add rounds to a finished run
+#                        with the same binaries, then judge all rounds together.
+#   --target-rounds N    Total rounds after --extend-dir (formal: 60 or 90).
+#   --analyze-only       Only evaluate OUT_DIR/raw_runs.txt.
+#   --overwrite-verdict  Allow replacing OUT_DIR/verdict.json (diagnostic runs
+#                        and --analyze-only).
 #   -h, --help           Show this help and exit 0.
 #
-# Exit codes (priority: ERROR > INVALID > FAIL > PASS):
-#   0  PASS     Data valid and all gated candidate metrics within thresholds.
-#   1  FAIL     Data valid, but at least one gated candidate metric regressed.
-#   2  INVALID  A/A deviation exceeded AA_MAX, or data incomplete / NaN / Inf /
-#               invalid baseline.
-#   3  ERROR    Usage, git, dirty-tree, build, benchmark execution, or parse error.
+# Exit codes (priority: ERROR > INVALID > FAIL > INCONCLUSIVE > PASS):
+#   0  PASS          Every gated candidate metric is within its limit.
+#   1  FAIL          A gated candidate metric regressed beyond its limit.
+#   2  INVALID       A/A deviation too large, or incomplete / unusable data.
+#   3  ERROR         Usage, git, build, benchmark or parse error.
+#   4  INCONCLUSIVE  A confidence interval straddles a limit; add rounds.
 #
 # Environment:
-#   CXX                  Compiler (default: g++)
-#   CXXFLAGS             Compiler flags (default: "-O3 -DNDEBUG -std=c++11 -pthread -lrt")
-#   ROUNDS               Measured rounds (default: 30)
+#   CXX, CXXFLAGS        Compiler (g++) and flags
+#                        (-O3 -DNDEBUG -std=c++11 -pthread -lrt)
 #   JOBS                 Parallel compile jobs (default: nproc)
-#   CPU                  First CPU to pin single-threaded benchmarks to
-#   SUB_CPU              Second CPU for latency_benchmark
+#   ROUNDS               Measured rounds (default: 30; formal: at least 30)
+#   WARMUP_ROUNDS        Discarded rounds first (default: 1; formal: at least 1)
+#   ORDER_SEED           Seed of the version order (default: 20261230)
+#   BOOTSTRAP_RESAMPLES  Default 10000; formal: at least 10000
+#   BOOTSTRAP_SEED       Default 20261230
+#   CPU, SUB_CPU         CPUs of the single-threaded and latency benchmarks
+#   ALL_CPUS             CPU list of the multi-threaded benchmarks (default: all
+#                        allowed). scripts/perf-env-check.sh recommends values.
 #   LATENCY_INTERVAL_US  Send interval of latency_benchmark (default: 100)
-#   AA_MAX               Allowed A/A deviation in percent (default: 2)
 #   KEEP_WORKTREES=1     Keep temporary git worktrees
+#   AA_IDEAL_PCT (2), AA_INVALID_PCT (5), AA_IDLE_NS (10), REGRESS_PCT (5),
+#   IDLE_REGRESS_NS (25) Thresholds; may only be set in diagnostic mode.
 #
-# Thresholds (unchanged):
-#   data path     empty_take_ns, control_ctor_dtor_us, control_recover_us,
-#                 throughput_* (decrease), latency_*_p50_us: <= 5%
-#   idle collect  collect_idle_{0,1,16}_ns: increment <= max(5% of baseline, 25 ns)
-#   report only   latency_futex_p99_us, latency_spin_p99_us (not gated)
-#   observation   control_collect_us (single-shot syscall-heavy; excluded from
-#                 formal A/A and regression gates for now)
-#
-# Works on x86_64 and aarch64 Linux. Needs bash, coreutils, git, sha256sum,
-# and python3; uses taskset when installed.
+# The policy is documented in docs/benchmark.md. Works on x86_64 and aarch64
+# Linux. Needs bash, coreutils, git and python3; uses taskset when installed.
 set -uo pipefail
 
-EXIT_PASS=0
-EXIT_FAIL=1
-EXIT_INVALID=2
 EXIT_ERROR=3
+SELF_DIR=$(cd "$(dirname "$0")/.." && pwd)
+HARNESS_FILES=(scripts/compare-commits.sh scripts/perf_verdict.py scripts/perf-env-check.sh
+  benchmarks/collect_idle_benchmark.cpp)
+BENCH_NAMES=(empty_take control_path throughput latency)  # built from each version's sources
+THRESHOLD_VARS=(AA_IDEAL_PCT AA_INVALID_PCT AA_IDLE_NS REGRESS_PCT IDLE_REGRESS_NS)
 
 usage() {
   sed -n '2,/^set -uo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
 }
+warn() { echo "compare-commits: WARN: $*" >&2; }
+die() {
+  echo "compare-commits: ERROR: $*" >&2
+  exit "$EXIT_ERROR"
+}
+# Python with perf_verdict importable; the program comes from stdin.
+py() { PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$SELF_DIR/scripts" python3 - "$@"; }
 
-MODE="formal"
+# --- Options ----------------------------------------------------------------
+MODE=formal
+MODE_GIVEN=""
 ANALYZE_ONLY=0
+OVERWRITE=0
+EXTEND_DIR=""
+TARGET_ROUNDS=""
+ONLY_METRICS=""
 REF_ARGS=()
 POS_ARGS=()
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --formal)
-      MODE="formal"
-      shift
-      ;;
-    --diagnostic)
-      MODE="diagnostic"
-      shift
-      ;;
-    --reference)
-      if [[ $# -lt 2 ]]; then
-        echo "compare-commits: --reference requires an argument" >&2
-        exit "$EXIT_ERROR"
-      fi
-      REF_ARGS+=("$2")
+    --reference | --only-metrics | --order-seed | --extend-dir | --target-rounds)
+      [[ $# -ge 2 && -n $2 ]] || die "$1 requires an argument"
+      case "$1" in
+        --reference) REF_ARGS+=("$2") ;;
+        --only-metrics) ONLY_METRICS=${ONLY_METRICS:+$ONLY_METRICS,}$2 ;;
+        --order-seed) ORDER_SEED=$2 ;;
+        --extend-dir) EXTEND_DIR=$2 ;;
+        --target-rounds) TARGET_ROUNDS=$2 ;;
+      esac
       shift 2
       ;;
-    --analyze-only)
-      ANALYZE_ONLY=1
+    --formal | --diagnostic)
+      [[ -z $MODE_GIVEN || $MODE_GIVEN == "${1#--}" ]] || die "--formal and --diagnostic exclude each other"
+      MODE=${1#--}
+      MODE_GIVEN=$MODE
       shift
       ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    --)
-      shift
-      while [[ $# -gt 0 ]]; do POS_ARGS+=("$1"); shift; done
-      ;;
-    -*)
-      echo "compare-commits: unknown option: $1" >&2
-      exit "$EXIT_ERROR"
-      ;;
-    *)
-      POS_ARGS+=("$1")
-      shift
-      ;;
+    --analyze-only) ANALYZE_ONLY=1; shift ;;
+    --overwrite-verdict) OVERWRITE=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    --) shift; POS_ARGS+=("$@"); break ;;
+    -*) die "unknown option: $1" ;;
+    *) POS_ARGS+=("$1"); shift ;;
   esac
 done
 
-run_analysis() {
-  local raw_path=$1 out_dir=$2 meta_json=$3
-  python3 - "$raw_path" "$out_dir" "$meta_json" <<'PY'
-import csv
-import json
-import math
-import os
-import random
-import statistics
-import sys
+for tool in python3 git; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
 
-EXIT_PASS = 0
-EXIT_FAIL = 1
-EXIT_INVALID = 2
-EXIT_ERROR = 3
-
-def _fatal(msg):
-    sys.stderr.write("compare-commits: ERROR: %s\n" % msg)
-    sys.exit(EXIT_ERROR)
-
-raw_path, out_dir, meta_path = sys.argv[1:4]
-try:
-    with open(meta_path, "r", encoding="utf-8") as fh:
-        meta = json.load(fh)
-    if not isinstance(meta, dict) or "base_label" not in meta:
-        _fatal("provenance.json missing required 'base_label' key")
-except Exception as exc:
-    _fatal("cannot read provenance.json (%s): %s" % (meta_path, exc))
-
-mode = meta.get("mode", "formal")
-base_label = meta["base_label"]
-candidate_labels = list(meta.get("candidate_labels", []))
-reference_labels = set(meta.get("reference_labels", []))
-aa_label = meta.get("aa_label")
-aa_max = float(meta.get("aa_max", 2.0))
-rounds = int(meta.get("rounds", 30))
-failed = int(meta.get("failed", 0))
-cpu = str(meta.get("cpu", "?"))
-sub_cpu = str(meta.get("sub_cpu", "?"))
-cxx = str(meta.get("compiler", "?"))
-cxx_ver = str(meta.get("compiler_version", "?"))
-cxxflags = str(meta.get("build_flags", "?"))
-build_dir = str(meta.get("build_dir", "?"))
-env_info = meta.get("environment", {})
-
-# key, unit, direction, class, absolute floor (in unit), source
-# class:
-#   "data"    -> gated (<= 5% regression) + A/A gated (<= aa_max%)
-#   "idle"    -> gated (<= max(5%, floor)) + A/A gated (<= aa_max%)
-#   "report"  -> reported only (latency p99), required to parse/be finite, not gated
-#   "observe" -> observation only (control_collect_us), excluded from A/A and regression gates
-METRICS = [
-    ("empty_take_ns", "ns", "lower", "data", 0.0, "empty_take_benchmark 2000000"),
-    ("control_ctor_dtor_us", "us", "lower", "data", 0.0, "control_path_benchmark endpoint_ctor_dtor_us"),
-    ("control_recover_us", "us", "lower", "data", 0.0, "control_path_benchmark recover_us"),
-    ("control_collect_us", "us", "lower", "observe", 0.0,
-     "control_path_benchmark collect_garbage_us (observation only)"),
-    ("throughput_1p_1s_64B", "msg/s", "higher", "data", 0.0, "throughput 1 1000000 64"),
-    ("throughput_4p_4s_64B", "msg/s", "higher", "data", 0.0, "throughput 4 1000000 64"),
-    ("throughput_1p_1s_4000B", "msg/s", "higher", "data", 0.0, "throughput 1 1000000 4000"),
-    ("throughput_4p_4s_4000B", "msg/s", "higher", "data", 0.0, "throughput 4 1000000 4000"),
-    ("throughput_2p_2s_64B_batch2", "msg/s", "higher", "data", 0.0,
-     "throughput 2 1000000 64 --publishers 2 --batch 2"),
-    ("latency_futex_p50_us", "us", "lower", "data", 0.0, "latency 20000 64 futex p50"),
-    ("latency_futex_p99_us", "us", "lower", "report", 0.0, "latency 20000 64 futex p99"),
-    ("latency_spin_p50_us", "us", "lower", "data", 0.0, "latency 20000 64 spin p50"),
-    ("latency_spin_p99_us", "us", "lower", "report", 0.0, "latency 20000 64 spin p99"),
-    ("collect_idle_0_ns", "ns", "lower", "idle", 25.0, "collect_idle_benchmark 0 subscribers"),
-    ("collect_idle_1_ns", "ns", "lower", "idle", 25.0, "collect_idle_benchmark 1 subscriber"),
-    ("collect_idle_16_ns", "ns", "lower", "idle", 25.0, "collect_idle_benchmark 16 subscribers"),
-]
-METRIC_KEYS = [m[0] for m in METRICS]
-
-
-def parse_float(tok):
-    val = float(tok.strip())
-    return val
-
-
-def parse_line(key, payload):
-    """Yields (metric, float_value) from one benchmark run's output. Raises ValueError on bad float."""
-    out = []
-    for line in payload.split(";"):
-        f = [x.strip() for x in line.split(",")]
-        if key == "empty_take":
-            if len(f) >= 2 and f[0].isdigit():
-                out.append(("empty_take_ns", parse_float(f[1])))
-        elif key == "control_path":
-            if len(f) >= 8 and f[0] == "default":
-                out.append(("control_ctor_dtor_us", parse_float(f[4])))
-                out.append(("control_recover_us", parse_float(f[5])))
-                out.append(("control_collect_us", parse_float(f[7])))
-        elif key.startswith("throughput:"):
-            if len(f) >= 10 and f[0] == "shm":
-                out.append(("throughput_" + key.split(":", 1)[1], parse_float(f[9])))
-        elif key.startswith("latency:"):
-            mode_s = key.split(":", 1)[1]
-            if len(f) >= 6 and f[0] == "shm":
-                out.append(("latency_%s_p50_us" % mode_s, parse_float(f[4])))
-                out.append(("latency_%s_p99_us" % mode_s, parse_float(f[5])))
-        elif key.startswith("collect_idle:"):
-            n = key.split(":", 1)[1]
-            if len(f) >= 3 and f[0].isdigit():
-                out.append(("collect_idle_%s_ns" % n, parse_float(f[2])))
-    return out
-
-
-overall_errors = []
-overall_invalid = []
-overall_fail = []
-aa_offenders = []
-
-if rounds < 1:
-    overall_errors.append("ROUNDS must be >= 1 (got %d)" % rounds)
-if not candidate_labels:
-    overall_errors.append("no candidate version specified")
-if failed:
-    overall_errors.append("at least one benchmark process exited with a non-zero status")
-
-values = {}      # (metric, label) -> {round: value}
-nonfinite = {}   # (metric, label) -> list of (round, raw_value)
-seen_labels = []
-
-if not os.path.isfile(raw_path):
-    overall_errors.append("raw_runs file missing: %s" % raw_path)
-else:
-    with open(raw_path, "r", encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, 1):
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) != 4:
-                overall_errors.append("malformed raw line %d: %s" % (lineno, line[:120]))
-                continue
-            rnd_s, label, key, payload = parts
-            if label not in seen_labels:
-                seen_labels.append(label)
-            try:
-                rnd = int(rnd_s)
-            except ValueError:
-                overall_errors.append("bad round at line %d: %s" % (lineno, rnd_s))
-                continue
-            try:
-                parsed = parse_line(key, payload)
-            except ValueError as exc:
-                if label not in reference_labels:
-                    overall_errors.append(
-                        "unparseable float at line %d (%s %s): %s" % (lineno, label, key, exc)
-                    )
-                continue
-            if not parsed:
-                if label not in reference_labels:
-                    overall_errors.append(
-                        "no values parsed at line %d (round %d %s %s): %s"
-                        % (lineno, rnd, label, key, payload[:120])
-                    )
-                continue
-            for metric, value in parsed:
-                if not math.isfinite(value):
-                    nonfinite.setdefault((metric, label), []).append((rnd, value))
-                else:
-                    values.setdefault((metric, label), {})[rnd] = value
-
-# Preserve declared order: baseline, candidates, references, AA, plus any extra seen
-labels = []
-for lbl in [base_label] + candidate_labels + sorted(reference_labels) + ([aa_label] if aa_label else []):
-    if lbl and lbl not in labels:
-        labels.append(lbl)
-
-# Write raw.csv
-with open(os.path.join(out_dir, "raw.csv"), "w", newline="", encoding="utf-8") as fh:
-    w = csv.writer(fh)
-    w.writerow(["round", "version", "metric", "value"])
-    for (metric, label), per_round in sorted(values.items()):
-        for rnd in sorted(per_round):
-            w.writerow([rnd, label, metric, "%.6g" % per_round[rnd]])
-
-rng = random.Random(20261229)
-BOOT = 2000
-
-
-def median(xs):
-    return statistics.median(xs)
-
-
-def mad(xs, med):
-    return median([abs(x - med) for x in xs])
-
-
-def boot_ci(xs, med):
-    n = len(xs)
-    if n < 2:
-        return med, med
-    res = []
-    for _ in range(BOOT):
-        res.append(median([xs[rng.randrange(n)] for _ in range(n)]))
-    res.sort()
-    return res[int(0.025 * (BOOT - 1))], res[int(0.975 * (BOOT - 1))]
-
-
-def pct(xs, q):
-    s = sorted(xs)
-    if not s:
-        return float("nan")
-    pos = q * (len(s) - 1)
-    lo = int(pos)
-    hi = min(lo + 1, len(s) - 1)
-    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
-
-
-# Determine which labels participate in formal validity checks
-gating_labels = [base_label] + list(candidate_labels) + ([aa_label] if aa_label else [])
-if not aa_label or aa_label not in seen_labels:
-    overall_invalid.append("missing A/A control (%s)" % (aa_label or "none"))
-
-stats = {}  # (metric, label) -> dict
-for metric, unit, direction, klass, floor, source in METRICS:
-    for label in labels:
-        is_ref = label in reference_labels
-        nf = nonfinite.get((metric, label), [])
-        if nf and not is_ref:
-            overall_invalid.append(
-                "%s / %s has non-finite value(s) (%s)"
-                % (metric, label, ", ".join("r%d=%s" % (r, v) for r, v in nf[:3]))
-            )
-            continue
-        if nf and is_ref:
-            continue
-        per_round = values.get((metric, label), {})
-        xs = [per_round[r] for r in sorted(per_round)]
-        if len(xs) == 0:
-            if not is_ref and klass != "observe":
-                overall_invalid.append("%s / %s missing (0 of %d rounds)" % (metric, label, rounds))
-            continue
-        if len(xs) < rounds:
-            if not is_ref and klass != "observe":
-                overall_invalid.append(
-                    "%s / %s insufficient samples (%d of %d rounds)" % (metric, label, len(xs), rounds)
-                )
-            continue
-        med = median(xs)
-        if not math.isfinite(med):
-            if not is_ref:
-                overall_invalid.append("%s / %s non-finite median" % (metric, label))
-            continue
-        lo, hi = boot_ci(xs, med)
-        stats[(metric, label)] = {
-            "n": len(xs),
-            "median": med,
-            "mad": mad(xs, med),
-            "ci_lo": lo,
-            "ci_hi": hi,
-            "p95": pct(xs, 0.95),
-        }
-
-rows = []
-lines = []
-header = [
-    "metric", "unit", "version", "role", "class", "n", "median", "mad", "ci95_lo", "ci95_hi",
-    "p95_over_rounds", "change_vs_base_pct", "delta_abs_ns", "limit", "verdict",
-]
-
-for metric, unit, direction, klass, floor, source in METRICS:
-    base = stats.get((metric, base_label))
-    lines.append("")
-    lines.append("%s  [%s, %s is better; %s]" % (metric, unit, direction, source))
-    if base is None:
-        lines.append("  no usable data for baseline %s" % base_label)
-        if klass != "observe":
-            overall_invalid.append("%s: baseline %s has no usable data" % (metric, base_label))
-        continue
-    if base["median"] <= 0.0 or not math.isfinite(base["median"]):
-        lines.append("  invalid baseline median (%.6g) for %s" % (base["median"], base_label))
-        if klass != "observe":
-            overall_invalid.append(
-                "%s: invalid baseline median %.6g for %s" % (metric, base["median"], base_label)
-            )
-        continue
-
-    for label in labels:
-        s = stats.get((metric, label))
-        if label == base_label:
-            role = "baseline"
-        elif label == aa_label:
-            role = "aa"
-        elif label in reference_labels:
-            role = "reference"
-        else:
-            role = "candidate"
-
-        if s is None:
-            lines.append("  %-24s [%s] no usable data" % (label, role))
-            continue
-
-        change = (s["median"] - base["median"]) / base["median"] * 100.0
-        delta = s["median"] - base["median"]
-        delta_ns = delta * 1000.0 if unit == "us" else (delta if unit == "ns" else float("nan"))
-
-        if role == "baseline":
-            verdict = "BASELINE"
-            limit_text = "-"
-        elif klass == "observe":
-            verdict = "OBSERVE"
-            limit_text = "observation only (not gated)"
-        elif klass == "report":
-            verdict = "REPORT"
-            limit_text = "reported only (not gated)"
-        elif role == "aa":
-            dev = abs(change)
-            limit_text = "|delta| <= %.2f%% (A/A)" % aa_max
-            if dev > aa_max:
-                verdict = "INVALID_AA"
-                aa_offenders.append("%s (%.2f%%)" % (metric, dev))
-            else:
-                verdict = "PASS_AA"
-        else:
-            if klass == "idle":
-                allowed = max(0.05 * base["median"], floor)
-                regress = delta
-                regress_pct = change
-                limit_text = "<= max(5%%, %g ns)" % (floor * 1000.0 if unit == "us" else floor)
-            else:
-                allowed = 0.05 * base["median"]
-                regress = -delta if direction == "higher" else delta
-                regress_pct = -change if direction == "higher" else change
-                limit_text = "<= 5%"
-
-            if role == "reference":
-                verdict = "REFERENCE" if regress <= allowed else "REFERENCE_REGRESSED"
-            else:
-                if regress <= allowed:
-                    verdict = "PASS"
-                else:
-                    verdict = "FAIL"
-                    overall_fail.append("%s / %s (%+.2f%%)" % (metric, label, regress_pct))
-
-        p95_text = "%.3f" % s["p95"] if metric.startswith("latency_") else "-"
-        lines.append(
-            "  %-24s [%-9s] n=%-3d median=%-14.3f MAD=%-10.3f CI95=[%.3f, %.3f] p95=%-10s "
-            "vs base %+8.2f%%  d=%s  limit %s  %s"
-            % (
-                label, role, s["n"], s["median"], s["mad"], s["ci_lo"], s["ci_hi"], p95_text,
-                change,
-                ("%+0.1f ns" % delta_ns) if math.isfinite(delta_ns) else "n/a",
-                limit_text, verdict,
-            )
-        )
-        rows.append([
-            metric, unit, label, role, klass, s["n"], "%.6g" % s["median"], "%.6g" % s["mad"],
-            "%.6g" % s["ci_lo"], "%.6g" % s["ci_hi"],
-            p95_text if p95_text != "-" else "",
-            "%.4f" % change,
-            "%.4g" % delta_ns if math.isfinite(delta_ns) else "",
-            limit_text, verdict,
-        ])
-
-if aa_offenders:
-    overall_invalid.append("A/A deviation > %.2f%% on: %s" % (aa_max, ", ".join(aa_offenders)))
-
-# Strict priority: ERROR > INVALID > FAIL > PASS
-if overall_errors:
-    final_verdict = "ERROR"
-    exit_code = EXIT_ERROR
-    verdict_detail = "; ".join(overall_errors[:8])
-elif overall_invalid:
-    final_verdict = "INVALID"
-    exit_code = EXIT_INVALID
-    verdict_detail = "; ".join(overall_invalid[:8])
-elif overall_fail:
-    final_verdict = "FAIL"
-    exit_code = EXIT_FAIL
-    verdict_detail = "; ".join(overall_fail[:8])
-else:
-    final_verdict = "PASS"
-    exit_code = EXIT_PASS
-    verdict_detail = "every gated metric of every candidate version is within its limit and A/A is calibrated"
-
-with open(os.path.join(out_dir, "summary.csv"), "w", newline="", encoding="utf-8") as fh:
-    w = csv.writer(fh)
-    w.writerow(header)
-    w.writerows(rows)
-
-verdict_obj = {
-    "verdict": final_verdict,
-    "exit_code": exit_code,
-    "mode": mode,
-    "banner": None if mode == "formal" else "NON-ACCEPTANCE / DIAGNOSTIC",
-    "formal_acceptance": (mode == "formal" and final_verdict == "PASS"),
-    "detail": verdict_detail,
-    "errors": overall_errors,
-    "invalid_reasons": overall_invalid,
-    "fail_reasons": overall_fail,
-    "aa_offenders": aa_offenders,
-}
-with open(os.path.join(out_dir, "verdict.json"), "w", encoding="utf-8") as fh:
-    json.dump(verdict_obj, fh, indent=2)
-    fh.write("\n")
-
-head = []
-head.append("compare-commits summary")
-if mode != "formal":
-    head.append("*** NON-ACCEPTANCE / DIAGNOSTIC RUN — NOT VALID FOR FORMAL PERFORMANCE ACCEPTANCE ***")
-head.append("mode: %s" % mode)
-head.append("baseline: %s (sha: %s)" % (base_label, meta.get("baseline_sha") or "untracked"))
-head.append("candidates: %s" % ", ".join(
-    "%s (sha: %s)" % (c, meta.get("version_shas", {}).get(c) or "untracked") for c in candidate_labels
-))
-if reference_labels:
-    head.append("references (non-gating): %s" % ", ".join(
-        "%s (sha: %s)" % (r, meta.get("version_shas", {}).get(r) or "untracked") for r in sorted(reference_labels)
-    ))
-head.append("rounds: %d   aa_max: %.2f%%   cpus: %s / %s" % (rounds, aa_max, cpu, sub_cpu))
-head.append("compiler: %s (%s)" % (cxx, cxx_ver))
-head.append("build_flags: %s" % cxxflags)
-head.append("build_dir: %s" % build_dir)
-if env_info:
-    head.append("environment: arch=%s kernel=%s virt=%s cpu=%s" % (
-        env_info.get("arch", "?"), env_info.get("kernel", "?"),
-        env_info.get("virtualization", "?"), env_info.get("cpu_model", "?"),
-    ))
-head.append("thresholds: data path <= 5%; idle collect increment <= max(5% of baseline, 25 ns);")
-head.append("            control_collect_us = OBSERVE (excluded from A/A and regression gates);")
-head.append("            latency p99 = REPORT; reference versions excluded from candidate verdict.")
-head.append("")
-aa_line = "A/A control (%s vs %s): " % (aa_label or "none", base_label)
-if not aa_label or aa_label not in seen_labels:
-    aa_line += "missing"
-elif aa_offenders:
-    aa_line += "INVALID — deviation above %.2f%% on %s" % (aa_max, ", ".join(aa_offenders))
-else:
-    aa_line += "within %.2f%% on every gated metric" % aa_max
-head.append(aa_line)
-
-verdict_line = "VERDICT: %s: %s" % (final_verdict, verdict_detail)
-if mode != "formal":
-    verdict_line += " [DIAGNOSTIC / NON-ACCEPTANCE]"
-
-report = "\n".join(head + lines + ["", verdict_line, ""])
-with open(os.path.join(out_dir, "summary.txt"), "w", encoding="utf-8") as fh:
-    fh.write(report)
-print(report)
-sys.exit(exit_code)
-PY
-  local py_rc=$?
-  case "$py_rc" in
-    0|1|2|3) return "$py_rc" ;;
-    *) return "$EXIT_ERROR" ;;
+run_analysis() {  # perf_verdict options...
+  python3 "$SELF_DIR/scripts/perf_verdict.py" "$OUT" "$@"
+  local rc=$?
+  # Exit code 1 is also what a crashed interpreter returns: a verdict only
+  # counts if verdict.json was written.
+  case "$rc" in
+    0 | 1 | 2 | 4) [[ -f $OUT/verdict.json ]] && return "$rc" ;;
   esac
+  return "$EXIT_ERROR"
 }
 
 if (( ANALYZE_ONLY )); then
-  if [[ ${#POS_ARGS[@]} -lt 1 ]]; then
-    echo "compare-commits: --analyze-only requires OUT_DIR" >&2
-    exit "$EXIT_ERROR"
-  fi
-  OUT=$(cd "${POS_ARGS[0]}" 2>/dev/null && pwd) || {
-    echo "compare-commits: OUT_DIR ${POS_ARGS[0]} does not exist" >&2
-    exit "$EXIT_ERROR"
-  }
-  META_JSON="$OUT/provenance.json"
-  if [[ ! -f $META_JSON ]]; then
-    echo "compare-commits: --analyze-only requires $META_JSON" >&2
-    exit "$EXIT_ERROR"
-  fi
-  run_analysis "$OUT/raw_runs.txt" "$OUT" "$META_JSON"
+  [[ ${#POS_ARGS[@]} -eq 1 ]] || die "--analyze-only requires exactly one OUT_DIR"
+  OUT=$(cd "${POS_ARGS[0]}" 2>/dev/null && pwd) || die "OUT_DIR ${POS_ARGS[0]} does not exist"
+  analysis_args=()
+  [[ $MODE_GIVEN == diagnostic ]] && analysis_args+=(--diagnostic)
+  (( OVERWRITE )) && analysis_args+=(--overwrite-verdict)
+  run_analysis ${analysis_args[@]+"${analysis_args[@]}"}
   exit $?
 fi
 
-if [[ ${#POS_ARGS[@]} -lt 4 ]]; then
-  usage
-  exit "$EXIT_ERROR"
-fi
-
-REPO_ARG=${POS_ARGS[0]}
-OUT_ARG=${POS_ARGS[1]}
-VERSION_ARGS=("${POS_ARGS[@]:2}")
-
-if [[ ! -d $REPO_ARG ]]; then
-  echo "compare-commits: REPO $REPO_ARG is not a directory" >&2
-  exit "$EXIT_ERROR"
-fi
-REPO=$(cd "$REPO_ARG" && pwd)
-if ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
-  echo "compare-commits: $REPO is not a git repository" >&2
-  exit "$EXIT_ERROR"
-fi
-SELF_DIR=$(cd "$(dirname "$0")/.." && pwd)
-OUT=$(mkdir -p "$OUT_ARG" && cd "$OUT_ARG" && pwd) || exit "$EXIT_ERROR"
-
-for tool in python3 git sha256sum; do
-  command -v "$tool" >/dev/null 2>&1 || {
-    echo "compare-commits: $tool is required" >&2
-    exit "$EXIT_ERROR"
-  }
-done
-
-CXX=${CXX:-g++}
-CXXFLAGS=${CXXFLAGS:--O3 -DNDEBUG -std=c++11 -pthread -lrt}
-ROUNDS=${ROUNDS:-30}
-JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
-AA_MAX=${AA_MAX:-2}
-if [[ ! $ROUNDS =~ ^[0-9]+$ ]] || (( ROUNDS < 1 )); then
-  echo "compare-commits: ERROR: ROUNDS must be a positive integer (got '$ROUNDS')" >&2
-  exit "$EXIT_ERROR"
-fi
-if [[ ! $JOBS =~ ^[0-9]+$ ]] || (( JOBS < 1 )); then
-  echo "compare-commits: ERROR: JOBS must be a positive integer (got '$JOBS')" >&2
-  exit "$EXIT_ERROR"
-fi
-if ! python3 -c "import math,sys; v=float(sys.argv[1]); sys.exit(0 if (math.isfinite(v) and v >= 0.0) else 1)" "$AA_MAX" 2>/dev/null; then
-  echo "compare-commits: ERROR: AA_MAX must be a finite non-negative number (got '$AA_MAX')" >&2
-  exit "$EXIT_ERROR"
-fi
-command -v "$CXX" >/dev/null 2>&1 || {
-  echo "compare-commits: compiler $CXX not found" >&2
-  exit "$EXIT_ERROR"
+# --- Shared steps -----------------------------------------------------------
+require_uint() {  # name minimum
+  local value=${!1}
+  [[ $value =~ ^(0|[1-9][0-9]{0,8})$ ]] && (( value >= $2 )) ||
+    die "$1 must be an integer >= $2 (got '$value')"
 }
-CXX_VERSION=$("$CXX" --version 2>&1 | head -n 1)
 
-# --- Formal mode cleanliness checks ----------------------------------------
-REPO_DIRTY=0
-if [[ -n $(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null) ]]; then
-  REPO_DIRTY=1
-fi
-SELF_IS_GIT=0
-SELF_HEAD=""
-SELF_DIRTY=0
-if git -C "$SELF_DIR" rev-parse --git-dir >/dev/null 2>&1; then
-  SELF_IS_GIT=1
-  SELF_HEAD=$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null || true)
-  if [[ -n $(git -C "$SELF_DIR" status --porcelain -- scripts/compare-commits.sh benchmarks/collect_idle_benchmark.cpp 2>/dev/null) ]]; then
-    SELF_DIRTY=1
-  fi
-fi
-
-if [[ $MODE == "formal" ]]; then
-  if (( REPO_DIRTY )); then
-    echo "compare-commits: ERROR: formal acceptance rejects a dirty working tree in $REPO." >&2
-    echo "compare-commits: Commit your changes and pass commit SHAs, or re-run with --diagnostic for a non-acceptance run." >&2
-    exit "$EXIT_ERROR"
-  fi
-  if (( ! SELF_IS_GIT )); then
-    echo "compare-commits: ERROR: formal acceptance requires scripts/compare-commits.sh to run from a git checkout." >&2
-    exit "$EXIT_ERROR"
-  fi
-  if (( SELF_DIRTY )); then
-    echo "compare-commits: ERROR: formal acceptance rejects uncommitted changes to scripts/compare-commits.sh or benchmarks/collect_idle_benchmark.cpp." >&2
-    exit "$EXIT_ERROR"
-  fi
-fi
-
-# --- Fresh independent build directory (never reuse old binaries) -----------
-BUILD_DIR=$(mktemp -d "$OUT/build.XXXXXX") || exit "$EXIT_ERROR"
-BIN_ROOT=$BUILD_DIR/bin
-mkdir -p "$BIN_ROOT" || exit "$EXIT_ERROR"
-RAW=$OUT/raw_runs.txt
-: > "$RAW"
-
-# --- CPUs and environment ---------------------------------------------------
-CPUS_ALLOWED=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status 2>/dev/null)
-[[ -n $CPUS_ALLOWED ]] || CPUS_ALLOWED=0
-read -r CPU_DEFAULT SUB_DEFAULT CPU_COUNT <<< "$(python3 - "$CPUS_ALLOWED" <<'PY'
-import sys
-cpus = []
-for part in sys.argv[1].split(','):
-    if '-' in part:
-        lo, hi = part.split('-', 1)
-        cpus.extend(range(int(lo), int(hi) + 1))
-    elif part:
-        cpus.append(int(part))
-first = cpus[0] if cpus else 0
-second = cpus[1] if len(cpus) > 1 else first
-print(first, second, max(len(cpus), 1))
-PY
-)"
-CPU=${CPU:-$CPU_DEFAULT}
-SUB_CPU=${SUB_CPU:-$SUB_DEFAULT}
-HAVE_TASKSET=0
-command -v taskset >/dev/null 2>&1 && HAVE_TASKSET=1
-PIN=()
-PIN_ALL=()
-if (( HAVE_TASKSET )); then
-  PIN=(taskset -c "$CPU")
-  PIN_ALL=(taskset -c "$CPUS_ALLOWED")
-fi
-
-detect_virt() {
-  if command -v systemd-detect-virt >/dev/null 2>&1; then
-    local v
-    v=$(systemd-detect-virt 2>/dev/null || true)
-    if [[ -n $v && $v != "none" ]]; then
-      echo "vm ($v)"
-      return
-    elif [[ $v == "none" ]]; then
-      echo "bare-metal"
-      return
-    fi
-  fi
-  if grep -qw hypervisor /proc/cpuinfo 2>/dev/null; then
-    echo "vm (hypervisor)"
-    return
-  fi
-  if [[ -r /sys/class/dmi/id/product_name ]]; then
-    local prod
-    prod=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
-    case "$prod" in
-      *KVM*|*QEMU*|*VMware*|*VirtualBox*|*Xen*|*Hyper-V*|*Google*|*Amazon*|*Bochs*)
-        echo "vm ($prod)"
-        return
-        ;;
-    esac
-  fi
-  echo "unknown"
+require_clean_checkouts() {
+  [[ $MODE == formal ]] || return 0
+  (( ! REPO_DIRTY )) ||
+    die "formal acceptance rejects a dirty working tree in $REPO; commit your changes, or use --diagnostic"
+  git -C "$SELF_DIR" rev-parse --git-dir >/dev/null 2>&1 ||
+    die "formal acceptance requires compare-commits.sh to run from a git checkout"
+  [[ -z $(git -C "$SELF_DIR" status --porcelain -- "${HARNESS_FILES[@]}" 2>&1) ]] ||
+    die "formal acceptance rejects uncommitted changes to the harness (${HARNESS_FILES[*]})"
 }
-VIRT_INFO=$(detect_virt)
-KERNEL_INFO=$(uname -srmo 2>/dev/null || uname -a)
-ARCH_INFO=$(uname -m 2>/dev/null || echo unknown)
-HOST_INFO=$(hostname 2>/dev/null || echo unknown)
-CPU_MODEL=$(awk -F: '/^(model name|Model|Hardware)[[:space:]]*:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo unknown)
-[[ -n $CPU_MODEL ]] || CPU_MODEL="unknown"
 
-# --- Versions ---------------------------------------------------------------
-WORKTREE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/compare-commits.XXXXXX") || exit "$EXIT_ERROR"
-LABELS=()
-SRCS=()
-SHAS=()
-ROLES=()
-BASE_LABEL=""
-BASE_SHA=""
-CANDIDATE_LABELS=()
-REFERENCE_LABELS=()
-AA_LABEL=""
-AA_SHA=""
+open_repo() {  # path
+  [[ -d $1 ]] || die "REPO $1 is not a directory"
+  REPO=$(cd "$1" && pwd)
+  git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO is not a git repository"
+  REPO_DIRTY=0
+  [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no 2>&1) ]] || REPO_DIRTY=1
+  require_clean_checkouts
+}
 
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/compare-commits.XXXXXX") || exit "$EXIT_ERROR"
+WORKTREE_ROOT=$SCRATCH/worktrees
+mkdir -p "$WORKTREE_ROOT" || exit "$EXIT_ERROR"
 cleanup() {
   if [[ ${KEEP_WORKTREES:-0} != 1 ]]; then
     for dir in "$WORKTREE_ROOT"/*; do
       [[ -d $dir ]] && git -C "$REPO" worktree remove --force "$dir" >/dev/null 2>&1
     done
-    git -C "$REPO" worktree prune >/dev/null 2>&1
-    rm -rf "$WORKTREE_ROOT"
+    rm -rf "$SCRATCH"
+    [[ -z ${REPO:-} ]] || git -C "$REPO" worktree prune >/dev/null 2>&1
   fi
 }
 trap cleanup EXIT
 
-register_version() {  # arg role
-  local arg=$1 role=$2 src label sha base_label n
-  if [[ -d $arg ]]; then
-    if [[ $MODE == "formal" ]]; then
-      echo "compare-commits: ERROR: formal acceptance rejects directory path '$arg'; pass a git commit SHA (or use --diagnostic)." >&2
-      exit "$EXIT_ERROR"
-    fi
-    src=$(cd "$arg" && pwd)
-    [[ -f $src/include/shm_pubsub/shm_pubsub.hpp ]] || {
-      echo "compare-commits: $src has no include/shm_pubsub/shm_pubsub.hpp" >&2
-      exit "$EXIT_ERROR"
-    }
-    label="tree-$(basename "$src")"
-    sha=""
-  else
-    sha=$(git -C "$REPO" rev-parse --verify --quiet "${arg}^{commit}") || {
-      echo "compare-commits: $arg is not a commit in $REPO" >&2
-      exit "$EXIT_ERROR"
-    }
-    label=$(git -C "$REPO" rev-parse --short=7 "$sha")
-    src=$WORKTREE_ROOT/$label
-    # Ensure unique worktree directory even if same SHA is given twice
-    local wt_suffix=2
-    while [[ -e $src ]]; do
-      src="$WORKTREE_ROOT/$label-$wt_suffix"
-      wt_suffix=$((wt_suffix + 1))
-    done
-    if ! git -C "$REPO" worktree add --detach "$src" "$sha" >/dev/null 2>&1; then
-      echo "compare-commits: cannot create a worktree for $arg" >&2
-      exit "$EXIT_ERROR"
-    fi
-  fi
-
-  base_label=$label
-  n=2
-  while printf '%s\n' "${LABELS[@]:-}" | grep -qx "$label"; do
-    label="$base_label-$n"
-    n=$((n + 1))
-  done
-  LABELS+=("$label")
-  SRCS+=("$src")
-  SHAS+=("$sha")
-  ROLES+=("$role")
-  if [[ $role == "baseline" ]]; then
-    BASE_LABEL=$label
-    BASE_SHA=$sha
-  elif [[ $role == "candidate" ]]; then
-    CANDIDATE_LABELS+=("$label")
-  elif [[ $role == "reference" ]]; then
-    REFERENCE_LABELS+=("$label")
-  fi
-}
-
-# Register baseline (first positional version) and candidates (rest)
-register_version "${VERSION_ARGS[0]}" "baseline"
-for ((i = 1; i < ${#VERSION_ARGS[@]}; ++i)); do
-  register_version "${VERSION_ARGS[$i]}" "candidate"
-done
-# Register any historical reference versions
-for ref in "${REF_ARGS[@]:-}"; do
-  [[ -n $ref ]] && register_version "$ref" "reference"
-done
-
-# Register A/A control: second independent worktree + build of baseline
-if [[ -n $BASE_SHA ]]; then
-  AA_LABEL="$BASE_LABEL-AA"
-  AA_SHA=$BASE_SHA
-  AA_SRC=$WORKTREE_ROOT/$AA_LABEL
-  if ! git -C "$REPO" worktree add --detach "$AA_SRC" "$AA_SHA" >/dev/null 2>&1; then
-    echo "compare-commits: ERROR: cannot create A/A worktree for baseline $BASE_SHA" >&2
-    exit "$EXIT_ERROR"
-  fi
-  LABELS+=("$AA_LABEL")
-  SRCS+=("$AA_SRC")
-  SHAS+=("$AA_SHA")
-  ROLES+=("aa")
-else
-  AA_LABEL="$BASE_LABEL-AA"
-  AA_SHA=""
-  LABELS+=("$AA_LABEL")
-  SRCS+=("${SRCS[0]}")
-  SHAS+=("")
-  ROLES+=("aa")
-fi
-
-# --- Build (parallel into fresh BUILD_DIR) ----------------------------------
-BENCH_SRC_NAMES="empty_take control_path throughput latency"
-compile_one() {  # src include_dir bin_dir name
-  local src=$1 inc=$2 bin=$3 name=$4
-  "$CXX" $CXXFLAGS -I"$inc" -o "$bin/$name" "$src"
-}
-export -f compile_one
-export CXX CXXFLAGS
-
-echo "compare-commits: building ${#LABELS[@]} versions into fresh dir $BIN_ROOT with $CXX $CXXFLAGS"
-jobs=()
-for i in "${!LABELS[@]}"; do
-  label=${LABELS[$i]}
-  src=${SRCS[$i]}
-  bin=$BIN_ROOT/$label
-  mkdir -p "$bin" || exit "$EXIT_ERROR"
-  for name in $BENCH_SRC_NAMES; do
-    [[ -f $src/benchmarks/${name}_benchmark.cpp ]] || {
-      echo "compare-commits: $label has no benchmarks/${name}_benchmark.cpp" >&2
-      exit "$EXIT_ERROR"
-    }
-    jobs+=("$src/benchmarks/${name}_benchmark.cpp $src/include $bin ${name}_benchmark")
-  done
-  jobs+=("$SELF_DIR/benchmarks/collect_idle_benchmark.cpp $src/include $bin collect_idle_benchmark")
-done
-
-if ! printf '%s\n' "${jobs[@]}" | xargs -P "$JOBS" -L 1 bash -c 'compile_one "$0" "$1" "$2" "$3"'; then
-  echo "compare-commits: ERROR: compilation failed" >&2
-  exit "$EXIT_ERROR"
-fi
-
-for i in "${!LABELS[@]}"; do
-  for name in $BENCH_SRC_NAMES collect_idle; do
-    if [[ ! -x $BIN_ROOT/${LABELS[$i]}/${name}_benchmark ]]; then
-      echo "compare-commits: ERROR: missing binary $BIN_ROOT/${LABELS[$i]}/${name}_benchmark" >&2
-      exit "$EXIT_ERROR"
-    fi
-  done
-done
-
-# --- Write provenance.json (including binary SHA-256s) ----------------------
-PROVENANCE_JSON=$OUT/provenance.json
-SCRIPT_SHA256=$(sha256sum "$SELF_DIR/scripts/compare-commits.sh" | awk '{print $1}')
-COLLECT_IDLE_SRC_SHA256=$(sha256sum "$SELF_DIR/benchmarks/collect_idle_benchmark.cpp" | awk '{print $1}')
-if ! python3 - "$PROVENANCE_JSON" "$BIN_ROOT" "$MODE" "$BASE_LABEL" "$BASE_SHA" "$AA_LABEL" "$AA_SHA"   "$ROUNDS" "$AA_MAX" "$CPU" "$SUB_CPU" "$CXX" "$CXX_VERSION" "$CXXFLAGS" "$BUILD_DIR"   "$REPO_DIRTY" "$HOST_INFO" "$KERNEL_INFO" "$ARCH_INFO" "$CPU_MODEL" "$CPU_COUNT" "$CPUS_ALLOWED" "$VIRT_INFO" "$SCRIPT_SHA256" "$COLLECT_IDLE_SRC_SHA256" "$SELF_HEAD" -- "${LABELS[@]}" -- "${SHAS[@]}" -- "${ROLES[@]}" <<'PY'
-import datetime
-import hashlib
-import json
-import os
-import sys
-
-args = sys.argv[1:]
-sep1 = args.index("--")
-fixed = args[:sep1]
-rest = args[sep1 + 1:]
-sep2 = rest.index("--")
-labels = rest[:sep2]
-rest2 = rest[sep2 + 1:]
-sep3 = rest2.index("--")
-shas = rest2[:sep3]
-roles = rest2[sep3 + 1:]
-
-(out_path, bin_root, mode, base_label, base_sha, aa_label, aa_sha,
- rounds, aa_max, cpu, sub_cpu, cxx, cxx_ver, cxxflags, build_dir,
- repo_dirty, host_info, kernel_info, arch_info, cpu_model, cpu_count, cpus_allowed, virt_info, script_sha256, collect_idle_src_sha256, self_head) = fixed
-
-bins = ["empty_take_benchmark", "control_path_benchmark", "throughput_benchmark",
-        "latency_benchmark", "collect_idle_benchmark"]
-binary_sha256 = {}
-for lbl in labels:
-    binary_sha256[lbl] = {}
-    for b in bins:
-        p = os.path.join(bin_root, lbl, b)
-        h = hashlib.sha256()
-        with open(p, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        binary_sha256[lbl][b] = h.hexdigest()
-
-version_shas = {lbl: (sha if sha else None) for lbl, sha in zip(labels, shas)}
-candidate_labels = [lbl for lbl, r in zip(labels, roles) if r == "candidate"]
-reference_labels = [lbl for lbl, r in zip(labels, roles) if r == "reference"]
-
-doc = {
-    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "mode": mode,
-    "repo_dirty": bool(int(repo_dirty)),
-    "base_label": base_label,
-    "baseline_sha": base_sha if base_sha else None,
-    "candidate_labels": candidate_labels,
-    "reference_labels": reference_labels,
-    "aa_label": aa_label,
-    "aa_sha": aa_sha if aa_sha else None,
-    "version_shas": version_shas,
-    "rounds": int(rounds),
-    "aa_max": float(aa_max),
-    "failed": 0,
-    "compiler": cxx,
-    "compiler_version": cxx_ver,
-    "build_flags": cxxflags,
-    "build_dir": build_dir,
-    "script_sha256": script_sha256,
-    "collect_idle_source_sha256": collect_idle_src_sha256,
-    "script_repo_head": self_head if self_head else None,
-    "cpu": cpu,
-    "sub_cpu": sub_cpu,
-    "binary_sha256": binary_sha256,
-    "environment": {
-        "hostname": host_info,
-        "kernel": kernel_info,
-        "arch": arch_info,
-        "cpu_model": cpu_model,
-        "cpu_count": int(cpu_count),
-        "cpus_allowed": cpus_allowed,
-        "pinned_cpu": cpu,
-        "pinned_sub_cpu": sub_cpu,
-        "virtualization": virt_info,
-    },
-}
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(doc, fh, indent=2)
-    fh.write("\n")
+# Snapshot of the machine plus the resolved and validated CPU selection.
+capture_environment() {
+  ENV_JSON=$SCRATCH/environment.json
+  CPU=${CPU:-} SUB_CPU=${SUB_CPU:-} ALL_CPUS=${ALL_CPUS:-} \
+    "$SELF_DIR/scripts/perf-env-check.sh" --json > "$ENV_JSON" || die "environment check failed"
+  local requested_all=${ALL_CPUS:-}
+  { read -r CPU; read -r SUB_CPU; read -r ALL_CPUS; read -r ALLOWED_COUNT; } < <(py "$ENV_JSON" <<'PY'
+import json, sys
+env = json.load(open(sys.argv[1], encoding="utf-8"))
+sel = env["selected"]
+print(sel["cpu"], sel["sub_cpu"], sel["all_cpus"], env["cpus_allowed_count"], sep="\n")
+for warning in env["warnings"]:
+    sys.stderr.write("compare-commits: WARN: environment: %s\n" % warning)
 PY
-then
-  echo "compare-commits: ERROR: failed to write provenance.json" >&2
-  exit "$EXIT_ERROR"
-fi
+  )
+  [[ -n ${CPU:-} && -n ${SUB_CPU:-} && -n ${ALL_CPUS:-} && -n ${ALLOWED_COUNT:-} ]] ||
+    die "failed to parse environment check output"
+  PIN=()
+  PIN_ALL=()
+  if command -v taskset >/dev/null 2>&1; then
+    PIN=(taskset -c "$CPU")
+    PIN_ALL=(taskset -c "$ALL_CPUS")
+  elif [[ -n $requested_all ]]; then
+    die "ALL_CPUS needs taskset, which is not installed"
+  else
+    warn "taskset is not installed; only latency_benchmark is pinned"
+  fi
+}
 
-# --- Measurement (serial) ---------------------------------------------------
-FAILED=0
 run_bench() {  # round label key command...
   local round=$1 label=$2 key=$3 out rc
   shift 3
+  [[ " $BENCH_KEYS " == *" $key "* ]] || return 0
   out=$("$@" 2>&1)
   rc=$?
-  printf '%s\t%s\t%s\t%s\n' "$round" "$label" "$key" "$(printf '%s' "$out" | tr '\n' ';')" >> "$RAW"
+  printf '%s\t%s\t%s\t%s\n' "$round" "$label" "$key" "${out//$'\n'/;}" >> "$RAW_SINK"
   if (( rc != 0 )); then
-    local is_ref=0
-    for rlbl in "${REFERENCE_LABELS[@]:-}"; do
-      [[ -n $rlbl && $rlbl == "$label" ]] && is_ref=1
-    done
-    if (( is_ref )); then
-      echo "compare-commits: WARN: reference version $label round $round $key exited with $rc (non-gating)" >&2
+    if [[ " ${REFERENCE_LABELS[*]:-} " == *" $label "* ]]; then
+      warn "reference $label round $round $key exited with $rc (non-gating)"
     else
       echo "compare-commits: ERROR: round $round $label $key exited with $rc" >&2
       FAILED=1
@@ -988,70 +224,519 @@ run_bench() {  # round label key command...
   fi
 }
 
-# Iteration counts for collect_idle_benchmark, calibrated on the baseline.
-IDLE_ITERS=()
-for n in 0 1 16; do
-  cal_out=$("${PIN[@]}" "$BIN_ROOT/$BASE_LABEL/collect_idle_benchmark" 20000 "$n" 2>&1)
-  cal_rc=$?
-  if (( cal_rc != 0 )); then
-    echo "compare-commits: ERROR: collect_idle calibration failed for n=$n (rc=$cal_rc)" >&2
-    exit "$EXIT_ERROR"
-  fi
-  out=$(printf '%s\n' "$cal_out" | tail -n 1)
-  ns=${out##*,}
-  case $ns in
-    '' | *[!0-9.]*)
-      echo "compare-commits: ERROR: bad collect_idle calibration output for n=$n: $out" >&2
-      exit "$EXIT_ERROR"
-      ;;
-  esac
-  iters=$(python3 -c "import sys; ns=max(float(sys.argv[1]),1.0); print(int(min(max(6e7/ns,1000),5e7)))" "$ns")
-  IDLE_ITERS+=("$iters")
-done
-
-latency_args() {  # mode
-  local mode=$1
-  local args=(20000 64 "$mode" -1 -1)
-  if (( CPU_COUNT > 1 )); then args=(20000 64 "$mode" "$CPU" "$SUB_CPU"); fi
-  if [[ -n ${LATENCY_INTERVAL_US:-} ]]; then args+=("$LATENCY_INTERVAL_US"); fi
-  printf '%s\n' "${args[@]}"
+throughput() {  # round label name args...
+  local round=$1 label=$2 name=$3
+  shift 3
+  run_bench "$round" "$label" "throughput:$name" ${PIN_ALL[@]+"${PIN_ALL[@]}"} \
+    "$BIN_ROOT/$label/throughput_benchmark" "$@"
 }
 
 measure_version() {  # round label
-  local round=$1 label=$2 bin=$BIN_ROOT/$label
-  run_bench "$round" "$label" empty_take "${PIN[@]}" "$bin/empty_take_benchmark" 2000000
-  run_bench "$round" "$label" control_path "${PIN[@]}" "$bin/control_path_benchmark"
-  run_bench "$round" "$label" throughput:1p_1s_64B "${PIN_ALL[@]}"     "$bin/throughput_benchmark" 1 1000000 64
-  run_bench "$round" "$label" throughput:4p_4s_64B "${PIN_ALL[@]}"     "$bin/throughput_benchmark" 4 1000000 64
-  run_bench "$round" "$label" throughput:1p_1s_4000B "${PIN_ALL[@]}"     "$bin/throughput_benchmark" 1 1000000 4000
-  run_bench "$round" "$label" throughput:4p_4s_4000B "${PIN_ALL[@]}"     "$bin/throughput_benchmark" 4 1000000 4000
-  run_bench "$round" "$label" throughput:2p_2s_64B_batch2 "${PIN_ALL[@]}"     "$bin/throughput_benchmark" 2 1000000 64 --publishers 2 --batch 2
-  mapfile -t args < <(latency_args futex)
-  run_bench "$round" "$label" latency:futex "$bin/latency_benchmark" "${args[@]}"
-  mapfile -t args < <(latency_args spin)
-  run_bench "$round" "$label" latency:spin "$bin/latency_benchmark" "${args[@]}"
-  local i=0
-  for n in 0 1 16; do
-    run_bench "$round" "$label" "collect_idle:$n" "${PIN[@]}"       "$bin/collect_idle_benchmark" "${IDLE_ITERS[$i]}" "$n"
-    i=$((i + 1))
+  local round=$1 label=$2 bin=$BIN_ROOT/$2 mode i
+  local latency_cpus=(-1 -1)
+  (( ALLOWED_COUNT > 1 )) && latency_cpus=("$CPU" "$SUB_CPU")
+  run_bench "$round" "$label" empty_take ${PIN[@]+"${PIN[@]}"} "$bin/empty_take_benchmark" 2000000
+  run_bench "$round" "$label" control_path ${PIN[@]+"${PIN[@]}"} "$bin/control_path_benchmark"
+  throughput "$round" "$label" 1p_1s_64B 1 1000000 64
+  throughput "$round" "$label" 1p_4s_64B 4 1000000 64
+  throughput "$round" "$label" 4p_4s_64B 4 1000000 64 --publishers 4
+  throughput "$round" "$label" 1p_1s_4000B 1 1000000 4000
+  throughput "$round" "$label" 1p_4s_4000B 4 1000000 4000
+  throughput "$round" "$label" 4p_4s_4000B 4 1000000 4000 --publishers 4
+  throughput "$round" "$label" 2p_2s_64B_batch2 2 1000000 64 --publishers 2 --batch 2
+  for mode in futex spin; do
+    run_bench "$round" "$label" "latency:$mode" \
+      "$bin/latency_benchmark" 20000 64 "$mode" "${latency_cpus[@]}" "$LATENCY_INTERVAL_US"
+  done
+  for i in 0 1 2; do
+    run_bench "$round" "$label" "collect_idle:${IDLE_SUBSCRIBERS[$i]}" ${PIN[@]+"${PIN[@]}"} \
+      "$bin/collect_idle_benchmark" "${IDLE_ITERS[$i]}" "${IDLE_SUBSCRIBERS[$i]}"
+  done
+}
+IDLE_SUBSCRIBERS=(0 1 16)
+
+# Warm-up, then rounds first..last in the order of SCHEDULE (index 0 = round 1).
+measure_rounds() {  # first last raw_file
+  local first=$1 last=$2 raw=$3 round label
+  local order=()
+  FAILED=0
+  RAW_SINK=/dev/null
+  for ((round = 1; round <= WARMUP_ROUNDS; ++round)); do
+    for label in "${LABELS[@]}"; do measure_version "warm-up" "$label"; done
+    echo "compare-commits: warm-up $round/$WARMUP_ROUNDS done (discarded)"
+  done
+  RAW_SINK=$raw
+  for ((round = first; round <= last; ++round)); do
+    read -r -a order <<< "${SCHEDULE[$((round - 1))]}"
+    for label in "${order[@]}"; do measure_version "$round" "$label"; done
+    echo "compare-commits: round $round/$last done (${order[*]})"
   done
 }
 
-echo "compare-commits: measuring $ROUNDS rounds (mode=$MODE) on CPU $CPU (latency: $CPU / $SUB_CPU),"   "collect_idle iterations: ${IDLE_ITERS[*]}"
-count=${#LABELS[@]}
-for ((round = 1; round <= ROUNDS; ++round)); do
-  for ((k = 0; k < count; ++k)); do
-    idx=$(((round - 1 + k) % count))
-    measure_version "$round" "${LABELS[$idx]}"
+finish() {
+  run_analysis "$@"
+  local status=$?
+  echo "compare-commits: results in $OUT (exit=$status)"
+  exit "$status"
+}
+
+# --- Escalation: add rounds to a finished run -------------------------------
+extend_run() {
+  local recorded
+  [[ -n $TARGET_ROUNDS ]] || die "--extend-dir requires --target-rounds"
+  require_uint TARGET_ROUNDS 1
+  [[ -z $ONLY_METRICS && ${#REF_ARGS[@]} -eq 0 ]] ||
+    die "--extend-dir keeps the recorded versions and metrics; drop --reference / --only-metrics"
+  OUT=$(cd "$EXTEND_DIR" 2>/dev/null && pwd) || die "--extend-dir $EXTEND_DIR does not exist"
+
+  # Validates DIR and prints its recorded settings as shell assignments.
+  recorded=$(py "$OUT" "$TARGET_ROUNDS" "$MODE_GIVEN" "$SELF_DIR" "${HARNESS_FILES[@]}" <<'PY'
+import hashlib, os, shlex, sys
+import perf_verdict as pv
+
+out, target, mode_given, self_dir = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+harness = sys.argv[5:]
+
+
+def die(message):
+    sys.exit("compare-commits: ERROR: --extend-dir: " + message)
+
+
+def sha256(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def main():
+    meta = pv.load_provenance(os.path.join(out, "provenance.json"))
+    if meta.get("gate_version") != pv.GATE_VERSION:
+        die("the data was not collected under gate v%d" % pv.GATE_VERSION)
+    mode, current = meta["mode"], meta["rounds"]
+    if mode_given and mode_given != mode:
+        die("the run is %s; its mode cannot be changed" % mode)
+    if target <= current:
+        die("target rounds (%d) must exceed the recorded rounds (%d)" % (target, current))
+    if mode == "formal" and target not in pv.FORMAL_ESCALATION_ROUNDS:
+        die("formal target rounds must be one of %s" % (pv.FORMAL_ESCALATION_ROUNDS,))
+    if meta.get("failed"):
+        die("a benchmark failed in the recorded rounds; more rounds cannot repair that")
+
+    # Settings must stay what they were; ones merely repeated are fine.
+    recorded = {"ROUNDS": target, "WARMUP_ROUNDS": meta["warmup_rounds"],
+                "ORDER_SEED": meta["order_seed"], "LATENCY_INTERVAL_US": meta["latency_interval_us"],
+                "BOOTSTRAP_RESAMPLES": meta["bootstrap_resamples"], "BOOTSTRAP_SEED": meta["bootstrap_seed"]}
+    recorded.update({k.upper(): v for k, v in meta["policy"].items()})
+    for name, value in recorded.items():
+        given = os.environ.get(name)
+        if given and float(given) != float(value):
+            die("%s=%s differs from the recorded value %s" % (name, given, value))
+
+    with open(os.path.join(out, "raw_runs.txt"), encoding="utf-8") as fh:
+        last = max((int(line.split("\t", 1)[0]) for line in fh if line.strip()), default=0)
+    if last != current:
+        die("raw_runs.txt ends at round %d, provenance.json says %d" % (last, current))
+
+    labels = meta["labels"]
+    if pv.build_round_schedule(labels, current, meta["order_seed"]) != meta["round_schedule"]:
+        die("round_schedule does not follow from order_seed")
+    bin_root = os.path.join(meta["build_dir"], "bin")
+    for label in labels:
+        for name in pv.BINARIES:
+            path = os.path.join(bin_root, label, name)
+            if not os.path.isfile(path):
+                die("missing binary %s" % path)
+            if sha256(path) != meta["binary_sha256"][label][name]:
+                die("%s does not match its recorded SHA-256" % path)
+    changed = [f for f in harness if sha256(os.path.join(self_dir, f)) != meta["harness_sha256"].get(f)]
+    if changed:
+        message = "the harness changed since the first rounds: %s" % ", ".join(changed)
+        if mode == "formal":
+            die(message)
+        sys.stderr.write("compare-commits: WARN: %s\n" % message)
+
+    def assign(name, value):
+        print("%s=%s" % (name, shlex.quote(str(value))))
+
+    def assign_array(name, values):
+        print("%s=(%s)" % (name, " ".join(shlex.quote(str(v)) for v in values)))
+
+    assign("MODE", mode)
+    assign("CURRENT_ROUNDS", current)
+    assign("RECORDED_REPO", meta["repo"])
+    assign("BIN_ROOT", bin_root)
+    assign("WARMUP_ROUNDS", meta["warmup_rounds"])
+    assign("LATENCY_INTERVAL_US", meta["latency_interval_us"])
+    assign("BENCH_KEYS", " ".join(dict.fromkeys(m.bench_key for m in pv.select_metrics(meta["only_metrics"]))))
+    for name in ("CPU", "SUB_CPU", "ALL_CPUS"):
+        assign("RECORDED_" + name, meta[name.lower()])
+    assign_array("LABELS", labels)
+    assign_array("SHAS", [meta["version_shas"][x] or "" for x in labels])
+    assign_array("REFERENCE_LABELS", meta["reference_labels"])
+    assign_array("COMPARED_SHAS", [meta["version_shas"][x] or ""
+                                   for x in [meta["base_label"]] + meta["candidate_labels"]])
+    assign_array("IDLE_ITERS", meta["idle_iterations"])
+    assign_array("SCHEDULE", [" ".join(r) for r in pv.build_round_schedule(labels, target, meta["order_seed"])])
+    return 0
+
+
+sys.exit(pv.guarded(main, "compare-commits: --extend-dir"))
+PY
+  ) || exit "$EXIT_ERROR"
+  eval "$recorded"
+
+  open_repo "${POS_ARGS[0]:-$RECORDED_REPO}"
+  local sha i
+  for sha in "${SHAS[@]}"; do
+    [[ -z $sha ]] || git -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null ||
+      die "recorded commit $sha does not exist in $REPO"
   done
-  echo "compare-commits: round $round/$ROUNDS done"
+  if (( ${#POS_ARGS[@]} > 1 )); then
+    (( ${#POS_ARGS[@]} == ${#COMPARED_SHAS[@]} + 1 )) || die "the given versions are not the recorded ones"
+    for i in "${!COMPARED_SHAS[@]}"; do
+      sha=$(git -C "$REPO" rev-parse --verify --quiet "${POS_ARGS[$((i + 1))]}^{commit}")
+      [[ -n $sha && $sha == "${COMPARED_SHAS[$i]}" ]] ||
+        die "${POS_ARGS[$((i + 1))]} is not the recorded commit ${COMPARED_SHAS[$i]:-(directory)}"
+    done
+  fi
+
+  CPU=${CPU:-$RECORDED_CPU} SUB_CPU=${SUB_CPU:-$RECORDED_SUB_CPU} ALL_CPUS=${ALL_CPUS:-$RECORDED_ALL_CPUS}
+  capture_environment
+  [[ "$CPU/$SUB_CPU/$ALL_CPUS" == "$RECORDED_CPU/$RECORDED_SUB_CPU/$RECORDED_ALL_CPUS" ]] ||
+    die "CPU, SUB_CPU and ALL_CPUS must stay $RECORDED_CPU, $RECORDED_SUB_CPU and $RECORDED_ALL_CPUS"
+  py "$OUT/provenance.json" "$ENV_JSON" "$OUT" <<'PY' || exit "$EXIT_ERROR"
+import json, os, sys
+meta, now = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:3])
+then = meta["environment"]
+diff = ["%s: %s -> %s" % (k, then.get(k), now.get(k))
+        for k in ("hostname", "arch", "kernel", "cpu_model") if then.get(k) != now.get(k)]
+if diff:
+    text = "not the machine the first rounds ran on (%s)" % "; ".join(diff)
+    if meta["mode"] == "formal":
+        sys.exit("compare-commits: ERROR: --extend-dir: " + text)
+    sys.stderr.write("compare-commits: WARN: %s\n" % text)
+try:
+    before = json.load(open(os.path.join(sys.argv[3], "verdict.json"), encoding="utf-8"))["verdict"]
+except (OSError, ValueError, KeyError):
+    before = None
+if before != "INCONCLUSIVE":
+    if meta["mode"] == "formal":
+        sys.exit("compare-commits: ERROR: --extend-dir: formal escalation is only allowed when the current verdict is INCONCLUSIVE (got %s)" % before)
+    sys.stderr.write("compare-commits: WARN: escalation is meant for INCONCLUSIVE runs; the verdict so far is "
+                     "%s (this is recorded)\n" % before)
+PY
+
+  # New rounds are staged, so an interrupted extension leaves DIR as it was.
+  local stage=$SCRATCH/raw_runs.extension
+  : > "$stage"
+  echo "compare-commits: extending $OUT from $CURRENT_ROUNDS to $TARGET_ROUNDS rounds (mode=$MODE)"
+  measure_rounds $((CURRENT_ROUNDS + 1)) "$TARGET_ROUNDS" "$stage"
+
+  py "$OUT" "$stage" "$TARGET_ROUNDS" "$FAILED" "$ENV_JSON" <<'PY' || die "could not record the extension"
+import datetime, json, os, shutil, sys
+import perf_verdict as pv
+
+out, stage, target, failed, env_path = sys.argv[1:6]
+path = os.path.join(out, "provenance.json")
+meta = pv.load_provenance(path)
+before = meta["rounds"]
+verdict_path = os.path.join(out, "verdict.json")
+previous = backup = None
+if os.path.exists(verdict_path):
+    with open(verdict_path, encoding="utf-8") as fh:
+        previous = json.load(fh).get("verdict")
+    backup = "verdict_round%d.json" % before
+    os.replace(verdict_path, os.path.join(out, backup))
+if os.path.exists(os.path.join(out, "summary.txt")):
+    shutil.copyfile(os.path.join(out, "summary.txt"), os.path.join(out, "summary_round%d.txt" % before))
+with open(env_path, encoding="utf-8") as fh:
+    environment = json.load(fh)
+meta["rounds"] = int(target)
+meta["failed"] = int(failed)
+meta["round_schedule"] = pv.build_round_schedule(meta["labels"], int(target), meta["order_seed"])
+meta.setdefault("escalations", []).append({
+    "from_rounds": before, "to_rounds": int(target), "previous_verdict": previous, "verdict_backup": backup,
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "environment": environment,
+})
+with open(stage, encoding="utf-8") as src, open(os.path.join(out, "raw_runs.txt"), "a", encoding="utf-8") as dst:
+    shutil.copyfileobj(src, dst)
+with open(path + ".tmp", "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+    fh.write("\n")
+os.replace(path + ".tmp", path)
+PY
+  finish
+}
+
+if [[ $MODE == formal ]]; then
+  for name in "${THRESHOLD_VARS[@]}"; do
+    [[ -z ${!name:-} ]] || die "$name cannot be set in formal mode; thresholds are locked (use --diagnostic)"
+  done
+fi
+[[ -z ${AA_MAX:-} ]] || die "AA_MAX was replaced by AA_IDEAL_PCT and AA_INVALID_PCT in Gate v3"
+[[ -n $EXTEND_DIR ]] && extend_run
+[[ -z $TARGET_ROUNDS ]] || die "--target-rounds requires --extend-dir"
+
+# --- Fresh run: configuration -----------------------------------------------
+if [[ ${#POS_ARGS[@]} -lt 4 ]]; then
+  usage >&2
+  exit "$EXIT_ERROR"
+fi
+CXX=${CXX:-g++}
+CXXFLAGS=${CXXFLAGS:--O3 -DNDEBUG -std=c++11 -pthread -lrt}
+JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
+ROUNDS=${ROUNDS:-30}
+WARMUP_ROUNDS=${WARMUP_ROUNDS:-1}
+ORDER_SEED=${ORDER_SEED:-20261230}
+BOOTSTRAP_RESAMPLES=${BOOTSTRAP_RESAMPLES:-10000}
+BOOTSTRAP_SEED=${BOOTSTRAP_SEED:-20261230}
+LATENCY_INTERVAL_US=${LATENCY_INTERVAL_US:-100}
+require_uint JOBS 1
+require_uint ROUNDS 1
+require_uint WARMUP_ROUNDS 0
+require_uint ORDER_SEED 0
+require_uint BOOTSTRAP_RESAMPLES 1
+require_uint BOOTSTRAP_SEED 0
+require_uint LATENCY_INTERVAL_US 0
+if [[ $MODE == formal ]]; then
+  (( ${#REF_ARGS[@]} == 0 )) || die "--reference is not allowed in formal mode; use --diagnostic for historical references"
+  [[ -z $ONLY_METRICS ]] || die "--only-metrics is not allowed in formal mode (use --diagnostic)"
+  (( OVERWRITE == 0 )) || die "--overwrite-verdict is not allowed for a formal run; use a new OUT_DIR"
+  (( ROUNDS >= 30 )) || die "formal mode requires ROUNDS >= 30 (got $ROUNDS)"
+  (( WARMUP_ROUNDS >= 1 )) || die "formal mode requires WARMUP_ROUNDS >= 1 (got $WARMUP_ROUNDS)"
+  (( BOOTSTRAP_RESAMPLES >= 10000 )) || die "formal mode requires BOOTSTRAP_RESAMPLES >= 10000 (got $BOOTSTRAP_RESAMPLES)"
+fi
+# Validates thresholds and metric names before anything is built.
+BENCH_KEYS=$(AA_IDEAL_PCT=${AA_IDEAL_PCT:-} AA_INVALID_PCT=${AA_INVALID_PCT:-} AA_IDLE_NS=${AA_IDLE_NS:-} \
+  REGRESS_PCT=${REGRESS_PCT:-} IDLE_REGRESS_NS=${IDLE_REGRESS_NS:-} py "$ONLY_METRICS" "$SCRATCH/policy.json" <<'PY'
+import json, os, sys
+import perf_verdict as pv
+
+
+def main():
+    given = {f: os.environ[f.upper()] for f in pv.Policy._fields if os.environ.get(f.upper())}
+    policy = pv.Policy.from_meta({"policy": given})
+    names = [n.strip() for n in sys.argv[1].split(",") if n.strip()]
+    metrics = pv.select_metrics(names)
+    if not any(m.gated for m in metrics):
+        raise pv.GateError("--only-metrics needs at least one gated metric")
+    with open(sys.argv[2], "w", encoding="utf-8") as fh:
+        json.dump({"policy": policy._asdict(), "only_metrics": names or None}, fh)
+    print(" ".join(dict.fromkeys(m.bench_key for m in metrics)))
+    return 0
+
+
+sys.exit(pv.guarded(main, "compare-commits"))
+PY
+) || exit "$EXIT_ERROR"
+
+open_repo "${POS_ARGS[0]}"
+OUT=$(mkdir -p "${POS_ARGS[1]}" && cd "${POS_ARGS[1]}" && pwd) || exit "$EXIT_ERROR"
+VERSION_ARGS=("${POS_ARGS[@]:2}")
+if [[ -e $OUT/verdict.json ]]; then
+  (( OVERWRITE )) || die "$OUT/verdict.json already exists; use a new OUT_DIR, or --extend-dir to add rounds"
+  rm -f "$OUT/verdict.json"
+fi
+command -v "$CXX" >/dev/null 2>&1 || die "compiler $CXX not found"
+CXX_VERSION=$("$CXX" --version 2>&1 | head -n 1)
+capture_environment
+
+# --- Versions ---------------------------------------------------------------
+LABELS=()
+SRCS=()
+SHAS=()
+ROLES=()
+REFERENCE_LABELS=()
+
+add_worktree() {  # sha name; sets WORKTREE
+  local n=2
+  WORKTREE=$WORKTREE_ROOT/$2
+  while [[ -e $WORKTREE ]]; do
+    WORKTREE=$WORKTREE_ROOT/$2-$n
+    n=$((n + 1))
+  done
+  git -C "$REPO" worktree add --detach "$WORKTREE" "$1" >/dev/null 2>&1 || die "cannot create a worktree for $1"
+}
+
+register_version() {  # revision-or-directory role
+  local arg=$1 role=$2 src sha label base n=2
+  if [[ -d $arg ]]; then
+    [[ $MODE == diagnostic ]] ||
+      die "formal acceptance rejects directory path '$arg'; pass a git commit SHA (or use --diagnostic)"
+    src=$(cd "$arg" && pwd)
+    [[ -f $src/include/shm_pubsub/shm_pubsub.hpp ]] || die "$src has no include/shm_pubsub/shm_pubsub.hpp"
+    label=tree-$(basename "$src")
+    label=${label//[^A-Za-z0-9._-]/_}  # labels are words in raw_runs.txt and the schedule
+    sha=""
+  else
+    sha=$(git -C "$REPO" rev-parse --verify --quiet "${arg}^{commit}") || die "$arg is not a commit in $REPO"
+    label=$(git -C "$REPO" rev-parse --short=7 "$sha")
+    add_worktree "$sha" "$label"
+    src=$WORKTREE
+  fi
+  base=$label
+  while [[ " ${LABELS[*]:-} " == *" $label "* ]]; do
+    label=$base-$n
+    n=$((n + 1))
+  done
+  LABELS+=("$label")
+  SRCS+=("$src")
+  SHAS+=("$sha")
+  ROLES+=("$role")
+  [[ $role != reference ]] || REFERENCE_LABELS+=("$label")
+}
+
+register_version "${VERSION_ARGS[0]}" baseline
+for arg in "${VERSION_ARGS[@]:1}"; do register_version "$arg" candidate; done
+for arg in ${REF_ARGS[@]+"${REF_ARGS[@]}"}; do register_version "$arg" reference; done
+
+# A/A control: the baseline again, from its own worktree and its own build.
+BASE_LABEL=${LABELS[0]}
+if [[ -n ${SHAS[0]} ]]; then
+  add_worktree "${SHAS[0]}" "$BASE_LABEL-AA"
+else
+  WORKTREE=${SRCS[0]}
+fi
+LABELS+=("$BASE_LABEL-AA")
+SRCS+=("$WORKTREE")
+SHAS+=("${SHAS[0]}")
+ROLES+=(aa)
+
+# --- Build into a fresh directory (never reuse old binaries) ----------------
+BUILD_DIR=$(mktemp -d "$OUT/build.XXXXXX") || exit "$EXIT_ERROR"
+BIN_ROOT=$BUILD_DIR/bin
+compile_one() {  # source include_dir binary
+  "$CXX" $CXXFLAGS -I"$2" -o "$3" "$1"
+}
+export -f compile_one
+export CXX CXXFLAGS
+
+echo "compare-commits: building ${#LABELS[@]} versions into $BIN_ROOT with $CXX $CXXFLAGS"
+jobs=()
+for i in "${!LABELS[@]}"; do
+  src=${SRCS[$i]}
+  bin=$BIN_ROOT/${LABELS[$i]}
+  mkdir -p "$bin" || exit "$EXIT_ERROR"
+  for name in "${BENCH_NAMES[@]}"; do
+    [[ -f $src/benchmarks/${name}_benchmark.cpp ]] || die "${LABELS[$i]} has no benchmarks/${name}_benchmark.cpp"
+    jobs+=("$src/benchmarks/${name}_benchmark.cpp" "$src/include" "$bin/${name}_benchmark")
+  done
+  jobs+=("$SELF_DIR/benchmarks/collect_idle_benchmark.cpp" "$src/include" "$bin/collect_idle_benchmark")
+done
+printf '%s\0' "${jobs[@]}" | xargs -0 -P "$JOBS" -n 3 bash -c 'compile_one "$0" "$1" "$2"' ||
+  die "compilation failed"
+
+# Iteration counts of collect_idle_benchmark: about 60 ms on the baseline.
+IDLE_ITERS=()
+for n in "${IDLE_SUBSCRIBERS[@]}"; do
+  out=$(${PIN[@]+"${PIN[@]}"} "$BIN_ROOT/$BASE_LABEL/collect_idle_benchmark" 20000 "$n" 2>&1) ||
+    die "collect_idle calibration failed for $n subscribers: $out"
+  ns=${out##*,}
+  [[ $ns =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "bad collect_idle calibration output for $n subscribers: $out"
+  IDLE_ITERS+=("$(python3 -c 'import sys; print(int(min(max(6e7 / max(float(sys.argv[1]), 1.0), 1000), 5e7)))' "$ns")")
 done
 
-# Record FAILED status into provenance.json before analysis
-if (( FAILED )); then
-  python3 - "$PROVENANCE_JSON" <<'PY'
+# --- provenance.json --------------------------------------------------------
+join_words() { local IFS=' '; echo "$*"; }
+py "$OUT/provenance.json" "$SCRATCH/policy.json" "$ENV_JSON" "$SELF_DIR" \
+  mode="$MODE" repo="$REPO" repo_dirty="$REPO_DIRTY" build_dir="$BUILD_DIR" \
+  labels="$(join_words "${LABELS[@]}")" roles="$(join_words "${ROLES[@]}")" \
+  shas="$(join_words "${SHAS[@]/#/x}")" harness="$(join_words "${HARNESS_FILES[@]}")" \
+  rounds="$ROUNDS" warmup_rounds="$WARMUP_ROUNDS" order_seed="$ORDER_SEED" \
+  bootstrap_resamples="$BOOTSTRAP_RESAMPLES" bootstrap_seed="$BOOTSTRAP_SEED" \
+  latency_interval_us="$LATENCY_INTERVAL_US" idle_iterations="$(join_words "${IDLE_ITERS[@]}")" \
+  cpu="$CPU" sub_cpu="$SUB_CPU" all_cpus="$ALL_CPUS" pinned="${#PIN_ALL[@]}" \
+  compiler="$CXX" compiler_version="$CXX_VERSION" build_flags="$CXXFLAGS" \
+  script_repo_head="$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null)" <<'PY' || die "failed to write provenance.json"
+import datetime, hashlib, json, os, sys
+import perf_verdict as pv
+
+out_path, policy_path, env_path, self_dir = sys.argv[1:5]
+arg = dict(a.split("=", 1) for a in sys.argv[5:])
+
+
+def sha256(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+labels, roles = arg["labels"].split(), arg["roles"].split()
+shas = [s[1:] or None for s in arg["shas"].split()]  # "x" keeps empty entries
+by_role = {r: [l for l, x in zip(labels, roles) if x == r] for r in ("baseline", "candidate", "reference", "aa")}
+harness = {f: sha256(os.path.join(self_dir, f)) for f in arg["harness"].split()}
+with open(policy_path, encoding="utf-8") as fh:
+    policy = json.load(fh)
+with open(env_path, encoding="utf-8") as fh:
+    env = json.load(fh)
+# CPUs the multi-threaded benchmarks can really use; decides oversubscription.
+env["cpu_count"] = env["selected"]["all_cpus_count"] if int(arg["pinned"]) else env["cpus_allowed_count"]
+env.update(pinned_cpu=arg["cpu"], pinned_sub_cpu=arg["sub_cpu"], pinned_all_cpus=arg["all_cpus"])
+
+rounds, order_seed = int(arg["rounds"]), int(arg["order_seed"])
+doc = {
+    "gate_version": pv.GATE_VERSION,
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "mode": arg["mode"],
+    "repo": arg["repo"],
+    "repo_dirty": arg["repo_dirty"] == "1",
+    "labels": labels,
+    "base_label": by_role["baseline"][0],
+    "baseline_sha": shas[0],
+    "candidate_labels": by_role["candidate"],
+    "reference_labels": by_role["reference"],
+    "aa_label": by_role["aa"][0],
+    "aa_sha": shas[-1],
+    "version_shas": dict(zip(labels, shas)),
+    "rounds": rounds,
+    "warmup_rounds": int(arg["warmup_rounds"]),
+    "order_seed": order_seed,
+    "round_schedule": pv.build_round_schedule(labels, rounds, order_seed),
+    "bootstrap_resamples": int(arg["bootstrap_resamples"]),
+    "bootstrap_seed": int(arg["bootstrap_seed"]),
+    "policy": policy["policy"],
+    "only_metrics": policy["only_metrics"],
+    "latency_interval_us": int(arg["latency_interval_us"]),
+    "idle_iterations": [int(n) for n in arg["idle_iterations"].split()],
+    "failed": 0,
+    "escalations": [],
+    "compiler": arg["compiler"],
+    "compiler_version": arg["compiler_version"],
+    "build_flags": arg["build_flags"],
+    "build_dir": arg["build_dir"],
+    "script_repo_head": arg["script_repo_head"] or None,
+    "script_sha256": harness["scripts/compare-commits.sh"],
+    "collect_idle_source_sha256": harness["benchmarks/collect_idle_benchmark.cpp"],
+    "harness_sha256": harness,
+    "binary_sha256": {l: {b: sha256(os.path.join(arg["build_dir"], "bin", l, b)) for b in pv.BINARIES}
+                      for l in labels},
+    "cpu": arg["cpu"],
+    "sub_cpu": arg["sub_cpu"],
+    "all_cpus": arg["all_cpus"],
+    "environment": env,
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+PY
+
+mapfile -t SCHEDULE < <(py "$OUT/provenance.json" <<'PY'
 import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
+for row in json.load(open(sys.argv[1], encoding="utf-8"))["round_schedule"]:
+    print(" ".join(row))
+PY
+)
+(( ${#SCHEDULE[@]} == ROUNDS )) || die "round schedule has ${#SCHEDULE[@]} rounds, expected $ROUNDS"
+
+# --- Measurement (serial) and verdict ---------------------------------------
+echo "compare-commits: measuring $ROUNDS rounds (mode=$MODE, order seed $ORDER_SEED) on CPU=$CPU" \
+  "SUB_CPU=$SUB_CPU ALL_CPUS=$ALL_CPUS; collect_idle iterations: ${IDLE_ITERS[*]}"
+: > "$OUT/raw_runs.txt"
+measure_rounds 1 "$ROUNDS" "$OUT/raw_runs.txt"
+
+if (( FAILED )); then
+  py "$OUT/provenance.json" <<'PY' || die "could not record the benchmark failure"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
     doc = json.load(fh)
 doc["failed"] = 1
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
@@ -1059,8 +744,4 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     fh.write("\n")
 PY
 fi
-
-run_analysis "$RAW" "$OUT" "$PROVENANCE_JSON"
-status=$?
-echo "compare-commits: wrote $OUT/provenance.json, $OUT/raw.csv, $OUT/summary.txt, $OUT/summary.csv, $OUT/verdict.json (exit=$status)"
-exit "$status"
+finish
