@@ -149,6 +149,18 @@ if(SHM_PUBSUB_BUILD_TESTS)
     add_test(NAME chaos_mixed_${mode} COMMAND chaos_test 3 all ${mode} gc 20261214)
     set_tests_properties(chaos_mixed_${mode} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS "chaos")
   endforeach()
+  # MPMC continuous-fault stress (PR-0.8): 26 or 34 child processes plus the
+  # parent, so it runs alone. In CI mode it ends on coverage (about 1.5 s, at
+  # most 45 s, or 120 s under a sanitizer).
+  add_executable(mpmc_crash_stress_test tests/mpmc_crash_stress_test.cpp)
+  shm_pubsub_internal_target(mpmc_crash_stress_test)
+  target_compile_definitions(mpmc_crash_stress_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
+  add_test(NAME mpmc_crash_stress_test COMMAND mpmc_crash_stress_test)
+  if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(mpmc_crash_stress_test PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE LABELS "chaos")
+  else()
+    set_tests_properties(mpmc_crash_stress_test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS "chaos")
+  endif()
   # Opt in to longer runs without extending the normal CTest suite.
   set(SHM_PUBSUB_SOAK_SECONDS 600 CACHE STRING "Seconds per mixed restart mode")
   set(SHM_PUBSUB_SOAK_SEED 20261214 CACHE STRING "Seed for the mixed restart sequence")

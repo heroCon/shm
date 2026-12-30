@@ -1,0 +1,65 @@
+name: nightly
+
+on:
+  schedule:
+    # Daily at 02:17 UTC.
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  soak:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            build_type: Release
+            flags: ''
+          - name: asan-ubsan
+            build_type: RelWithDebInfo
+            flags: -fsanitize=address,undefined -fno-sanitize-recover=undefined
+          - name: tsan
+            build_type: RelWithDebInfo
+            flags: -fsanitize=thread -Wno-tsan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_CXX_COMPILER=g++
+          "-DCMAKE_CXX_FLAGS=${{ matrix.flags }} -Werror"
+      - run: cmake --build build -j2 --target mpmc_crash_stress_test
+      - name: Seed
+        id: seed
+        run: echo "seed=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: MPMC continuous-fault soak
+        # 30 minutes in total: --seconds is the budget for both configurations.
+        run: |
+          build/mpmc_crash_stress_test --seconds 1800 --config all \
+            --seed "${{ steps.seed.outputs.seed }}" --require-all-kill-points 2>&1 | tee soak.log
+          test "${PIPESTATUS[0]}" -eq 0
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=1
+      - name: Every kill point was hit in both configurations
+        # The test itself fails without all 24 points; this repeats the check
+        # on the printed coverage table (reached/killed per configuration).
+        run: |
+          awk '
+            /^coverage table/ { table = 1; next }
+            !table || NF != 3 { next }
+            $1 ~ /auxiliary/ { next }
+            {
+              split($2, a, "/"); split($3, b, "/")
+              n++
+              if (a[2] + 0 < 1) { print "Default8x16 never killed at " $1; bad = 1 }
+              if (b[2] + 0 < 1) { print "Wide16x16 never killed at " $1; bad = 1 }
+            }
+            END {
+              if (n != 24) { print "expected 24 kill points, found " n; bad = 1 }
+              exit bad
+            }
+          ' soak.log

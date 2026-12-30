@@ -23,8 +23,21 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DCMAKE_CXX_FLAGS=-Werror
           -DSHM_PUBSUB_BUILD_BENCHMARKS=ON
       - run: cmake --build build -j2
-      # Includes crash_matrix_test, which is built with SHM_PUBSUB_FAULT_INJECTION.
-      - run: ctest --test-dir build --output-on-failure
+      # Includes crash_matrix_test and mpmc_crash_stress_test, which are built
+      # with SHM_PUBSUB_FAULT_INJECTION. GitHub Actions exports
+      # GITHUB_RUN_NUMBER itself; it is passed explicitly so that the six kill
+      # points mpmc_crash_stress_test rotates through are visible here.
+      # mpmc_crash_stress_test is excluded here and run once, verbosely, in
+      # the next step: --output-on-failure would hide its coverage table on
+      # success, and running it twice with the same run number would repeat
+      # the same seed and the same six kill points.
+      - run: ctest --test-dir build --output-on-failure -E '^mpmc_crash_stress_test$'
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+      - name: MPMC crash stress coverage table
+        run: ctest --test-dir build --output-on-failure -R '^mpmc_crash_stress_test$' --verbose
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
       - name: Smoke benchmarks
         run: |
           build/throughput_benchmark 1 20000 64
@@ -75,10 +88,21 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=g++
           "-DCMAKE_CXX_FLAGS=${{ matrix.flags }}"
       - run: cmake --build build -j2
-      - run: ctest --test-dir build --output-on-failure
+      # mpmc_crash_stress_test is excluded here and run once, verbosely, in
+      # the next step: --output-on-failure would hide its coverage table on
+      # success, and running it twice with the same run number would repeat
+      # the same seed and the same six kill points.
+      - run: ctest --test-dir build --output-on-failure -E '^mpmc_crash_stress_test$'
         env:
           TSAN_OPTIONS: halt_on_error=1
           ASAN_OPTIONS: detect_leaks=1
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+      - name: MPMC crash stress coverage table
+        run: ctest --test-dir build --output-on-failure -R '^mpmc_crash_stress_test$' --verbose
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=1
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
       - name: Chaos
         if: matrix.name == 'tsan'
         run: build/chaos_test 10
