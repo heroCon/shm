@@ -156,11 +156,17 @@ if(SHM_PUBSUB_BUILD_TESTS)
     COMMAND chaos_test ${SHM_PUBSUB_SOAK_SECONDS} all poll gc ${SHM_PUBSUB_SOAK_SEED}
     COMMAND chaos_test ${SHM_PUBSUB_SOAK_SECONDS} all wait gc ${SHM_PUBSUB_SOAK_SEED}
     DEPENDS chaos_test USES_TERMINAL VERBATIM)
+  find_program(SHM_PUBSUB_PYTHON3 python3)
+  if(SHM_PUBSUB_PYTHON3)
+    add_test(NAME compare_commits_test
+             COMMAND ${SHM_PUBSUB_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_commits_test.py)
+    set_tests_properties(compare_commits_test PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 
 if(SHM_PUBSUB_BUILD_BENCHMARKS)
   foreach(bench latency_benchmark throughput_benchmark control_path_benchmark
-              empty_take_benchmark)
+              empty_take_benchmark collect_idle_benchmark)
     add_executable(${bench} benchmarks/${bench}.cpp)
     shm_pubsub_internal_target(${bench})
   endforeach()

@@ -11,7 +11,111 @@ latency benchmark's processes.
 | `latency_benchmark [count] [bytes] [futex\|spin] [pub_cpu] [sub_cpu] [interval_us]` | Two processes. The publisher stamps `CLOCK_MONOTONIC` into each loan every `interval_us` (default 100); the subscriber records receive minus send, either blocking in `wait_take()` (`futex`) or busy-polling `take()` (`spin`). Prints p50, p99, p99.9 and max in microseconds. |
 | `throughput_benchmark [subscribers] [messages] [bytes] [--publishers N] [--batch N] [--no-timestamps] [--idle]` | One process, P publisher threads (default 1) and N busy-polling subscriber threads on private queues. `--batch` uses `publish(writes, n)` and `drain()`; `--no-timestamps` uses a `Config` with `kTimestamps = false`; `--idle` makes subscribers never read and use `kDropOldest`, which isolates publisher-side cost. Loans are written only in their first byte, so the result is independent of `bytes` by design: it measures the zero-copy hand-off, not `memcpy`. A publish counts once at least one subscriber queued it; `partial`, `delivered` and `received` are reported, and `delivered == received` checks that nothing was lost or duplicated. |
 | `control_path_benchmark` | Region creation, endpoint construction plus destruction, `recover()`, and `collect_garbage()` after one killed subscriber, for 256, 4096, 16384 and 65536 blocks. |
+| `collect_idle_benchmark [iterations] [subscribers]` | Cost of one `collect_garbage()` call with nothing to do: no dead endpoint, no parked hold, no waiter, no repair pending, and 0 to 16 live subscribers. Prints `subscribers,iterations,ns_per_call`. The topic is kept alive for the whole loop and `self_heal` is off, so the measured call is the only maintenance that runs. |
 | `uds_benchmark [messages] [bytes]` | `AF_UNIX`/`SOCK_DGRAM` between two threads, as a kernel-copy baseline. |
+
+## Comparing versions: `scripts/compare-commits.sh`
+
+`scripts/compare-commits.sh [OPTIONS] REPO OUT_DIR BASELINE CANDIDATE [CANDIDATE...]`
+measures one or more candidate versions against a baseline on one machine and
+decides whether any candidate regressed. Each run compiles every version in a
+fresh independent build directory (`OUT_DIR/build.<random>/bin/`) so stale
+binaries from earlier runs can never be measured. Every benchmark is compiled
+from that version's own sources and `include/` with the same compiler and flags
+(`CXX`, default `g++`; `CXXFLAGS`, default `-O3 -DNDEBUG -std=c++11 -pthread -lrt`);
+`collect_idle_benchmark.cpp` is taken from the checkout the script lives in and
+compiled against each version's headers. Compilation is parallel; measurement is
+strictly serial, pinned with `taskset` when installed, rotating the version
+order every round (`ROUNDS` defaults to 30).
+
+### Modes and historical reference isolation
+
+- `--formal` (default): formal acceptance mode. Requires a clean git working
+  tree and traceable commit SHAs for every version argument; directory paths and
+  dirty working trees are rejected with exit code `3` (`ERROR`).
+- `--diagnostic`: explicit non-acceptance mode. Allows directory paths and
+  dirty working trees; every output (`summary.txt`, `verdict.json`, stdout) is
+  permanently stamped `NON-ACCEPTANCE / DIAGNOSTIC`.
+- `--reference REV` (repeatable): measures and reports a historical version for
+  reference only, without allowing its regressions or data gaps to fail or
+  invalidate the candidate's overall verdict.
+
+```bash
+# Formal acceptance on a quiet bare-metal host (clean tree, committed SHAs):
+scripts/compare-commits.sh --formal . /tmp/perf <baseline_sha> <candidate_sha>
+
+# With historical reference versions (non-gating):
+scripts/compare-commits.sh --formal --reference 34819ad --reference aaa6633 \
+  . /tmp/perf <baseline_sha> <candidate_sha>
+
+# Non-acceptance diagnostic smoke run on a working tree:
+ROUNDS=2 scripts/compare-commits.sh --diagnostic . /tmp/smoke 2addcb4 .
+```
+
+### Metrics and thresholds
+
+| Metric | Command | Role / Limit |
+|---|---|---|
+| empty take | `empty_take_benchmark 2000000` | gated, <= 5 % |
+| control ctor/dtor, `recover()` | `control_path_benchmark` (default config row) | gated, <= 5 % |
+| throughput (higher is better; decrease measured) | `throughput_benchmark 1 1000000 64`, `4 1000000 64`, `1 1000000 4000`, `4 1000000 4000`, `2 1000000 64 --publishers 2 --batch 2` | gated, decrease <= 5 % |
+| latency p50 | `latency_benchmark 20000 64 futex` and `spin`, pinned CPUs | gated, <= 5 % |
+| idle collect | `collect_idle_benchmark` with 0, 1 and 16 subscribers, iteration count calibrated once on the baseline to ~60 ms | gated, increment <= max(5 % of baseline median, 25 ns) |
+| latency p99 | same `latency_benchmark` runs | `REPORT` (reported only, not gated) |
+| control collect | `control_path_benchmark` `collect_garbage_us` | `OBSERVE` (excluded from formal A/A and regression gates; see below) |
+
+`control_collect_us` is kept as an observation-only metric (`OBSERVE`) rather
+than a formal A/A or regression gate because `control_path_benchmark` invokes
+`collect_garbage()` only once after a killed subscriber: that single-shot,
+syscall-heavy reclaim has run-to-run variance orders of magnitude larger than a
+tens-of-nanoseconds fence delta, whereas `collect_idle_benchmark` measures idle
+`collect_garbage()` over tens of thousands of iterations. Before re-enabling
+`control_collect_us` as a gated metric, `control_path_benchmark` should be
+updated to repeat the measurement many times and report a median of N calls.
+Moving `control_collect_us` to `OBSERVE` does **not** retroactively alter the
+`INVALID` verdict of earlier shared-VM x86 diagnostic runs (which also failed
+A/A calibration on multiple other gated metrics).
+
+### Overall verdicts, exit codes, and provenance
+
+The script always adds an A/A control — a second, separately compiled build of
+the baseline labelled `<baseline>-AA`. Missing required metrics, insufficient
+samples (`< ROUNDS`), `NaN`/`Inf`, non-positive baselines, and benchmark
+failures never silently pass.
+
+Exit codes follow the strict priority **`ERROR (3) > INVALID (2) > FAIL (1) > PASS (0)`**:
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `PASS` | `0` | Data valid, A/A within `AA_MAX` (default 2 %) on every gated metric, and every gated candidate metric within its threshold. |
+| `FAIL` | `1` | Data valid and A/A calibrated, but at least one gated candidate metric regressed past its threshold. |
+| `INVALID` | `2` | A/A deviation exceeded `AA_MAX` on a gated metric, or required data is missing / incomplete / `NaN` / `Inf` / invalid baseline. |
+| `ERROR` | `3` | Usage, git, dirty-tree (in `--formal` mode), compilation, benchmark execution, or parse error. |
+
+Output in `OUT_DIR`: `provenance.json` (mode, baseline/candidate/reference
+commit SHAs, compiler + version, build flags, fresh build directory, per-binary
+SHA-256 digests, and host/kernel/CPU/VM-vs-bare-metal environment),
+`raw_runs.txt`, `raw.csv`, `summary.txt`, `summary.csv`, and `verdict.json`.
+Automated offline tests for the verdict engine, exit codes, priority ordering,
+stale-binary prevention, dirty-tree rejection, and historical reference
+isolation live in `tests/compare_commits_test.py` (registered in CTest as
+`compare_commits_test`).
+
+### Status of 0.4 wake-fence performance evaluation
+
+Distinguish three things when reading PR-0.7 results:
+
+1. **Structural optimization**: `wake_after_recovery()` reduces the number of
+   `seq_cst` fences per call from one per wake word to one at the start of the
+   function (see [lock-free design](lock-free-design.md#wake-ups)).
+2. **Diagnostic measurements (shared VM, `INVALID`)**: two 30-round x86 runs
+   were collected on a shared virtual machine and marked **`INVALID`** because
+   the A/A control exceeded 2 % on multiple gated metrics. Raw data are retained
+   for diagnostics only and must not be used to claim a performance gain or to
+   prove the absence of a regression.
+3. **Formal acceptance conclusion**: **pending** — awaiting calibrated bare-metal
+   runs (A/A <= 2 %) on x86_64 and AArch64 using `--formal` against the
+   committed candidate SHA.
 
 ## 0.4 against 0.3
 
