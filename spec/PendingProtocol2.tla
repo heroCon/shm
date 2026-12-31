@@ -869,9 +869,9 @@ pubAsleep    == alive[Pub] /\ pc[Pub] = "asleep"
 ReaderWake == (readerAsleep /\ HeadReady) ~> (~readerAsleep \/ ~HeadReady)
 SpaceWake  == (pubAsleep /\ SpaceFree) ~> (~pubAsleep \/ ~SpaceFree)
 
-\* A parked row drains unless it runs into a bound of the model, some row is
-\* damaged, or no consumer is left.
-AtBound(r) == rows[r].phase \in {"Armed", "Flushing"} /\ (rows[r].gen = MaxGen \/ enq = MaxPos)
+\* A parked row drains unless it runs out of generations, some row is damaged, or
+\* no consumer is left. Reaching MaxPos alone does not excuse a row.
+AtBound(r) == rows[r].phase \in {"Armed", "Flushing"} /\ rows[r].gen = MaxGen
 ParkedDrains ==
   \A r \in RowIds :
     (rows[r].phase = "Armed" /\ ~AtBound(r) /\ ~Damaged /\ alive[Reader])

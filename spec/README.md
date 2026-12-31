@@ -108,16 +108,23 @@ Liveness: `ReaderWake`, `SpaceWake`, `ParkedDrains`.
   dead endpoint to be replaced.
 - Wait timeouts and the periodic self-heal are not modeled. They would hide a
   lost wake.
-- `ParkedDrains` gives up when the row reaches `MaxGen`, the queue reaches
-  `MaxPos`, a row is damaged, or the reader is dead. It fails when the reader's
-  fairness is removed, so it is not vacuous.
+- `ParkedDrains` gives up only when the row reaches `MaxGen`, a row is damaged,
+  or the reader is dead. It fails when the reader's fairness is removed, so it
+  is not vacuous.
+- Reaching `MaxPos` alone does not excuse a row, but `MaxPos` is permanent in the
+  model: `enq` never decreases, and the queue then counts as full. A row still
+  parked there is retried, each retry takes a generation, and it ends at
+  `MaxGen`. So the property shows that such a row keeps being retried, not that
+  it drains. Draining is shown only for rows that get a cell below `MaxPos`
+  before their generations run out.
 
 ### Why `PendingLivenessDirect.cfg` exists
 
 `CollectWake` always runs eventually, so it covers up a missing or early wake
 elsewhere. `LivenessDirect` turns it off to check the primary wakes alone. The
 maintainer does not crash there, since `CollectWake` is the only cover for that.
-Confirmed: `BugWakeBeforeFix` passes unnoticed with `CollectWake` on.
+Confirmed: `BugWakeBeforeFix` passes unnoticed with `CollectWake` on (see
+Results).
 
 ### Bounds
 
@@ -162,18 +169,28 @@ Not modeled:
 
 ## Results
 
-TLC 1.7.3, OpenJDK 21.0.13.1, 2 workers, 8-core x86-64 VM. Every run explored
+TLC 1.7.3, OpenJDK 21.0.13.1, `-workers 2`, 8-core x86-64 VM. Every run explored
 the full state space with no errors. All use `Cap = 2` and two blocks. Times are
-wall time; the first four `Pending` runs shared the machine, so they would be shorter alone.
+wall time. `PendingLiveness` and `PendingLivenessDirect` ran alone; the other
+re-runs shared the machine, so they would be shorter alone. The `MaxPos = 5` run
+predates the current `ParkedDrains`, which it does not check.
 
 | Config | Rows | MaxCrash | MaxGen | MaxPos | States generated | Distinct | Diameter | Time |
 |---|---|---|---|---|---|---|---|---|
-| `ShmPubsub` | – | – | – | – | 171,651 | 54,878 | 22 | 5 s |
-| `PendingSafety` | 1 | 2 | 4 | 4 | 25,495,569 | 6,737,699 | 83 | 3 min 38 s |
-| `PendingLiveness` | 1 | 1 | 3 | 4 | 2,664,059 | 768,965 | 67 | 4 min 17 s |
-| `PendingLivenessDirect` | 1 | 1 | 3 | 4 | 1,807,270 | 542,305 | 67 | 2 min 46 s |
-| `PendingSafety2Row` | 2 | 1 | 3 | 4 | 3,542,117 | 999,297 | 93 | 39 s |
-| `PendingSafety` with `MaxPos = 5` | 1 | 2 | 4 | 5 | 41,779,256 | 11,097,404 | 91 | 5 min 26 s |
+| `ShmPubsub` | – | – | – | – | 171,651 | 54,878 | 22 | 7 s |
+| `PendingSafety` | 1 | 2 | 4 | 4 | 25,495,569 | 6,737,699 | 83 | 4 min 05 s |
+| `PendingLiveness` | 1 | 1 | 3 | 4 | 2,664,059 | 768,965 | 67 | 4 min 07 s |
+| `PendingLivenessDirect` | 1 | 1 | 3 | 4 | 1,807,270 | 542,305 | 67 | 2 min 39 s |
+| `PendingSafety2Row` | 2 | 1 | 3 | 4 | 3,542,117 | 999,297 | 93 | 45 s |
+| `PendingSafety` with `MaxPos = 5` | 1 | 2 | 4 | 5 | 41,779,256 | 11,097,404 | 91 | 5 min 57 s |
+
+Two one-off runs back the claims above. Both are `PendingLiveness.cfg` with one
+change; neither is in CI.
+
+| Change | Result | States generated | Distinct | Diameter | Time |
+|---|---|---|---|---|---|
+| `BugWakeBeforeFix = TRUE`, `CollectWake` still on | no error, full exploration: the bug goes unnoticed | 2,323,745 | 677,170 | 65 | 4 min 20 s |
+| `WF_vars(ReaderStep)` removed, checking only `ParkedDrains` (and `TypeOK`) | exit 13, violated: the row stays `Armed` while the live reader never steps | 68,353 | 24,605 | – (stopped at the violation) | 4 s |
 
 `PendingSafety2Row.cfg` is meant for nightly CI once `nightly.yml` is on `main`.
 Until then no workflow runs it.
@@ -182,7 +199,9 @@ Until then no workflow runs it.
 
 Each file in `mutations/` turns on one `Bug*` switch and checks only the property
 that must fail. Its bounds and histories are those of the named configuration or
-a subset, so with the switch off it passes.
+a subset. `check_mutations.sh` also runs each file with its switch set to `FALSE`,
+as a negative control, and requires TLC to finish without an error. The controls
+use the same bounds as the mutations; nothing is reduced.
 
 | Config | Switch | Based on | Must violate | TLC output |
 |---|---|---|---|---|
@@ -199,9 +218,31 @@ therefore requires each file to check exactly one property, the one on its
 `EXPECT` line, and matches both the message and the exit status. A parse or
 configuration error exits with another status and fails the check.
 
+### Negative controls and timing
+
+Measured with `-workers 2` and the default two runs at a time, on 4 of the VM's
+cores to match the CI runner's 4 vCPUs. "Distinct" and "Diameter" are the
+control's; each control explored its full state space with no errors.
+
+| Config | Mutation | Control | Distinct | Diameter |
+|---|---|---|---|---|
+| `mut_commit_ignores_gen` | 2 s | 168 s | 6,737,699 | 83 |
+| `mut_release_row_before_cell` | 3 s | 164 s | 6,737,699 | 83 |
+| `mut_clear_damaged_row` | 1 s | 171 s | 6,737,699 | 83 |
+| `mut_no_collect_wake_reader` | 16 s | 19 s | 127,751 | 64 |
+| `mut_no_collect_wake_space` | 5 s | 10 s | 54,774 | 68 |
+| `mut_wake_before_fix` | 4 s | 10 s | 54,066 | 68 |
+| `mut_no_flush_wake` | 4 s | 10 s | 56,072 | 62 |
+
+The whole script took 6 min 8 s, so `timeout-minutes: 15` leaves room for a
+runner 2.4 times slower. The runs add up to 9 min 47 s, which is why the script
+runs two at a time: one after another they would leave a factor of only 1.5. The
+slowest configuration of the `model` job took 4 min 7 s, a factor of 3.6. These
+are local times; the hosted runner has not been measured.
+
 ## CI
 
 `ci.yml` runs `ShmPubsub`, `PendingSafety`, `PendingLiveness` and
-`PendingLivenessDirect` as a matrix, and the mutations in their own job. The
+`PendingLivenessDirect` as a matrix, and the mutations with their negative controls in their own job. The
 `tla` job passes only if all of them did, so it is the one check to require in
 branch protection.
