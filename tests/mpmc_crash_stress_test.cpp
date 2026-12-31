@@ -51,17 +51,19 @@
 #include <utility>
 #include <vector>
 
+#include "mpmc_crash_stress_ledger.hpp"
 #include "shm_pubsub/shm_pubsub.hpp"
 
 using shm_pubsub::Delivery;
 using shm_pubsub::Overflow;
-using shm_pubsub::PublishResult;
 using shm_pubsub::RecoveryReport;
 using shm_pubsub::Status;
 using shm_pubsub::SubscriberOptions;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+
+using namespace mpmc_stress;
 
 // ---------------------------------------------------------------------------
 // Configurations
@@ -88,168 +90,7 @@ struct Wide16x16 : shm_pubsub::DefaultConfig {
 static_assert(shm_pubsub::Topic<Default8x16>::kRequiredBlocks == 208, "Default8x16 pool");
 static_assert(shm_pubsub::Topic<Wide16x16>::kRequiredBlocks == 224, "Wide16x16 pool");
 
-constexpr uint32_t kGroups = 4;
-constexpr uint32_t kSubscribers = 16;
-constexpr uint32_t kPrivateSubs = 2;
-constexpr uint32_t kMaintainers = 2;
-constexpr uint32_t kMaxChildren = 40;
-constexpr uint32_t kConfigs = 2;
-// CI mode: the time budget of the whole process, both configurations
-// together, and the time one epoch is assumed to need to finish. The CTest
-// TIMEOUT (60 s, 150 s under a sanitizer) covers the whole process, so a
-// deadline per configuration could be twice the budget and would be killed
-// before the coverage table and the replay line are printed.
-constexpr uint64_t kCiBudgetMs = 45000;
-constexpr uint64_t kCiSanitizerBudgetMs = 120000;
-constexpr uint64_t kCiEpochReserveMs = 5000;
-
-// ---------------------------------------------------------------------------
-// Kill points
-// ---------------------------------------------------------------------------
-
-enum KillPoint : int {
-  // flush
-  kFlushBeforeTempRef = 0,
-  kFlushAfterMatch,
-  kFlushAfterTicket,
-  kFlushAfterCommit,
-  kFlushBeforeFullRollback,
-  kFlushAfterEnqueue,
-  kFlushAfterCellClear,
-  // park
-  kParkAfterClaim,
-  kParkAfterPublish,
-  kParkAfterAccount,
-  kParkAfterArm,
-  // recovery
-  kRepairAfterSnapshot,
-  kRepairAfterRearm,
-  kRepairBeforeTombstone,
-  kRepairAfterTombstone,
-  kRepairBeforePush,
-  kReclaimAfterResolve,
-  kReclaimBeforeFree,
-  kRecountBeforeCas,
-  // data path
-  kQueueAfterReserve,
-  kPublishAfterEnqueue,
-  kTakeAfterClaim,
-  kTakeAfterConvert,
-  kReleaseBeforePush,
-  kKillPointCount,
-  // Not one of the 24 mandatory points: it is the setup kill for
-  // recount.before_cas (a publisher that added a queue reference and died
-  // before placing it in a queue).
-  kAuxPublishAfterRef = kKillPointCount,
-  kPointCount
-};
-
-static_assert(kKillPointCount == 24, "24 mandatory kill points");
-
-const char* const kPointNames[kPointCount] = {"pending.before_temp_ref",
-                                              "pending.after_match",
-                                              "pending.after_ticket",
-                                              "pending.after_commit",
-                                              "pending.before_full_rollback",
-                                              "pending.after_enqueue",
-                                              "pending.after_cell_clear",
-                                              "pending.after_claim",
-                                              "pending.after_publish",
-                                              "pending.after_account",
-                                              "pending.after_arm",
-                                              "repair.after_snapshot",
-                                              "repair.after_rearm",
-                                              "repair.before_tombstone",
-                                              "repair.after_tombstone",
-                                              "repair.before_push",
-                                              "reclaim.after_resolve",
-                                              "reclaim.before_free",
-                                              "recount.before_cas",
-                                              "queue.after_reserve",
-                                              "publish.after_enqueue",
-                                              "take.after_claim",
-                                              "take.after_convert",
-                                              "release.before_push",
-                                              "publish.after_ref"};
-
-// ---------------------------------------------------------------------------
-// Shared ledger (anonymous MAP_SHARED, outside the tested region)
-// ---------------------------------------------------------------------------
-
-constexpr uint32_t kTableBits = 18;
-constexpr uint32_t kTableSize = 1u << kTableBits;
-constexpr uint32_t kDone = 4;         // publish() returned; the status is in bits 8..15
-constexpr uint32_t kConfirmed = 2;    // publish() returned kOk
-constexpr uint32_t kAttempted = 1;    // recorded before publish()
-constexpr uint32_t kTargetedG3 = 32;  // G3 had members when publish() was called
-
-struct Entry {
-  std::atomic<uint64_t> key;  // incarnation:24 | publisher:8 | seq:32; 0 is empty
-  std::atomic<uint32_t> state;
-  std::atomic<uint32_t> group_count[kGroups];
-  std::atomic<uint32_t> priv;  // one bit per private subscriber
-};
-static_assert(sizeof(Entry) == 32, "ledger entry layout");
-
-struct alignas(64) PointCounters {
-  std::atomic<uint64_t> reached;
-  std::atomic<uint64_t> killed;
-};
-
-enum Role : uint32_t { kRolePublisher = 0, kRoleSubscriber = 1, kRoleMaintainer = 2 };
-enum Phase : uint32_t { kPhaseRun = 0, kPhaseExit = 1 };
-enum SubMode : uint32_t { kModeNormal = 0, kModeHold = 1, kModePause = 2 };
-enum DeathCause : uint32_t { kDeathNone = 0, kDeathParent = 1, kDeathHook = 2 };
-
-struct alignas(64) ChildCtl {
-  std::atomic<int32_t> pid;
-  std::atomic<uint32_t> incarnation;
-  std::atomic<uint32_t> role;
-  std::atomic<uint32_t> group;
-  std::atomic<uint32_t> protected_member;
-  std::atomic<uint32_t> mode;
-  std::atomic<uint32_t> paused;
-  std::atomic<uint32_t> paused_gen;
-  std::atomic<uint32_t> private_index;
-  std::atomic<uint32_t> slot;  // the endpoint slot this child holds
-  std::atomic<uint32_t> ready;
-  std::atomic<uint32_t> held_now;  // loans the child holds right now
-  std::atomic<uint32_t> death_cause;
-};
-
-struct Ledger {
-  PointCounters points[kConfigs][kPointCount];
-  std::atomic<int32_t> armed_kp;
-  std::atomic<int32_t> armed_remaining;
-  std::atomic<uint32_t> phase;
-  std::atomic<uint32_t> pub_pause;
-  std::atomic<uint32_t> maint_pause;
-  std::atomic<uint32_t> pub_sleep_us;
-  std::atomic<uint32_t> table_in_use;
-  // Bumped by the parent on every pause-state change; a child that pauses
-  // records the generation it saw, so a stale write never satisfies a wait.
-  std::atomic<uint32_t> gen;
-  std::atomic<uint32_t> go;  // publishers start only once every subscriber joined
-  std::atomic<uint32_t> epoch;
-  // Boundary coverage: bit 0 = empty, 1 = one, 2 = cap - 1, 3 = cap.
-  std::atomic<uint32_t> occupancy[kGroups + 1];
-  // One per group: a durable group whose members all died had parked holds.
-  std::atomic<uint64_t> group_deaths[kGroups + 1];
-  std::atomic<uint64_t> err_checksum;
-  std::atomic<uint64_t> err_changed;
-  std::atomic<uint64_t> err_not_attempted;
-  std::atomic<uint64_t> err_dup;
-  std::atomic<uint64_t> err_loan;
-  std::atomic<uint64_t> err_status;
-  std::atomic<uint64_t> err_take;
-  std::atomic<uint64_t> err_table;
-  std::atomic<uint32_t> first_bad_status;
-  std::atomic<uint32_t> first_bad_take;
-  std::atomic<uint32_t> child_error_set;
-  char child_error[256];
-  ChildCtl children[kMaxChildren];
-  Entry table[kTableSize];
-};
+const char* const* const kPointNames = point_names();
 
 Ledger* g_ledger = nullptr;
 ChildCtl* g_ctl = nullptr;
@@ -263,49 +104,6 @@ uint64_t now_ms() {
 }
 
 void sleep_us(uint64_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
-
-uint64_t mix64(uint64_t x) {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
-}
-
-uint64_t make_key(uint32_t publisher, uint32_t incarnation, uint64_t seq) {
-  return (static_cast<uint64_t>(incarnation) << 40) | (static_cast<uint64_t>(publisher) << 32) |
-         (seq & 0xffffffffu);
-}
-
-Entry* table_find(Ledger* l, uint64_t key) {
-  uint32_t slot = static_cast<uint32_t>(mix64(key)) & (kTableSize - 1);
-  for (uint32_t probe = 0; probe < kTableSize; ++probe) {
-    Entry* e = &l->table[slot];
-    const uint64_t k = e->key.load(std::memory_order_acquire);
-    if (k == key) return e;
-    if (k == 0) return nullptr;
-    slot = (slot + 1) & (kTableSize - 1);
-  }
-  return nullptr;
-}
-
-Entry* table_insert(Ledger* l, uint64_t key) {
-  uint32_t slot = static_cast<uint32_t>(mix64(key)) & (kTableSize - 1);
-  for (uint32_t probe = 0; probe < kTableSize; ++probe) {
-    Entry* e = &l->table[slot];
-    uint64_t k = e->key.load(std::memory_order_acquire);
-    if (k == key) return e;
-    if (k == 0) {
-      if (e->key.compare_exchange_strong(k, key, std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {
-        l->table_in_use.fetch_add(1, std::memory_order_relaxed);
-        return e;
-      }
-      if (k == key) return e;
-    }
-    slot = (slot + 1) & (kTableSize - 1);
-  }
-  return nullptr;
-}
 
 // ---------------------------------------------------------------------------
 // Message payload
@@ -563,7 +361,9 @@ void publisher_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
   c->slot.store(pub.slot());
   c->ready.store(1);
   Ledger* l = g_ledger;
-  const uint32_t pub_id = pub.slot();
+  // Stable logical publisher identity (child index) decoupled from dynamic endpoint slot.
+  const uint32_t pub_id = static_cast<uint32_t>(idx);
+  const uint32_t phys_slot = pub.slot();
   const uint32_t incarnation = c->incarnation.load();
   uint64_t seq = 0;
   for (;;) {
@@ -585,39 +385,32 @@ void publisher_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
     const size_t size = kHeadSize + static_cast<size_t>(rng() % 64);
     typename Topic::WriteLoan loan;
     // A failed loan() publishes nothing and allocates no sequence number.
-    if (pub.loan(size, loan) != Status::kOk) {
+    const Status loan_st = pub.loan(size, loan);
+    if (loan_st != Status::kOk) {
       l->err_loan.fetch_add(1, std::memory_order_relaxed);
+      uint32_t zero = 0;
+      l->first_bad_loan.compare_exchange_strong(zero, static_cast<uint32_t>(loan_st),
+                                                std::memory_order_relaxed);
       sleep_us(1000);
       continue;
     }
     // Every attempt uses a fresh sequence number, whatever the result and
     // across restarts (a restart is a new incarnation).
     const uint64_t my_seq = seq++;
+    uint64_t key = 0;
+    if (!encode_key(pub_id, incarnation, my_seq, key)) {
+      l->err_key_overflow.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
     fill_message(loan.data(), size, pub_id, incarnation, my_seq);
-    Entry* e = table_insert(l, make_key(pub_id, incarnation, my_seq));
-    if (e == nullptr) l->err_table.fetch_add(1, std::memory_order_relaxed);
-    if (e != nullptr) e->state.fetch_or(kAttempted, std::memory_order_release);
-    g_sample_occupancy();
-    // Whether this attempt is expected to reach G3. Recorded before publish(),
-    // like kAttempted, so a publisher that dies inside publish() still has it.
-    if (e != nullptr && g_group_membership != nullptr && g_group_membership(3) != 0) {
-      e->state.fetch_or(kTargetedG3, std::memory_order_release);
-    }
-    const PublishResult r = pub.publish(std::move(loan));
-    if (e != nullptr) {
-      uint32_t bits = kDone | (static_cast<uint32_t>(r.status) << 8);
-      if (r.status == Status::kOk) bits |= kConfirmed;
-      e->state.fetch_or(bits, std::memory_order_release);
-      const bool known = r.status == Status::kOk || r.status == Status::kPartial ||
-                         r.status == Status::kQueueFull || r.status == Status::kTimedOut ||
-                         r.status == Status::kNoSubscribers;
-      if (!known) {
-        l->err_status.fetch_add(1, std::memory_order_relaxed);
-        if (l->first_bad_status.load(std::memory_order_relaxed) == 0) {
-          l->first_bad_status.store(static_cast<uint32_t>(r.status));
-        }
+    (void)publish_attempt(l, key, phys_slot, pub, loan, [&](Entry& e) {
+      g_sample_occupancy();
+      // Whether this attempt is expected to reach G3. Recorded before publish(),
+      // like kAttempted, so a publisher that dies inside publish() still has it.
+      if (g_group_membership != nullptr && g_group_membership(3) != 0) {
+        e.state.fetch_or(kTargetedG3, std::memory_order_release);
       }
-    }
+    });
     sleep_us(rng() %
              (2 * static_cast<uint64_t>(l->pub_sleep_us.load(std::memory_order_relaxed)) + 1));
   }
@@ -630,7 +423,8 @@ void publisher_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
 // then, and the caller has nothing to compare a later release against).
 template <class Topic>
 size_t consume(const typename Topic::ReadLoan& loan, uint32_t group, uint32_t private_index,
-               std::mt19937_64& rng, char* snapshot) {
+               std::mt19937_64& rng, char* snapshot, uint64_t& out_key) {
+  out_key = 0;
   Ledger* l = g_ledger;
   const char* data = loan.data();
   const size_t size = loan.size();
@@ -640,15 +434,28 @@ size_t consume(const typename Topic::ReadLoan& loan, uint32_t group, uint32_t pr
   }
   PayloadHead head;
   std::memcpy(&head, data, sizeof(head));
-  Entry* e = table_find(l, make_key(head.publisher, head.incarnation, head.seq));
+  uint64_t key = 0;
+  if (!encode_key(head.publisher, head.incarnation, head.seq, key)) {
+    l->err_not_attempted.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  out_key = key;
+  Entry* e = table_find(l, key);
   if (e == nullptr) {
     l->err_not_attempted.fetch_add(1, std::memory_order_relaxed);
+    uint64_t zero = 0;
+    l->first_not_attempted_key.compare_exchange_strong(zero, key, std::memory_order_relaxed);
   } else if (group >= 1 && group <= kGroups) {
     e->group_count[group - 1].fetch_add(1, std::memory_order_relaxed);
+    if (group <= 2 && l->all_dead_post_restart.load(std::memory_order_acquire) != 0) {
+      e->post_restart_count[group - 1].fetch_add(1, std::memory_order_relaxed);
+    }
   } else {
     const uint32_t bit = 1u << private_index;
     if (e->priv.fetch_or(bit, std::memory_order_relaxed) & bit) {
       l->err_dup.fetch_add(1, std::memory_order_relaxed);
+      uint64_t zero = 0;
+      l->first_private_dup_key.compare_exchange_strong(zero, key, std::memory_order_relaxed);
     }
   }
   std::memcpy(snapshot, data, size);
@@ -679,11 +486,11 @@ void subscriber_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
   c->ready.store(1);
   Ledger* l = g_ledger;
   const uint32_t private_index = c->private_index.load();
-  typename Topic::ReadLoan held[2];
+  typename Topic::ReadLoan held[kHoldLoans];
   // The payload of each held loan as consume() saw it; 0 means the payload
   // was already rejected there and the error already recorded.
-  char held_copy[2][kMaxMessage];
-  size_t held_size[2] = {0, 0};
+  char held_copy[kHoldLoans][kMaxMessage];
+  size_t held_size[kHoldLoans] = {};
   uint32_t nheld = 0;
   // Re-validate a held loan right before it is released, so that its content
   // is checked over the whole time it was held and not only in the short
@@ -699,14 +506,26 @@ void subscriber_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
       l->err_changed.fetch_add(1, std::memory_order_relaxed);
     }
   };
+  auto record_bad_take = [&](Status st) {
+    l->err_take.fetch_add(1, std::memory_order_relaxed);
+    uint32_t zero = 0;
+    l->first_bad_take.compare_exchange_strong(zero, static_cast<uint32_t>(st),
+                                              std::memory_order_relaxed);
+  };
+  // held_now drops only after the loan is really released: the parent charges
+  // a death held_now + 1 duplicates and drained() waits for held_now == 0, so
+  // neither may see a loan as gone while its reference still exists. Last in,
+  // first out, so held_keys[0, held_now) always covers every held loan.
   auto release_all = [&]() {
-    for (uint32_t k = 0; k < nheld; ++k) {
+    while (nheld > 0) {
+      const uint32_t k = nheld - 1;
       check_held(k);
       held[k].reset();
       held_size[k] = 0;
+      nheld = k;
+      c->held_now.store(k, std::memory_order_release);
+      c->held_keys[k].store(0, std::memory_order_release);
     }
-    nheld = 0;
-    c->held_now.store(0);
   };
   for (;;) {
     if (l->phase.load(std::memory_order_relaxed) == kPhaseExit) break;
@@ -716,51 +535,69 @@ void subscriber_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
     c->paused.store(mode == kModePause ? 1 : 0, std::memory_order_release);
     if (mode == kModePause) {
       release_all();
+      c->mode_ack.store(mode, std::memory_order_release);
+      c->mode_ack_gen.store(gen, std::memory_order_release);
       sleep_us(200);
       continue;
     }
     if (mode == kModeNormal && nheld != 0) release_all();
     if (mode == kModeHold) {
       // Take up to the loan limit and keep the loans until told otherwise.
-      while (nheld < 2) {
+      while (nheld < kHoldLoans) {
         typename Topic::ReadLoan loan;
-        if (sub.take(loan) != Status::kOk) break;
+        const Status ts = sub.take(loan);
+        if (ts != Status::kOk) {
+          if (ts != Status::kWouldBlock) record_bad_take(ts);
+          break;
+        }
         held[nheld] = std::move(loan);
-        held_size[nheld] = consume<Topic>(held[nheld], group, private_index, rng, held_copy[nheld]);
+        uint64_t msg_key = 0;
+        held_size[nheld] =
+            consume<Topic>(held[nheld], group, private_index, rng, held_copy[nheld], msg_key);
+        // Crash-safe order: publish held_keys[nheld] before incrementing held_now.
+        c->held_keys[nheld].store(msg_key, std::memory_order_release);
         ++nheld;
-        c->held_now.store(nheld);
+        c->held_now.store(nheld, std::memory_order_release);
       }
+      c->mode_ack.store(mode, std::memory_order_release);
+      c->mode_ack_gen.store(gen, std::memory_order_release);
       sleep_us(300);
       continue;
     }
+    c->mode_ack.store(mode, std::memory_order_release);
+    c->mode_ack_gen.store(gen, std::memory_order_release);
     typename Topic::ReadLoan loan;
     const Status status = sub.wait_take(loan, std::chrono::milliseconds(1));
     if (status == Status::kOk) {
       // Both loans go through held[], so that each one is re-validated when
       // it is released, however long it was held.
       held[0] = std::move(loan);
-      held_size[0] = consume<Topic>(held[0], group, private_index, rng, held_copy[0]);
+      uint64_t msg_key0 = 0;
+      held_size[0] = consume<Topic>(held[0], group, private_index, rng, held_copy[0], msg_key0);
+      c->held_keys[0].store(msg_key0, std::memory_order_release);
       nheld = 1;
-      c->held_now.store(1);
+      c->held_now.store(1, std::memory_order_release);
       g_sample_occupancy();
       if (rng() % 8 == 0) {
         // Hold the loan briefly, and take a second one while holding it.
         sleep_us(rng() % 2000);
         typename Topic::ReadLoan second;
-        if (sub.take(second) == Status::kOk) {
+        const Status ts2 = sub.take(second);
+        if (ts2 == Status::kOk) {
           held[1] = std::move(second);
-          held_size[1] = consume<Topic>(held[1], group, private_index, rng, held_copy[1]);
+          uint64_t msg_key1 = 0;
+          held_size[1] = consume<Topic>(held[1], group, private_index, rng, held_copy[1], msg_key1);
+          c->held_keys[1].store(msg_key1, std::memory_order_release);
           nheld = 2;
-          c->held_now.store(2);
+          c->held_now.store(2, std::memory_order_release);
           sleep_us(rng() % 1000);
+        } else if (ts2 != Status::kWouldBlock) {
+          record_bad_take(ts2);
         }
       }
       release_all();
     } else if (status != Status::kWouldBlock && status != Status::kTimedOut) {
-      l->err_take.fetch_add(1, std::memory_order_relaxed);
-      if (l->first_bad_take.load(std::memory_order_relaxed) == 0) {
-        l->first_bad_take.store(static_cast<uint32_t>(status));
-      }
+      record_bad_take(status);
     }
     if (rng() % 32 == 0) sleep_us(1000 + rng() % 3000);
   }
@@ -769,6 +606,8 @@ void subscriber_loop(Topic& topic, ChildCtl* c, std::mt19937_64& rng) {
 
 template <class Topic>
 void maintainer_loop(Topic& topic, ChildCtl* c) {
+  const int32_t idx = static_cast<int32_t>(c - g_ledger->children);
+  const int32_t my_pid = static_cast<int32_t>(getpid());
   c->ready.store(1);
   Ledger* l = g_ledger;
   uint32_t iteration = 0;
@@ -782,9 +621,18 @@ void maintainer_loop(Topic& topic, ChildCtl* c) {
       sleep_us(300);
       continue;
     }
-    RecoveryReport report;
-    topic.collect_garbage(&report);
-    if (iteration % 3 == 2) topic.recover(&report);
+    RecoveryReport collect_report;
+    (void)topic.collect_garbage(&collect_report);
+    record_collect_result(l, collect_report, static_cast<uint32_t>(g_cfg),
+                          l->epoch.load(std::memory_order_relaxed), idx, my_pid,
+                          l->current_target_kp.load(std::memory_order_relaxed));
+    if (iteration % 3 == 2) {
+      RecoveryReport recover_report;
+      const Status rstatus = topic.recover(&recover_report);
+      record_recover_result(l, rstatus, recover_report, static_cast<uint32_t>(g_cfg),
+                            l->epoch.load(std::memory_order_relaxed), idx, my_pid,
+                            l->current_target_kp.load(std::memory_order_relaxed));
+    }
     ++iteration;
     sleep_us(1000);
   }
@@ -836,18 +684,6 @@ template <class Config>
 // Command line
 // ---------------------------------------------------------------------------
 
-struct Cli {
-  bool ci = true;
-  int seconds = 0;
-  int config = 0;  // 0: both, 1: Default8x16, 2: Wide16x16
-  uint64_t seed = 0;
-  bool seed_given = false;
-  bool require_all = false;
-  bool sanitizer = false;
-  uint64_t run_number = 0;
-  std::vector<int> kill_points;
-};
-
 bool sanitizer_build() {
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
   return true;
@@ -862,92 +698,17 @@ bool sanitizer_build() {
 #endif
 }
 
-int point_by_name(const std::string& text) {
-  for (int i = 0; i < kPointCount; ++i) {
-    if (text == kPointNames[i]) return i;
-  }
-  char* end = nullptr;
-  const long value = std::strtol(text.c_str(), &end, 10);
-  if (end != text.c_str() && *end == '\0' && value >= 0 && value < kKillPointCount) {
-    return static_cast<int>(value);
-  }
-  return -1;
-}
-
 void usage() {
   std::fprintf(stderr,
-               "usage: mpmc_crash_stress_test                 (CI mode)\n"
+               "usage: mpmc_crash_stress_test [--ci]          (CI mode, the default)\n"
                "       mpmc_crash_stress_test --seconds N [--config all|default|wide]\n"
                "                              [--seed N] [--require-all-kill-points]\n"
                "                              [--kill-points a,b,c] [--run-number N]\n"
-               "                              [--sanitizer]\n");
+               "                              [--sanitizer]\n"
+               "--require-all-kill-points needs all 24 points in every selected configuration;\n"
+               "a --kill-points list given with it must name all of them.\n");
 }
 
-bool parse_cli(int argc, char** argv, Cli& cli) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    auto value = [&](const char*& out) {
-      if (i + 1 >= argc) return false;
-      out = argv[++i];
-      return true;
-    };
-    const char* v = nullptr;
-    if (arg == "--seconds") {
-      if (!value(v)) return false;
-      cli.seconds = std::atoi(v);
-      cli.ci = false;
-    } else if (arg == "--config") {
-      if (!value(v)) return false;
-      const std::string text = v;
-      if (text == "all") {
-        cli.config = 0;
-      } else if (text == "default") {
-        cli.config = 1;
-      } else if (text == "wide") {
-        cli.config = 2;
-      } else {
-        return false;
-      }
-    } else if (arg == "--seed") {
-      if (!value(v)) return false;
-      cli.seed = std::strtoull(v, nullptr, 10);
-      cli.seed_given = true;
-    } else if (arg == "--run-number") {
-      if (!value(v)) return false;
-      cli.run_number = std::strtoull(v, nullptr, 10);
-    } else if (arg == "--require-all-kill-points") {
-      cli.require_all = true;
-    } else if (arg == "--sanitizer") {
-      cli.sanitizer = true;
-    } else if (arg == "--ci") {
-      cli.ci = true;
-    } else if (arg == "--kill-points") {
-      if (!value(v)) return false;
-      std::string list = v;
-      size_t start = 0;
-      while (start <= list.size()) {
-        const size_t comma = list.find(',', start);
-        const std::string item =
-            list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        const int kp = point_by_name(item);
-        if (kp < 0 || kp >= kKillPointCount) {
-          std::fprintf(stderr, "unknown kill point: %s\n", item.c_str());
-          return false;
-        }
-        cli.kill_points.push_back(kp);
-        if (comma == std::string::npos) break;
-        start = comma + 1;
-      }
-    } else {
-      return false;
-    }
-  }
-  if (!cli.ci && cli.seconds < 1) return false;
-  return true;
-}
-
-// ---------------------------------------------------------------------------
-// Parent
 // ---------------------------------------------------------------------------
 
 enum EpochKind { kEpochNormal, kEpochFault, kEpochAllDead };
@@ -1037,9 +798,12 @@ class Run {
   // start_ms is the origin of the timestamps this run prints and deadline_ms
   // the absolute time at which it stops starting epochs. main() passes the
   // process start and one shared deadline in CI mode.
+  // Every failure path, exceptions included, prints the diagnostics and the
+  // kill sequence and reaps every child before it returns.
   bool run(uint64_t start_ms, uint64_t deadline_ms);
 
  private:
+  bool run_epochs(uint64_t deadline_ms);
   ChildCtl* ctl(int idx) { return &ledger_->children[idx]; }
   bool alive(int idx) { return ctl(idx)->pid.load() > 0; }
   bool is_publisher(int idx) const { return idx < static_cast<int>(n_pub_); }
@@ -1062,11 +826,29 @@ class Run {
     std::fprintf(stderr, "[%s] FAIL (epoch %" PRIu64 "): %s\n", cfg_name_, epoch_, what.c_str());
   }
   void log(const std::string& what) {
-    char line[256];
-    std::snprintf(line, sizeof(line), "t=%" PRIu64 "ms epoch=%" PRIu64 " %s", now_ms() - start_ms_,
-                  epoch_, what.c_str());
-    kill_log_.push_back(line);
+    kill_log_.push_back("t=" + std::to_string(now_ms() - start_ms_) +
+                        "ms epoch=" + std::to_string(epoch_) + " " + what);
     if (kill_log_.size() > 400) kill_log_.erase(kill_log_.begin());
+  }
+  // A wait that timed out and is retried within the scenario's own budget. It
+  // is printed at once, so that it is visible in a run that succeeds as well.
+  void log_retry(const std::string& what) {
+    log("retry: " + what);
+    std::fprintf(stderr, "[%s] retry (epoch %" PRIu64 "): %s\n", cfg_name_, epoch_, what.c_str());
+  }
+  // Runs one diagnostic or cleanup step. An exception fails the run but does
+  // not propagate, so the next step always runs.
+  template <class Fn>
+  bool guarded(const char* step, Fn&& fn) {
+    GuardError error;
+    if (run_guarded(fn, error)) return true;
+    guard_failed_ = true;
+    std::fprintf(stderr, "[%s] exception in the parent (%s): %s\n", cfg_name_, step, error.text);
+    GuardError ignored;
+    (void)run_guarded(
+        [&] { fail(std::string("exception in the parent (") + step + "): " + error.text); },
+        ignored);
+    return false;
   }
   const char* role_name(int idx) const {
     if (is_publisher(idx)) return "publisher";
@@ -1080,17 +862,52 @@ class Run {
   void reap();
   void kill_child(int idx, const char* why);
   void defer(int idx, bool on);
+  // While the maintainers are paused nothing reclaims a dead child's slot, so
+  // a respawned child would block in its endpoint constructor and never pause.
+  // Scenarios that kill with the maintainers paused keep every child down and
+  // call undefer_all() once the maintainers run again.
+  void defer_all() {
+    for (uint32_t i = 0; i < n_children_; ++i) deferred_[i] = true;
+  }
+  void undefer_all() {
+    for (uint32_t i = 0; i < n_children_; ++i) defer(static_cast<int>(i), false);
+  }
   int kill_holders(uint32_t g, int max_kills);
 
   template <class F>
   bool wait_for(F pred, uint64_t timeout_ms) {
-    const uint64_t deadline = now_ms() + timeout_ms;
-    for (;;) {
-      reap();
-      if (pred()) return true;
-      if (now_ms() >= deadline) return false;
-      sleep_us(500);
+    return wait_for_condition(pred, timeout_ms, [&] { reap(); });
+  }
+  // Which live children keep a synchronization wait from completing.
+  template <class F>
+  std::string blockers(F is_blocking) {
+    std::string out;
+    for (uint32_t i = 0; i < n_children_; ++i) {
+      const int idx = static_cast<int>(i);
+      const ChildCtl* c = ctl(idx);
+      if (!alive(idx) || !is_blocking(*c)) continue;
+      char text[200];
+      std::snprintf(text, sizeof(text),
+                    " %s %d(pid=%d ready=%u paused=%u@%u mode=%u ack=%u@%u held=%u)",
+                    role_name(idx), idx, c->pid.load(), c->ready.load(), c->paused.load(),
+                    c->paused_gen.load(), c->mode.load(), c->mode_ack.load(),
+                    c->mode_ack_gen.load(), c->held_now.load());
+      out += text;
     }
+    return "; gen=" + std::to_string(ledger_->gen.load()) +
+           " blocked by:" + (out.empty() ? std::string(" none") : out);
+  }
+  std::string unpaused(uint32_t role) {
+    return blockers([&](const ChildCtl& c) {
+      return c.role.load() == role &&
+             (c.paused.load() == 0 || c.paused_gen.load() != ledger_->gen.load());
+    });
+  }
+  std::string not_ready() {
+    return blockers([](const ChildCtl& c) { return c.ready.load() == 0; });
+  }
+  std::string still_alive() {
+    return blockers([](const ChildCtl&) { return true; });
   }
 
   // --- predicates ---
@@ -1127,6 +944,56 @@ class Run {
       if (c->pid.load() > 0 && c->held_now.load() == 0) return false;
     }
     return true;
+  }
+  bool all_mode_acked(uint32_t g, uint32_t mode) {
+    const uint32_t cur_gen = ledger_->gen.load();
+    for (int idx : members_of(g)) {
+      const ChildCtl* c = ctl(idx);
+      if (c->pid.load() <= 0) continue;
+      if (c->mode_ack.load() != mode || c->mode_ack_gen.load() != cur_gen) return false;
+    }
+    return true;
+  }
+  // Nothing in G1 or G2 can move any more: every member acknowledged Hold for
+  // the current generation and has all its loans, and the queues are full.
+  bool all_dead_stable() {
+    for (uint32_t g = 1; g <= 2; ++g) {
+      if (!group_full(g) || !all_mode_acked(g, kModeHold)) return false;
+      for (int idx : members_of(g)) {
+        if (!alive(idx) || ctl(idx)->held_now.load() != kHoldLoans) return false;
+      }
+    }
+    return true;
+  }
+  std::string all_dead_state() {
+    return " (G1 depth=" + std::to_string(raw_->group_size(1)) +
+           " G2 depth=" + std::to_string(raw_->group_size(2)) + ")" +
+           blockers([&](const ChildCtl& c) {
+             const uint32_t g = c.group.load();
+             return (g == 1 || g == 2) && (c.mode_ack.load() != kModeHold ||
+                                           c.mode_ack_gen.load() != ledger_->gen.load() ||
+                                           c.held_now.load() != kHoldLoans);
+           });
+  }
+  // What a wait on group g's queue, holds or parked rows depends on: the queue
+  // depth, the pending rows and every member, dead ones included.
+  std::string group_state(uint32_t g) {
+    std::string out = " (G" + std::to_string(g) + " depth=" + std::to_string(raw_->group_size(g)) +
+                      "/" + std::to_string(uint32_t{Config::kQueueCapacity}) +
+                      " flushable_rows=" + std::to_string(raw_->flushable_rows(g)) +
+                      " occupied_rows(all groups)=" + std::to_string(raw_->occupied_rows()) +
+                      " gen=" + std::to_string(ledger_->gen.load()) + " members:";
+    for (int idx : members_of(g)) {
+      const ChildCtl* c = ctl(idx);
+      char text[200];
+      std::snprintf(text, sizeof(text), " %d[pid=%d ready=%u mode=%u ack=%u@%u held=%u%s%s]", idx,
+                    c->pid.load(), c->ready.load(), c->mode.load(), c->mode_ack.load(),
+                    c->mode_ack_gen.load(), c->held_now.load(),
+                    c->protected_member.load() != 0 ? " protected" : "",
+                    deferred_[idx] ? " deferred" : "");
+      out += text;
+    }
+    return out + ")";
   }
   bool any_holding(uint32_t g) {
     for (int idx : members_of(g)) {
@@ -1187,10 +1054,17 @@ class Run {
   // The point was killed at least once since this epoch began.
   bool hit(int kp) { return killed(kp) > killed_at_start_[kp]; }
 
-  void quiet() {
+  // Mandatory precondition helper: pauses publishers and subscribers.
+  bool quiet() {
     set_pub_pause(true);
     set_all_subs_mode(kModePause);
-    wait_for([&] { return role_paused(kRolePublisher) && role_paused(kRoleSubscriber); }, 1500);
+    if (!wait_for([&] { return role_paused(kRolePublisher) && role_paused(kRoleSubscriber); },
+                  1500)) {
+      fail("timeout waiting for quiet() (publishers and subscribers to pause)" +
+           unpaused(kRolePublisher) + unpaused(kRoleSubscriber));
+      return false;
+    }
+    return true;
   }
   void resume() {
     set_pub_pause(false);
@@ -1201,16 +1075,27 @@ class Run {
   // killed now cannot hand its holds back to the queue.
   bool prime_park(uint32_t g) {
     set_group_mode(g, kModePause);
-    wait_for([&] { return group_full(g); }, 400);
+    if (!wait_for([&] { return group_full(g); }, 400)) {
+      log_retry("prime_park: G" + std::to_string(g) + " queue did not fill" + group_state(g));
+      return false;
+    }
     set_group_mode(g, kModeHold);
     // Every member now holds its loans and none takes any more, so the
     // publishers keep the queue full from here on.
-    return wait_for([&] { return group_full(g) && all_holding(g); }, 400);
+    if (!wait_for([&] { return group_full(g) && all_holding(g) && all_mode_acked(g, kModeHold); },
+                  400)) {
+      log_retry("prime_park: G" + std::to_string(g) +
+                " members did not all hold with a full queue" + group_state(g));
+      return false;
+    }
+    return true;
   }
-  void release_group(uint32_t g) {
+  bool release_group(uint32_t g) {
     set_group_mode(g, kModeNormal);
     for (int idx : members_of(g)) defer(idx, false);
-    wait_for([&] { return raw_->flushable_rows(g) == 0; }, 500);
+    if (wait_for([&] { return raw_->flushable_rows(g) == 0; }, 500)) return true;
+    log_retry("release_group: G" + std::to_string(g) + " still has parked rows" + group_state(g));
+    return false;
   }
 
   // --- scenarios ---
@@ -1231,16 +1116,23 @@ class Run {
   bool run_scenario(int kp);
 
   // --- epoch ---
-  void begin_epoch();
+  bool begin_epoch();
   bool end_epoch(EpochKind kind, int kp, bool target_hit);
   EpochResult run_epoch(EpochKind kind, int kp);
   bool converge();
   bool verify(EpochKind kind, EpochStats& st);
   bool epoch_coverage(bool need_park_flush);
   bool cumulative_coverage();
+  // Every section is guarded: one that throws does not hide the others or skip
+  // the cleanup that follows.
   void dump_state();
+  void dump_rows();
+  void dump_groups();
+  void dump_slots();
+  void dump_blocks();
+  void dump_children();
   void init_children();
-  std::vector<int> ci_targets() const;
+  void print_duplicates();
 
   int cfg_;
   std::string name_;
@@ -1276,10 +1168,43 @@ class Run {
   uint64_t cum_flush_ = 0;
   bool normal_done_ = false;
   bool dead_done_ = false;
+  bool guard_failed_ = false;  // a guarded() step threw
+  // Never throws. Every child is signalled before anything that allocates, and
+  // if the regular reaping (which also reports how each child died) throws,
+  // the children are reaped without it.
+  void kill_all_children() {
+    ledger_->phase.store(kPhaseExit);
+    for (uint32_t i = 0; i < n_children_; ++i) {
+      ChildCtl* c = ctl(static_cast<int>(i));
+      if (c->pid.load() <= 0) continue;
+      c->death_cause.store(kDeathParent);
+      ::kill(c->pid.load(), SIGKILL);
+    }
+    const bool reaped = guarded("reaping the children", [&] {
+      for (uint32_t i = 0; i < n_children_; ++i) {
+        const int idx = static_cast<int>(i);
+        if (!alive(idx)) continue;
+        log(std::string("kill ") + role_name(idx) + " " + std::to_string(idx) + ": cleanup");
+      }
+      if (!wait_for([&] { return all_gone(); }, 3000)) {
+        fail("children left after SIGKILL during cleanup" + still_alive());
+      }
+    });
+    if (reaped) return;
+    auto reap_quietly = [&] {
+      for (uint32_t i = 0; i < n_children_; ++i) {
+        ChildCtl* c = ctl(static_cast<int>(i));
+        const pid_t pid = c->pid.load();
+        if (pid <= 0) continue;
+        const pid_t got = waitpid(pid, nullptr, WNOHANG);
+        if (got == pid || (got < 0 && errno == ECHILD)) c->pid.store(-1);
+      }
+    };
+    const bool gone = wait_for_condition([&] { return all_gone(); }, 3000, reap_quietly);
+    if (!gone) std::fprintf(stderr, "[%s] children left after the fallback reap\n", cfg_name_);
+  }
   // all-group-members-dead epoch
-  uint64_t backlog_[3] = {};       // queued plus held when the groups were killed
-  uint64_t held_backlog_[3] = {};  // the part that has to be parked and flushed
-  uint64_t redelivered_before_restart_[kGroups + 1] = {};
+  AllDeadSnapshot all_dead_snap_;
   bool all_dead_ran_ = false;
 };
 
@@ -1316,7 +1241,10 @@ bool Run<Config>::spawn(int idx) {
   c->ready.store(0);
   c->paused.store(0);
   c->paused_gen.store(0);
+  c->mode_ack.store(kModeNormal);
+  c->mode_ack_gen.store(0);
   c->held_now.store(0);
+  for (uint32_t k = 0; k < kMaxHeldLoans; ++k) c->held_keys[k].store(0);
   c->death_cause.store(kDeathNone);
   c->mode.store(kModeNormal);
   c->incarnation.fetch_add(1);
@@ -1443,26 +1371,48 @@ bool Run<Config>::park_and_flush(uint32_t g, int kp, int max_kills) {
       release_group(g);
       continue;
     }
-    if (park_point) wait_for([&] { return hit(kp); }, 300);
+    if (park_point) (void)wait_for([&] { return hit(kp); }, 300);
     const bool parked = wait_for([&] { return raw_->flushable_rows(g) >= 1; }, 500);
+    if (!parked) {
+      log_retry("park_and_flush: no row was parked in G" + std::to_string(g) + group_state(g));
+    }
     if (parked) {
       // The queue is still full and stays full: with the publishers paused, a
       // member's first take() rolls the rows back and its next one flushes
       // them onto the cell it has just freed.
       set_maint_pause(true);
-      wait_for([&] { return role_paused(kRoleMaintainer); }, 300);
+      const bool mp = wait_for([&] { return role_paused(kRoleMaintainer); }, 300);
+      const std::string maintainers = mp ? std::string() : unpaused(kRoleMaintainer);
       set_pub_pause(true);
-      wait_for([&] { return role_paused(kRolePublisher); }, 300);
-      if (kp >= 0 && !park_point) arm(kp, 1);
-      set_group_mode(g, kModeNormal);
-      wait_for([&] { return raw_->flushable_rows(g) == 0; }, 500);
-      disarm();
+      const bool pp = wait_for([&] { return role_paused(kRolePublisher); }, 300);
+      if (mp && pp) {
+        if (kp >= 0 && !park_point) arm(kp, 1);
+        set_group_mode(g, kModeNormal);
+        if (!wait_for([&] { return raw_->flushable_rows(g) == 0; }, 500)) {
+          const std::string what =
+              "park_and_flush: G" + std::to_string(g) + " parked rows were not flushed";
+          if (kp >= 0 && hit(kp)) {
+            // Not a retry: the target was hit, and the row its victim was
+            // flushing can be left to the reclaimer, which is paused here.
+            log(what + " after the kill at " + kPointNames[kp] + group_state(g));
+          } else {
+            log_retry(what + group_state(g));
+          }
+        }
+        disarm();
+      } else {
+        disarm();
+        log_retry("park_and_flush: could not pause before the flush; maintainers" +
+                  (mp ? std::string(" paused") : maintainers) + "; publishers" +
+                  (pp ? std::string(" paused") : unpaused(kRolePublisher)) + group_state(g));
+      }
       set_maint_pause(false);
       set_pub_pause(false);
     } else {
       disarm();
     }
-    release_group(g);
+    // Only scheduling: the outcome is judged by the counters below.
+    (void)release_group(g);
     if (kp < 0 && reached(kParkAfterClaim) != park0 && reached(kFlushAfterEnqueue) != flush0) {
       return true;
     }
@@ -1472,7 +1422,10 @@ bool Run<Config>::park_and_flush(uint32_t g, int kp, int max_kills) {
 
 template <class Config>
 bool Run<Config>::scenario_quiet_recover(int kp) {
-  quiet();
+  if (!quiet()) {
+    resume();
+    return false;
+  }
   arm(kp, 1);
   const bool ok = wait_for([&] { return hit(kp); }, 1000);
   disarm();
@@ -1485,16 +1438,28 @@ bool Run<Config>::scenario_quiet_recover(int kp) {
 template <class Config>
 bool Run<Config>::scenario_orphan_recover(int kp) {
   set_maint_pause(true);
-  wait_for([&] { return role_paused(kRoleMaintainer); }, 500);
+  if (!wait_for([&] { return role_paused(kRoleMaintainer); }, 500)) {
+    fail("scenario_orphan_recover: timeout pausing maintainers" + unpaused(kRoleMaintainer));
+    resume();
+    return false;
+  }
+  // The victim can be a publisher or a subscriber, and quiet() below runs
+  // while the maintainers are still paused.
+  defer_all();
   arm(kReleaseBeforePush, 1);
-  wait_for([&] { return hit(kReleaseBeforePush); }, 800);
+  const bool setup_hit = wait_for([&] { return hit(kReleaseBeforePush); }, 800);
   disarm();
-  quiet();
-  arm(kp, 1);
-  set_maint_pause(false);
-  const bool ok = wait_for([&] { return hit(kp); }, 1000);
-  disarm();
+  bool ok = false;
+  if (!setup_hit) {
+    log_retry("scenario_orphan_recover: no child died at release.before_push");
+  } else if (quiet()) {
+    arm(kp, 1);
+    set_maint_pause(false);
+    ok = wait_for([&] { return hit(kp); }, 1000);
+    disarm();
+  }
   resume();
+  undefer_all();
   return ok;
 }
 
@@ -1503,26 +1468,40 @@ bool Run<Config>::scenario_orphan_recover(int kp) {
 template <class Config>
 bool Run<Config>::scenario_hole_reclaim(int kp) {
   set_maint_pause(true);
-  wait_for([&] { return role_paused(kRoleMaintainer); }, 500);
+  if (!wait_for([&] { return role_paused(kRoleMaintainer); }, 500)) {
+    fail("scenario_hole_reclaim: timeout pausing maintainers" + unpaused(kRoleMaintainer));
+    set_maint_pause(false);
+    return false;
+  }
   // A publisher reserving a cell leaves the hole this scenario needs; a
   // member flushing a parked row reserves one too, so every child stays down
   // until the reclaimer has tombstoned it.
-  for (uint32_t i = 0; i < n_children_; ++i) deferred_[i] = true;
+  defer_all();
   arm(kQueueAfterReserve, 1);
-  wait_for([&] { return hit(kQueueAfterReserve); }, 800);
+  const bool setup_hit = wait_for([&] { return hit(kQueueAfterReserve); }, 800);
   disarm();
+  if (!setup_hit) {
+    log_retry("scenario_hole_reclaim: no child died at queue.after_reserve");
+    set_maint_pause(false);
+    undefer_all();
+    return false;
+  }
   arm(kp, 1);
   set_maint_pause(false);
   const bool ok = wait_for([&] { return hit(kp); }, 1000);
   disarm();
-  for (uint32_t i = 0; i < n_children_; ++i) defer(static_cast<int>(i), false);
+  undefer_all();
   return ok;
 }
 
 template <class Config>
 bool Run<Config>::scenario_dead_reclaim(int kp) {
   set_maint_pause(true);
-  wait_for([&] { return role_paused(kRoleMaintainer); }, 500);
+  if (!wait_for([&] { return role_paused(kRoleMaintainer); }, 500)) {
+    fail("scenario_dead_reclaim: timeout pausing maintainers" + unpaused(kRoleMaintainer));
+    set_maint_pause(false);
+    return false;
+  }
   int victim = -1;
   if (kp == kReclaimAfterResolve) {
     for (uint32_t i = 0; i < n_pub_; ++i) {
@@ -1558,12 +1537,20 @@ bool Run<Config>::scenario_dead_reclaim(int kp) {
 template <class Config>
 bool Run<Config>::scenario_recount(int kp) {
   set_maint_pause(true);
-  wait_for([&] { return role_paused(kRoleMaintainer); }, 500);
+  if (!wait_for([&] { return role_paused(kRoleMaintainer); }, 500)) {
+    fail("scenario_recount: timeout pausing maintainers" + unpaused(kRoleMaintainer));
+    resume();
+    return false;
+  }
   for (uint32_t i = 0; i < n_pub_; ++i) deferred_[i] = true;
   arm(kAuxPublishAfterRef, 1);
-  wait_for([&] { return hit(kAuxPublishAfterRef); }, 800);
+  const bool setup_hit = wait_for([&] { return hit(kAuxPublishAfterRef); }, 800);
   disarm();
-  quiet();
+  if (!setup_hit || !quiet()) {
+    resume();
+    for (uint32_t i = 0; i < n_pub_; ++i) defer(static_cast<int>(i), false);
+    return false;
+  }
   arm(kp, 1);
   set_maint_pause(false);
   const bool ok = wait_for([&] { return hit(kp); }, 1000);
@@ -1579,44 +1566,120 @@ bool Run<Config>::scenario_recount(int kp) {
 template <class Config>
 bool Run<Config>::scenario_all_dead() {
   bool ok = true;
-  sleep_us(30000);
+  all_dead_snap_ = AllDeadSnapshot();
+  ledger_->all_dead_post_restart.store(0, std::memory_order_release);
+
+  // A failed precondition returns at once: the epoch has failed, and
+  // end_epoch() resets every mode, pause and deferral.
+
+  // Phase 1: Switch G1 and G2 members into Hold mode and wait until every
+  // member acknowledges Hold and has all its loans, and both durable group
+  // queues are full. A member with a loan to spare could still take a message
+  // between the snapshot and its death.
   set_group_mode(1, kModeHold);
   set_group_mode(2, kModeHold);
-  ok &= wait_for([&] { return group_full(1) && group_full(2); }, 800);
+  if (!wait_for([&] { return all_dead_stable(); }, 800)) {
+    fail("scenario_all_dead: timeout waiting for G1/G2 Hold ack, held loans, and full queues" +
+         all_dead_state());
+    return false;
+  }
+
+  // Phase 2: Pause all publishers and confirm no publish() is in flight.
   set_pub_pause(true);
-  // No publisher is inside publish() from here on, so every message that
-  // was confirmed is either queued or held.
-  ok &= wait_for([&] { return role_paused(kRolePublisher); }, 1500);
+  if (!wait_for([&] { return role_paused(kRolePublisher); }, 1500)) {
+    fail("scenario_all_dead: timeout pausing publishers before snapshot" +
+         unpaused(kRolePublisher));
+    return false;
+  }
+
+  // Phase 3: Re-verify the stable state with no publish() in flight (the
+  // pause bumped the generation, so this needs a fresh acknowledgement), then
+  // snapshot per-message held keys + unreceived confirmed keys.
+  if (!wait_for([&] { return all_dead_stable(); }, 500)) {
+    fail("scenario_all_dead: G1/G2 not stable after publishers paused" + all_dead_state());
+    return false;
+  }
+
   for (uint32_t g = 1; g <= 2; ++g) {
     uint64_t held = 0;
-    for (int idx : members_of(g)) held += ctl(idx)->held_now.load();
-    held_backlog_[g] = held;
-    backlog_[g] = raw_->group_size(g) + raw_->flushable_rows(g) + held;
-    redelivered_before_restart_[g] = raw_->region().groups[g].redelivered.load();
+    for (int idx : members_of(g)) {
+      const ChildCtl* c = ctl(idx);
+      const uint32_t n = c->held_now.load(std::memory_order_acquire);
+      held += n;
+      for (uint32_t k = 0; k < n && k < kMaxHeldLoans; ++k) {
+        const uint64_t key = c->held_keys[k].load(std::memory_order_acquire);
+        if (key != 0) {
+          auto& vec = all_dead_snap_.held_keys[g];
+          if (std::find(vec.begin(), vec.end(), key) == vec.end()) vec.push_back(key);
+        }
+      }
+    }
+    all_dead_snap_.held_backlog[g] = held;
+    all_dead_snap_.backlog[g] = raw_->group_size(g) + raw_->flushable_rows(g) + held;
+    all_dead_snap_.redelivered_before_restart[g] = raw_->region().groups[g].redelivered.load();
   }
+  // Snapshot every confirmed message not yet received by G1/G2 before SIGKILL.
+  for (uint32_t i = 0; i < kTableSize; ++i) {
+    const Entry& e = ledger_->table[i];
+    const uint64_t key = e.key.load(std::memory_order_acquire);
+    if (key == 0) continue;
+    const uint32_t st = e.state.load(std::memory_order_acquire);
+    if ((st & kDone) != 0 && (st >> 8) == static_cast<uint32_t>(Status::kOk)) {
+      for (uint32_t g = 1; g <= 2; ++g) {
+        if (e.group_count[g - 1].load(std::memory_order_acquire) == 0) {
+          all_dead_snap_.unreceived_confirmed[g].push_back(key);
+        }
+      }
+    }
+  }
+
+  // Phase 4: SIGKILL all G1 and G2 members, including protected members.
   std::vector<int> victims = members_of(1);
   for (int idx : members_of(2)) victims.push_back(idx);
   for (int idx : victims) {
     deferred_[idx] = true;
     kill_child(idx, "all group members dead");
   }
-  for (int idx : victims) wait_for([&] { return !alive(idx); }, 1000);
-  ok &= wait_for(
-      [&] {
-        for (int idx : victims) {
-          if (!raw_->slot_free(slot_of(idx))) return false;
-        }
-        return true;
-      },
-      4000);
+  for (int idx : victims) {
+    if (!wait_for([&] { return !alive(idx); }, 1000)) {
+      fail("scenario_all_dead: timeout waiting for victim child death: child " +
+           std::to_string(idx));
+      return false;
+    }
+  }
+  if (!wait_for(
+          [&] {
+            for (int idx : victims) {
+              if (!raw_->slot_free(slot_of(idx))) return false;
+            }
+            return true;
+          },
+          4000)) {
+    std::string left;
+    for (int idx : victims) {
+      if (!raw_->slot_free(slot_of(idx))) {
+        left += " child " + std::to_string(idx) + "/slot " + std::to_string(slot_of(idx));
+      }
+    }
+    fail("scenario_all_dead: timeout waiting for victim slots to be reclaimed:" + left);
+    return false;
+  }
+
+  // Phase 5: Mark post-restart delivery phase, restart consumers, wait ready, resume publishers.
+  ledger_->all_dead_post_restart.store(1, std::memory_order_release);
   set_group_mode(1, kModeNormal);
   set_group_mode(2, kModeNormal);
   for (int idx : victims) defer(idx, false);
-  ok &= wait_for([&] { return all_ready(); }, 3000);
+  if (!wait_for([&] { return all_ready(); }, 3000)) {
+    fail("scenario_all_dead: timeout waiting for restarted G1/G2 consumers to become ready" +
+         not_ready());
+    ok = false;
+  }
   set_pub_pause(false);
   all_dead_ran_ = true;
-  if (backlog_[1] == 0 || backlog_[2] == 0) {
-    fail("all-group-dead epoch started without a backlog");
+  if (all_dead_snap_.backlog[1] == 0 || all_dead_snap_.backlog[2] == 0 ||
+      all_dead_snap_.held_keys[1].empty() || all_dead_snap_.held_keys[2].empty()) {
+    fail("all-group-dead epoch started without a held+queued backlog");
     ok = false;
   }
   return ok;
@@ -1658,13 +1721,22 @@ bool Run<Config>::cumulative_coverage() {
 // move under random holds and pauses.
 template <class Config>
 bool Run<Config>::boundary_phases(bool fault_epoch) {
-  bool ok = true;
+  // The two occupancy waits only steer the traffic: the coverage itself comes
+  // from what the children sampled and is asserted by epoch_coverage() or
+  // cumulative_coverage().
   set_all_subs_mode(kModePause);
-  wait_for([&] { return all_groups_full(); }, 500);
+  if (!wait_for([&] { return all_groups_full(); }, 500)) {
+    log("boundary: not every group queue was full at once");
+  }
   set_pub_pause(true);
-  wait_for([&] { return role_paused(kRolePublisher); }, 500);
+  if (!wait_for([&] { return role_paused(kRolePublisher); }, 500)) {
+    fail("boundary_phases: timeout pausing publishers" + unpaused(kRolePublisher));
+    return false;  // end_epoch() resets the modes and pauses
+  }
   set_all_subs_mode(kModeNormal);
-  wait_for([&] { return all_groups_empty(); }, 500);
+  if (!wait_for([&] { return all_groups_empty(); }, 500)) {
+    log("boundary: not every group queue was empty at once");
+  }
   set_pub_pause(false);
   if (fault_epoch) coverage_park_flush();
   const uint64_t start = now_ms();
@@ -1686,7 +1758,7 @@ bool Run<Config>::boundary_phases(bool fault_epoch) {
     }
     sleep_us(500);
   }
-  return ok;
+  return true;
 }
 
 template <class Config>
@@ -1708,28 +1780,38 @@ bool Run<Config>::run_scenario(int kp) {
     default:
       // Data-path points are hit by ordinary traffic.
       arm(kp, 1);
-      wait_for([&] { return hit(kp); }, 300);
+      (void)wait_for([&] { return hit(kp); }, 300);
       disarm();
       return hit(kp);
   }
 }
 
 template <class Config>
-void Run<Config>::begin_epoch() {
+bool Run<Config>::begin_epoch() {
   ++epoch_;
   for (uint32_t i = 0; i < kTableSize; ++i) {
     Entry& e = ledger_->table[i];
     e.key.store(0, std::memory_order_relaxed);
     e.state.store(0, std::memory_order_relaxed);
     e.priv.store(0, std::memory_order_relaxed);
+    e.phys_slot.store(0, std::memory_order_relaxed);
     for (uint32_t g = 0; g < kGroups; ++g) e.group_count[g].store(0, std::memory_order_relaxed);
+    e.post_restart_count[0].store(0, std::memory_order_relaxed);
+    e.post_restart_count[1].store(0, std::memory_order_relaxed);
   }
   ledger_->table_in_use.store(0);
+  ledger_->all_dead_post_restart.store(0);
   ledger_->err_checksum.store(0);
   ledger_->err_changed.store(0);
   ledger_->err_not_attempted.store(0);
   ledger_->err_dup.store(0);
+  ledger_->err_dup_key.store(0);
+  ledger_->err_key_overflow.store(0);
+  ledger_->first_dup_key.store(0);
+  ledger_->first_not_attempted_key.store(0);
+  ledger_->first_private_dup_key.store(0);
   ledger_->err_loan.store(0);
+  ledger_->first_bad_loan.store(0);
   ledger_->err_status.store(0);
   ledger_->err_take.store(0);
   ledger_->err_table.store(0);
@@ -1764,7 +1846,10 @@ void Run<Config>::begin_epoch() {
   }
   // Publishers start only once every subscriber has joined its group, so
   // every attempt of the epoch has all four groups as targets.
-  if (!wait_for([&] { return all_ready(); }, 5000)) fail("children did not become ready");
+  if (!wait_for([&] { return all_ready(); }, 5000)) {
+    fail("children did not become ready" + not_ready());
+    return false;
+  }
   // Sampled once every child has joined its group and before any publisher
   // starts, so the deltas below cover the epoch's traffic and nothing else.
   {
@@ -1777,6 +1862,7 @@ void Run<Config>::begin_epoch() {
     }
   }
   ledger_->go.store(1);
+  return true;
 }
 
 template <class Config>
@@ -1786,8 +1872,12 @@ bool Run<Config>::end_epoch(EpochKind kind, int kp, bool target_hit) {
   set_pub_pause(true);
   set_maint_pause(false);
   set_all_subs_mode(kModeNormal);
-  for (uint32_t i = 0; i < n_children_; ++i) defer(static_cast<int>(i), false);
-  bool ok = wait_for([&] { return role_paused(kRolePublisher); }, 3000);
+  undefer_all();
+  bool ok = true;
+  if (!wait_for([&] { return role_paused(kRolePublisher); }, 3000)) {
+    fail("end_epoch: timeout waiting for publishers to pause" + unpaused(kRolePublisher));
+    ok = false;
+  }
   if (!wait_for([&] { return drained(); }, 8000)) {
     fail("queues did not drain to empty");
     dump_state();
@@ -1800,11 +1890,11 @@ bool Run<Config>::end_epoch(EpochKind kind, int kp, bool target_hit) {
   }
   ledger_->phase.store(kPhaseExit);
   if (!wait_for([&] { return all_gone(); }, 5000)) {
-    fail("children did not exit");
-    for (uint32_t i = 0; i < n_children_; ++i) {
-      if (alive(static_cast<int>(i))) ::kill(ctl(static_cast<int>(i))->pid.load(), SIGKILL);
+    fail("children did not exit" + still_alive());
+    for (uint32_t i = 0; i < n_children_; ++i) kill_child(static_cast<int>(i), "did not exit");
+    if (!wait_for([&] { return all_gone(); }, 2000)) {
+      fail("end_epoch: timeout waiting for all children to exit after SIGKILL");
     }
-    wait_for([&] { return all_gone(); }, 2000);
     ok = false;
   }
   ok &= converge();
@@ -1847,9 +1937,12 @@ bool Run<Config>::end_epoch(EpochKind kind, int kp, bool target_hit) {
 
 template <class Config>
 EpochResult Run<Config>::run_epoch(EpochKind kind, int kp) {
-  begin_epoch();
+  ledger_->current_target_kp.store(kp, std::memory_order_relaxed);
   EpochResult r;
-  if (kind == kEpochNormal) {
+  if (!begin_epoch()) {
+    r.ok = false;
+    r.hit = false;
+  } else if (kind == kEpochNormal) {
     r.ok = boundary_phases(false);
   } else if (kind == kEpochFault) {
     r.hit = run_scenario(kp);
@@ -1857,7 +1950,12 @@ EpochResult Run<Config>::run_epoch(EpochKind kind, int kp) {
   } else {
     r.ok = scenario_all_dead();
   }
+  if (kind == kEpochFault && !r.hit) {
+    log(std::string("kill point not hit in this epoch: ") + kPointNames[kp]);
+  }
   r.ok = end_epoch(kind, kp, r.hit) && r.ok;
+  // Any fail() ends the run here, also one from a helper that has no result.
+  r.ok = r.ok && failures_.empty();
   return r;
 }
 
@@ -1866,10 +1964,17 @@ EpochResult Run<Config>::run_epoch(EpochKind kind, int kp) {
 template <class Config>
 bool Run<Config>::converge() {
   RecoveryReport report;
-  topic_->collect_garbage(&report);
+  (void)topic_->collect_garbage(&report);
+  record_collect_result(ledger_, report, static_cast<uint32_t>(cfg_), static_cast<uint32_t>(epoch_),
+                        -1, static_cast<int32_t>(getpid()), ledger_->current_target_kp.load());
   Status status = Status::kBusy;
   for (int i = 0; i < 300 && status == Status::kBusy; ++i) {
-    status = topic_->recover(&report);
+    RecoveryReport rrep;
+    status = topic_->recover(&rrep);
+    record_recover_result(ledger_, status, rrep, static_cast<uint32_t>(cfg_),
+                          static_cast<uint32_t>(epoch_), -1, static_cast<int32_t>(getpid()),
+                          ledger_->current_target_kp.load());
+    report = rrep;
     if (status == Status::kBusy) sleep_us(1000);
   }
   if (status != Status::kOk) {
@@ -1880,13 +1985,15 @@ bool Run<Config>::converge() {
   RecoveryReport second;
   const Status again = topic_->recover(&second);
   if (again != Status::kOk || second.states_repaired != 0 || second.orphans_freed != 0 ||
-      second.inconsistencies != 0) {
-    char text[200];
+      second.inconsistencies != 0 || second.slots_reclaimed != 0 || second.holes_filled != 0 ||
+      second.cells_released != 0 || second.pins_cleared != 0 || second.members_cleared != 0) {
+    char text[280];
     std::snprintf(text, sizeof(text),
                   "second recover() is not a no-op: status=%s repaired=%u orphans=%u "
-                  "inconsistencies=%u",
+                  "inconsistencies=%u slots=%u holes=%u cells=%u pins=%u members=%u",
                   shm_pubsub::to_string(again), second.states_repaired, second.orphans_freed,
-                  second.inconsistencies);
+                  second.inconsistencies, second.slots_reclaimed, second.holes_filled,
+                  second.cells_released, second.pins_cleared, second.members_cleared);
     fail(text);
     return false;
   }
@@ -1916,29 +2023,20 @@ bool Run<Config>::converge() {
     }
   }
   // White-box walk of the free list: every id exactly once, no cycle.
-  std::vector<uint32_t> seen(Config::kBlockCount, 0);
-  uint32_t total = 0;
-  bool bad_id = false;
-  const bool walk = region.free_list.for_each_free([&](uint32_t id) {
-    if (id >= Config::kBlockCount) {
-      bad_id = true;
-      return;
-    }
-    ++seen[id];
-    ++total;
-  });
-  if (!walk || bad_id || total != Config::kBlockCount) {
+  const FreeListAudit audit = audit_free_list(region.free_list, Config::kBlockCount);
+  if (!audit.terminated || audit.out_of_range != 0 || audit.entries != Config::kBlockCount) {
     char text[128];
-    std::snprintf(text, sizeof(text), "free list walk failed: terminated=%d total=%u", walk ? 1 : 0,
-                  total);
+    std::snprintf(text, sizeof(text),
+                  "free list walk failed: terminated=%d total=%u out_of_range=%u",
+                  audit.terminated ? 1 : 0, audit.entries, audit.out_of_range);
     fail(text);
     ok = false;
   } else {
     for (uint32_t id = 0; id < Config::kBlockCount; ++id) {
-      if (seen[id] != 1) {
+      if (audit.seen[id] != 1) {
         char text[96];
         std::snprintf(text, sizeof(text), "block %u appears %u times in the free list", id,
-                      seen[id]);
+                      audit.seen[id]);
         fail(text);
         ok = false;
         break;
@@ -2002,19 +2100,71 @@ bool Run<Config>::verify(EpochKind kind, EpochStats& st) {
       ++st.nosub_received;
     }
     if (done && status == static_cast<uint32_t>(Status::kOk)) {
-      if (counts[0] == 0) ++st.lost_g1;
-      if (counts[1] == 0) ++st.lost_g2;
+      if (counts[0] == 0) {
+        if (st.lost_g1 < 5) {
+          char text[180];
+          std::snprintf(text, sizeof(text),
+                        "G1 lost confirmed message: key=%#" PRIx64
+                        " (pub=%u inc=%u seq=%u) expected>=1 actual=0",
+                        key, key_logical_pub(key), key_incarnation(key), key_seq(key));
+          bad(text);
+        }
+        ++st.lost_g1;
+      }
+      if (counts[1] == 0) {
+        if (st.lost_g2 < 5) {
+          char text[180];
+          std::snprintf(text, sizeof(text),
+                        "G2 lost confirmed message: key=%#" PRIx64
+                        " (pub=%u inc=%u seq=%u) expected>=1 actual=0",
+                        key, key_logical_pub(key), key_incarnation(key), key_seq(key));
+          bad(text);
+        }
+        ++st.lost_g2;
+      }
     }
     st.dups += (counts[0] > 1 ? counts[0] - 1 : 0) + (counts[1] > 1 ? counts[1] - 1 : 0);
-    if (counts[3] > 1) bad("an at-most-once message was received twice");
+    if (counts[3] > 1) {
+      char text[180];
+      std::snprintf(text, sizeof(text),
+                    "G4 at-most-once duplicate: key=%#" PRIx64
+                    " (pub=%u inc=%u seq=%u) expected<=1 actual=%u",
+                    key, key_logical_pub(key), key_incarnation(key), key_seq(key), counts[3]);
+      bad(text);
+    }
   }
 
+  auto with_key = [](const char* what, uint64_t key, uint64_t count) {
+    char text[220];
+    std::snprintf(text, sizeof(text),
+                  "%s: count=%" PRIu64 " first key=%#" PRIx64 " (pub=%u inc=%u seq=%u)", what,
+                  count, key, key_logical_pub(key), key_incarnation(key), key_seq(key));
+    return std::string(text);
+  };
+  if (st.attempted == 0) bad("the epoch published nothing, so it verified nothing");
   if (ledger_->err_checksum.load() != 0) bad("a received message failed its checksum");
   if (ledger_->err_changed.load() != 0) bad("a message changed while its loan was held");
   if (ledger_->err_not_attempted.load() != 0)
-    bad("a message was received that was never attempted");
-  if (ledger_->err_dup.load() != 0) bad("a private subscriber received a message twice");
-  if (ledger_->err_loan.load() != 0) bad("loan() failed although the pool cannot be exhausted");
+    bad(with_key("a message was received that was never attempted",
+                 ledger_->first_not_attempted_key.load(), ledger_->err_not_attempted.load()));
+  if (ledger_->err_dup.load() != 0) {
+    bad(with_key("a private subscriber received a message twice",
+                 ledger_->first_private_dup_key.load(), ledger_->err_dup.load()));
+  }
+  if (ledger_->err_loan.load() != 0) {
+    bad(std::string("loan() failed although the pool cannot be exhausted: ") +
+        shm_pubsub::to_string(static_cast<Status>(ledger_->first_bad_loan.load())));
+  }
+  {
+    std::vector<VerifyFailure> vfs;
+    if (!verify_key_uniqueness(ledger_, vfs)) {
+      for (const VerifyFailure& vf : vfs) bad(vf.message);
+    }
+    vfs.clear();
+    if (!verify_maintenance_health(ledger_, vfs)) {
+      for (const VerifyFailure& vf : vfs) bad(vf.message);
+    }
+  }
   if (ledger_->err_table.load() != 0) bad("the ledger table overflowed");
   if (ledger_->err_status.load() != 0) {
     bad(std::string("publish() returned an unexpected status: ") +
@@ -2076,7 +2226,10 @@ bool Run<Config>::verify(EpochKind kind, EpochStats& st) {
     }
   }
   if (kind == kEpochNormal) {
-    if (st.dups != 0) bad("duplicates in a no-fault epoch");
+    if (st.dups != 0) {
+      bad("duplicates in a no-fault epoch");
+      print_duplicates();
+    }
     if (st.attempted == 0 || st.confirmed * 2 < st.attempted) {
       bad("confirmed / attempted is below 50% in a no-fault epoch");
     }
@@ -2114,6 +2267,7 @@ bool Run<Config>::verify(EpochKind kind, EpochStats& st) {
     std::snprintf(text, sizeof(text), "duplicates %" PRIu64 " exceed the crash bound %" PRIu64,
                   st.dups, epoch_bound_);
     bad(text);
+    print_duplicates();
   }
   if (kind == kEpochAllDead && all_dead_ran_) {
     // The queue was full, so every hold of a dead member had to be parked
@@ -2122,21 +2276,61 @@ bool Run<Config>::verify(EpochKind kind, EpochStats& st) {
     const auto groups = topic_->snapshot();
     for (uint32_t g = 1; g <= 2; ++g) {
       if (ledger_->group_deaths[g].load() < 4) bad("not every member of the group died");
-      if (groups.groups[g - 1].redelivered - redelivered_before_restart_[g] < held_backlog_[g]) {
-        char text[200];
-        std::snprintf(
-            text, sizeof(text),
-            "G%u redelivered %" PRIu64 " of the %" PRIu64 " holds its dead members left behind", g,
-            groups.groups[g - 1].redelivered - redelivered_before_restart_[g], held_backlog_[g]);
-        bad(text);
-      }
+      all_dead_snap_.redelivered_after[g] = groups.groups[g - 1].redelivered;
+    }
+    std::vector<VerifyFailure> vfs;
+    if (!verify_all_dead_recovery(ledger_, all_dead_snap_, vfs)) {
+      for (const VerifyFailure& vf : vfs) bad(vf.message);
+    }
+    for (uint32_t g = 1; g <= 2; ++g) {
+      std::printf(
+          "[%s] all-dead G%u: held=%zu unreceived_confirmed=%zu backlog=%" PRIu64
+          " redelivered=+%" PRIu64 " failed checks (both groups)=%zu\n",
+          cfg_name_, g, all_dead_snap_.held_keys[g].size(),
+          all_dead_snap_.unreceived_confirmed[g].size(), all_dead_snap_.backlog[g],
+          all_dead_snap_.redelivered_after[g] - all_dead_snap_.redelivered_before_restart[g],
+          vfs.size());
     }
   }
   return ok;
 }
 
 template <class Config>
+void Run<Config>::print_duplicates() {
+  uint32_t shown = 0;
+  for (uint32_t i = 0; i < kTableSize && shown < 20; ++i) {
+    const Entry& e = ledger_->table[i];
+    const uint64_t key = e.key.load();
+    if (key == 0) continue;
+    for (uint32_t g = 1; g <= 2; ++g) {
+      const uint32_t n = e.group_count[g - 1].load();
+      if (n <= 1) continue;
+      std::fprintf(stderr,
+                   "G%u duplicate: key=%#" PRIx64
+                   " (pub=%u inc=%u seq=%u slot=%u) expected=1 "
+                   "actual=%u\n",
+                   g, key, key_logical_pub(key), key_incarnation(key), key_seq(key),
+                   e.phys_slot.load(), n);
+      ++shown;
+    }
+  }
+}
+
+template <class Config>
 void Run<Config>::dump_state() {
+  if (!topic_ || !raw_) {
+    std::fprintf(stderr, "no region to dump: the topic could not be opened\n");
+    return;
+  }
+  guarded("dump of the pending rows", [&] { dump_rows(); });
+  guarded("dump of the group queues", [&] { dump_groups(); });
+  guarded("dump of the slots", [&] { dump_slots(); });
+  guarded("dump of the blocks", [&] { dump_blocks(); });
+  guarded("dump of the children", [&] { dump_children(); });
+}
+
+template <class Config>
+void Run<Config>::dump_rows() {
   std::fprintf(stderr, "---- pending rows ----\n");
   for (uint32_t k = 0; k < Raw::rows(); ++k) {
     const uint64_t s = raw_->row_state(k);
@@ -2146,6 +2340,10 @@ void Run<Config>::dump_state() {
                  shm_pubsub::detail::pending_group(s), phase, shm_pubsub::detail::pending_owner(s),
                  shm_pubsub::detail::pending_gen(s), raw_->row_cell(k));
   }
+}
+
+template <class Config>
+void Run<Config>::dump_groups() {
   std::fprintf(stderr, "---- group queues ----\n");
   for (uint32_t g = 1; g <= kGroups; ++g) {
     const auto& rec = raw_->region().groups[g];
@@ -2158,6 +2356,10 @@ void Run<Config>::dump_state() {
                  rec.epoch.load(), rec.dropped_newest.load(), rec.dropped_oldest.load(),
                  rec.redelivered.load(), rec.discarded.load());
   }
+}
+
+template <class Config>
+void Run<Config>::dump_slots() {
   std::fprintf(stderr, "---- slots ----\n");
   const auto snap = topic_->snapshot();
   for (const auto& s : snap.slots) {
@@ -2168,6 +2370,48 @@ void Run<Config>::dump_state() {
   }
   std::fprintf(stderr, "free=%u/%u repair_pending=%u\n", snap.free_blocks, snap.block_count,
                raw_->region().repair_pending.load());
+}
+
+// While children are running, the walk races with them and a loaned block is
+// neither referenced nor free; the dump after the cleanup has neither problem,
+// but shows what the killed children left behind.
+template <class Config>
+void Run<Config>::dump_blocks() {
+  uint32_t live = 0;
+  for (uint32_t i = 0; i < n_children_; ++i) live += alive(static_cast<int>(i)) ? 1 : 0;
+  std::fprintf(stderr, "---- blocks and free list (%u children running) ----\n", live);
+  const FreeListAudit audit = audit_free_list(raw_->region().free_list, Config::kBlockCount);
+  uint32_t duplicates = 0;
+  uint32_t absent = 0;
+  for (uint32_t n : audit.seen) {
+    duplicates += n > 1;
+    absent += n == 0;
+  }
+  std::fprintf(stderr,
+               "free list: walk %s, entries=%u/%u duplicate ids=%u out-of-range ids=%u "
+               "absent ids=%u\n",
+               audit.terminated ? "terminated" : "did NOT terminate", audit.entries,
+               uint32_t{Config::kBlockCount}, duplicates, audit.out_of_range, absent);
+  if (audit.out_of_range != 0) {
+    std::fprintf(stderr, "first out-of-range id: %u\n", audit.first_out_of_range);
+  }
+  for (uint32_t id = 0; id < Config::kBlockCount; ++id) {
+    const uint64_t state = raw_->block_state(id);
+    const uint32_t n = audit.seen[id];
+    if (state == 0 && n == 1) continue;
+    const uint64_t holders = state & shm_pubsub::detail::kHolderMask;
+    std::fprintf(stderr,
+                 "block %3u: state=%#" PRIx64 " queue_refs=%" PRIu64 " holders=%#" PRIx64
+                 " on free list %u time(s)%s\n",
+                 id, state, shm_pubsub::detail::queue_refs(state), holders, n,
+                 state != 0 && n != 0   ? " REFERENCED AND FREE"
+                 : state == 0 && n == 0 ? " (unreferenced and not free)"
+                                        : "");
+  }
+}
+
+template <class Config>
+void Run<Config>::dump_children() {
   std::fprintf(stderr, "---- children ----\n");
   for (uint32_t i = 0; i < n_children_; ++i) {
     const ChildCtl* c = ctl(static_cast<int>(i));
@@ -2190,57 +2434,79 @@ void Run<Config>::dump_state() {
 }
 
 template <class Config>
-std::vector<int> Run<Config>::ci_targets() const {
-  std::vector<int> out;
-  if (!cli_.kill_points.empty()) {
-    out = cli_.kill_points;
-    return out;
+bool Run<Config>::run(uint64_t start_ms, uint64_t deadline_ms) {
+  start_ms_ = start_ms;
+  bool ok = false;
+  guarded("run_epochs", [&] { ok = run_epochs(deadline_ms); });
+  auto failed = [&] { return !ok || !failures_.empty() || guard_failed_; };
+  // Dump before the cleanup, while the children's state is still there.
+  const bool dumped = failed();
+  if (dumped) dump_state();
+  kill_all_children();
+  if (failed()) {
+    if (!dumped) {
+      dump_state();
+    } else if (raw_) {
+      // Again without concurrent children, so that it is not a transient view.
+      guarded("dump of the blocks", [&] { dump_blocks(); });
+    }
+    std::fprintf(stderr, "---- kill sequence (%zu entries) ----\n", kill_log_.size());
+    for (const std::string& line : kill_log_) std::fprintf(stderr, "%s\n", line.c_str());
+    std::fprintf(stderr, "---- failures (%zu) ----\n", failures_.size());
+    for (const std::string& line : failures_) std::fprintf(stderr, "%s\n", line.c_str());
   }
-  // Six consecutive points per run number; four runs cover all 24.
-  const int base = static_cast<int>(cli_.run_number % 4) * 6;
-  for (int i = 0; i < 6; ++i) out.push_back(base + i);
-  return out;
+  topic_.reset();
+  raw_.reset();
+  return !failed();
 }
 
 template <class Config>
-bool Run<Config>::run(uint64_t start_ms, uint64_t deadline_ms) {
+bool Run<Config>::run_epochs(uint64_t deadline_ms) {
   shm_pubsub::Options o;
   o.name = name_;
   o.unlink_on_destroy = false;
   topic_.reset(new Topic(o));
   raw_.reset(new Raw(name_));
   ledger_->pub_sleep_us.store(700);
-  start_ms_ = start_ms;
   init_children();
 
   bool ok = true;
   if (cli_.ci) {
     const uint64_t budget = deadline_ms - start_ms_;
     std::deque<int> pending;
-    for (int kp : ci_targets()) pending.push_back(kp);
+    for (int kp : ci_target_points(cli_)) pending.push_back(kp);
     const size_t wanted = pending.size();
     // An epoch started with less than the reserve left could not be counted
     // on to finish before the CTest timeout, so the loop stops here and the
     // missing coverage is reported instead.
-    while (now_ms() + kCiEpochReserveMs < deadline_ms) {
+    while (can_start_epoch(now_ms(), deadline_ms, kCiEpochReserveMs)) {
       if (pending.empty() && normal_done_ && dead_done_ && cumulative_coverage()) break;
       if (pending.empty() && normal_done_ && dead_done_) {
         // Only the cumulative boundary coverage is missing: more fault
         // epochs are the only way to get it.
-        for (int kp : ci_targets()) pending.push_back(kp);
+        for (int kp : ci_target_points(cli_)) pending.push_back(kp);
       }
       if (!pending.empty()) {
         const int kp = pending.front();
         pending.pop_front();
         const EpochResult r = run_epoch(kEpochFault, kp);
-        if (!r.ok) return false;
+        if (!r.ok) {
+          ok = false;
+          break;
+        }
         if (!r.hit) pending.push_back(kp);
       } else if (!normal_done_) {
         normal_done_ = true;
-        if (!run_epoch(kEpochNormal, -1).ok) return false;
+        if (!run_epoch(kEpochNormal, -1).ok) {
+          ok = false;
+          break;
+        }
       } else {
         dead_done_ = true;
-        if (!run_epoch(kEpochAllDead, -1).ok) return false;
+        if (!run_epoch(kEpochAllDead, -1).ok) {
+          ok = false;
+          break;
+        }
       }
     }
     if (!pending.empty() || !normal_done_ || !dead_done_ || !cumulative_coverage()) {
@@ -2258,7 +2524,6 @@ bool Run<Config>::run(uint64_t start_ms, uint64_t deadline_ms) {
                 " ms into the CI budget, %zu/%zu target kill points\n",
                 cfg_name_, now_ms() - start_ms_, wanted - pending.size(), wanted);
   } else {
-    const uint64_t deadline = deadline_ms;
     struct Plan {
       EpochKind kind;
       int kp;
@@ -2266,12 +2531,9 @@ bool Run<Config>::run(uint64_t start_ms, uint64_t deadline_ms) {
     std::deque<Plan> queue;
     queue.push_back({kEpochNormal, -1});
     queue.push_back({kEpochAllDead, -1});
-    std::vector<int> points = cli_.kill_points;
-    if (points.empty()) {
-      for (int kp = 0; kp < kKillPointCount; ++kp) points.push_back(kp);
-    }
+    const std::vector<int> points = local_target_points(cli_);
     for (int kp : points) queue.push_back({kEpochFault, kp});
-    while (now_ms() + 600 < deadline) {
+    while (can_start_epoch(now_ms(), deadline_ms, kMinLocalEpochBudgetMs)) {
       if (queue.empty()) {
         // One pass over every point is not a soak: keep cycling until the
         // time budget is used up.
@@ -2280,30 +2542,30 @@ bool Run<Config>::run(uint64_t start_ms, uint64_t deadline_ms) {
       const Plan plan = queue.front();
       queue.pop_front();
       const EpochResult r = run_epoch(plan.kind, plan.kp);
-      if (!r.ok) return false;
+      if (!r.ok) {
+        ok = false;
+        break;
+      }
       // A kill point that was not hit within its epoch budget is requeued.
       if (plan.kind == kEpochFault && !r.hit) queue.push_back(plan);
-    }
-    if (cli_.require_all) {
-      for (int kp : points) {
-        if (killed(kp) < 1) {
-          fail(std::string("kill point never hit: ") + kPointNames[kp]);
-          ok = false;
-        }
-      }
     }
     std::printf("[%s] local run finished in %" PRIu64 " ms, %" PRIu64 " epochs\n", cfg_name_,
                 now_ms() - start_ms_, epoch_);
   }
-
-  if (!failures_.empty()) {
-    dump_state();
-    std::fprintf(stderr, "---- kill sequence (%zu entries) ----\n", kill_log_.size());
-    for (const std::string& line : kill_log_) std::fprintf(stderr, "%s\n", line.c_str());
+  // Both modes: no success without an epoch, and none with
+  // --require-all-kill-points unless this configuration killed at all 24.
+  std::string error;
+  if (!check_epochs_executed(cli_.ci, epoch_, error)) {
+    fail(error);
+    ok = false;
   }
-  topic_.reset();
-  raw_.reset();
-  return ok && failures_.empty();
+  if (cli_.require_all) {
+    for (int kp : missing_kill_points(ledger_, cfg_, mandatory_kill_points())) {
+      fail(std::string("kill point never hit: ") + kPointNames[kp]);
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 void print_coverage(const Ledger* l, const bool ran[kConfigs]) {
@@ -2323,6 +2585,13 @@ void print_coverage(const Ledger* l, const bool ran[kConfigs]) {
     std::printf("%-30s %-20s %-20s%s\n", kPointNames[k], a, b,
                 k == kKillPointCount ? "  (auxiliary)" : "");
   }
+  std::printf(
+      "\nmaintenance stats (maintainer children and the parent's converge() calls): "
+      "recover_calls=%" PRIu64 " recover_busy=%" PRIu64 " collect_full_repair=%" PRIu64
+      " full_repair_busy=%" PRIu64 " kCorrupted=%" PRIu64 " unexpected=%" PRIu64 "\n",
+      l->maint_recover_calls.load(), l->maint_recover_busy.load(),
+      l->maint_collect_full_repair.load(), l->maint_full_repair_busy.load(),
+      l->maint_corrupted.load(), l->maint_unexpected_status.load());
   std::fflush(stdout);
 }
 
@@ -2330,17 +2599,22 @@ void print_coverage(const Ledger* l, const bool ran[kConfigs]) {
 
 int main(int argc, char** argv) {
   Cli cli;
-  if (!parse_cli(argc, argv, cli)) {
+  if (!parse_cli(argc, argv, cli, std::getenv("GITHUB_RUN_NUMBER"))) {
     usage();
     return 2;
   }
   cli.sanitizer = cli.sanitizer || sanitizer_build();
-  // GitHub Actions exports GITHUB_RUN_NUMBER to every step; --run-number
-  // overrides it for a local replay.
-  if (const char* env = std::getenv("GITHUB_RUN_NUMBER")) {
-    if (cli.run_number == 0) cli.run_number = std::strtoull(env, nullptr, 10);
+  std::string points_err;
+  if (!validate_kill_points(cli, points_err)) {
+    std::fprintf(stderr, "ERROR: %s\n", points_err.c_str());
+    return 1;
   }
-  if (!cli.seed_given) cli.seed = 20261230ULL + cli.run_number;
+  uint64_t local_budget_ms = 0;
+  std::string budget_err;
+  if (!validate_local_budget(cli, local_budget_ms, budget_err)) {
+    std::fprintf(stderr, "ERROR: %s\n", budget_err.c_str());
+    return 1;
+  }
   setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("mpmc_crash_stress_test: mode=%s seed=%" PRIu64 " run_number=%" PRIu64
               " sanitizer=%d\n",
@@ -2367,8 +2641,7 @@ int main(int argc, char** argv) {
   const uint64_t process_start_ms = now_ms();
   const uint64_t ci_deadline_ms =
       process_start_ms + (cli.sanitizer ? kCiSanitizerBudgetMs : kCiBudgetMs);
-  const uint64_t local_budget_ms =
-      static_cast<uint64_t>(cli.seconds) * 1000 / (cli.config == 0 ? kConfigs : 1);
+  // local_budget_ms was validated above by validate_local_budget().
   if (cli.config != 2) {
     const std::string name = base + "_0";
     shm_pubsub::Topic<>::destroy(name);
@@ -2390,19 +2663,9 @@ int main(int argc, char** argv) {
 
   print_coverage(ledger, ran);
   if (!ok) {
-    std::fprintf(stderr, "\nFAILED. Replay: mpmc_crash_stress_test");
-    if (cli.ci) {
-      std::fprintf(stderr, " --ci --run-number %" PRIu64 " --seed %" PRIu64 "%s\n", cli.run_number,
-                   cli.seed, cli.sanitizer ? " --sanitizer" : "");
-    } else {
-      std::fprintf(stderr, " --seconds %d --config %s --seed %" PRIu64 "%s%s\n", cli.seconds,
-                   cli.config == 0   ? "all"
-                   : cli.config == 1 ? "default"
-                                     : "wide",
-                   cli.seed, cli.require_all ? " --require-all-kill-points" : "",
-                   cli.sanitizer ? " --sanitizer" : "");
-    }
-    std::fprintf(stderr, "seed=%" PRIu64 "\n", cli.seed);
+    const std::string replay = format_replay_command(cli);
+    std::fprintf(stderr, "\nFAILED. Replay: %s\n%s\nseed=%" PRIu64 "\n", replay.c_str(),
+                 replay_nondeterminism_note(), cli.seed);
   }
   ledger->~Ledger();
   munmap(mem, sizeof(Ledger));

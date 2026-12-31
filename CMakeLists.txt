@@ -149,6 +149,12 @@ if(SHM_PUBSUB_BUILD_TESTS)
     add_test(NAME chaos_mixed_${mode} COMMAND chaos_test 3 all ${mode} gc 20261214)
     set_tests_properties(chaos_mixed_${mode} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS "chaos")
   endforeach()
+  # Deterministic positive and negative tests of the stress test's own ledger,
+  # verifier, command line and wait helper.
+  add_executable(mpmc_crash_stress_unit_test tests/mpmc_crash_stress_unit_test.cpp)
+  shm_pubsub_internal_target(mpmc_crash_stress_unit_test)
+  add_test(NAME mpmc_crash_stress_unit_test COMMAND mpmc_crash_stress_unit_test)
+  set_tests_properties(mpmc_crash_stress_unit_test PROPERTIES TIMEOUT 60)
   # MPMC continuous-fault stress (PR-0.8): 26 or 34 child processes plus the
   # parent, so it runs alone. In CI mode it ends on coverage (about 1.5 s, at
   # most 45 s, or 120 s under a sanitizer).
@@ -156,6 +162,17 @@ if(SHM_PUBSUB_BUILD_TESTS)
   shm_pubsub_internal_target(mpmc_crash_stress_test)
   target_compile_definitions(mpmc_crash_stress_test PRIVATE SHM_PUBSUB_FAULT_INJECTION)
   add_test(NAME mpmc_crash_stress_test COMMAND mpmc_crash_stress_test)
+  # A budget too small for one epoch per configuration must be an error (exit
+  # status 1), not a success without any epoch.
+  add_test(NAME mpmc_crash_stress_zero_epoch_rejected
+           COMMAND sh -c "\"$1\" --seconds 1 --config all; test $? -eq 1" sh
+                   $<TARGET_FILE:mpmc_crash_stress_test>)
+  # --require-all-kill-points must not certify an explicit subset of the points.
+  add_test(NAME mpmc_crash_stress_partial_points_rejected
+           COMMAND sh -c "for mode in --ci '--seconds 10'; do \"$1\" $mode --require-all-kill-points --kill-points take.after_claim; test $? -eq 1 || exit 1; done" sh
+                   $<TARGET_FILE:mpmc_crash_stress_test>)
+  set_tests_properties(mpmc_crash_stress_zero_epoch_rejected
+                       mpmc_crash_stress_partial_points_rejected PROPERTIES TIMEOUT 30)
   if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
     set_tests_properties(mpmc_crash_stress_test PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE LABELS "chaos")
   else()
