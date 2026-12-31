@@ -657,6 +657,24 @@ inline FreeListAudit audit_free_list(const FreeList& list, uint32_t block_count)
   return a;
 }
 
+// White-box check that no block in the region still carries any reference
+// (neither a queue reference nor a live or dead endpoint holder bit) and no
+// repair is pending. Used by drained() before end_epoch() signals kPhaseExit,
+// so a dead durable-group member's held loan cannot be reclaimed and
+// redelivered only after the last live member has already unsubscribed.
+template <class Config>
+inline bool all_blocks_unreferenced(const shm_pubsub::detail::Region<Config>& region) {
+  if (region.repair_pending.load(std::memory_order_acquire) != 0) return false;
+  const char* blocks =
+      reinterpret_cast<const char*>(&region) + shm_pubsub::detail::blocks_offset<Config>();
+  for (uint32_t id = 0; id < Config::kBlockCount; ++id) {
+    const auto* header = reinterpret_cast<const shm_pubsub::detail::BlockHeader*>(
+        blocks + static_cast<size_t>(id) * Config::kBlockSize);
+    if (header->state.load(std::memory_order_acquire) != 0) return false;
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Guarded step: diagnostics and cleanup run through this helper, so that an
 // exception in one step cannot skip the following ones. It does not allocate.

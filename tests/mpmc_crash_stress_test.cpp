@@ -1010,6 +1010,7 @@ class Run {
       if (raw_->private_size(slot_of(n_pub_ + 14 + p)) != 0) return false;
     }
     if (raw_->occupied_rows() != 0) return false;
+    if (!all_blocks_unreferenced(raw_->region())) return false;
     for (uint32_t i = 0; i < n_children_; ++i) {
       if (alive(static_cast<int>(i)) && ctl(static_cast<int>(i))->held_now.load() != 0)
         return false;
@@ -1879,7 +1880,7 @@ bool Run<Config>::end_epoch(EpochKind kind, int kp, bool target_hit) {
     ok = false;
   }
   if (!wait_for([&] { return drained(); }, 8000)) {
-    fail("queues did not drain to empty");
+    fail("queues/blocks did not drain to empty");
     dump_state();
     ok = false;
   }
