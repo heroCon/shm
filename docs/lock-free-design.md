@@ -31,12 +31,70 @@ a reader is waiting.
 
 ## Wake-ups
 
-Each queue has a `WakeWord {generation, waiters}` on its own cache line. A waiter
-increments `waiters`, issues a `seq_cst` fence, reads `generation`, re-checks the queue,
-then calls `FUTEX_WAIT` on `generation`. The publisher issues a `seq_cst` fence after
-its enqueues and touches only queues whose `waiters` is non-zero: it bumps `generation`
-and wakes all waiters of a private queue or one waiter of a group queue. The two fences
-ensure that either the waiter sees the message or the publisher sees the waiter.
+Each queue has a `WakeWord {generation, waiters}` on its own cache line, and each
+consumer group has a second `WakeWord` (`group.space`) for `Overflow::kBlock`
+publishers waiting for room. All three wake paths rely on the Dekker StoreLoad
+pattern between a waiter's `waiters.fetch_add(1, seq_cst)` + `seq_cst` fence +
+state re-check and a waker's state publication + `seq_cst` fence + relaxed
+`waiters.load()` + `generation.fetch_add(1, release)` + `futex_wake`.
+
+### Memory-order correctness
+
+1. **Reader waiters (`wait_take()` and `WaitSet`)**:
+   - *Waiter*: stores `waiters.fetch_add(1, seq_cst)`, issues
+     `atomic_thread_fence(seq_cst)`, loads `generation` (`acquire`), re-checks
+     `running_` and `take()` (queue cell sequence / head), and only then calls
+     `FUTEX_WAIT(&generation, expected)` (or `futex_waitv` in `WaitSet`).
+   - *Normal publisher waker*: commits the queue cell(s), issues
+     `atomic_thread_fence(seq_cst)`, and loads `q.wake.waiters` (`relaxed`). If
+     non-zero, it increments `q.wake.generation` (`release`) and calls
+     `futex_wake`.
+   - *No lost wake*: the two `seq_cst` fences are totally ordered. If the
+     publisher's fence precedes the waiter's fence, the cell commit is visible to
+     the waiter's re-check in `take()` and the waiter does not sleep. Otherwise
+     the waiter's `waiters.fetch_add(1)` precedes the publisher's load, so the
+     publisher observes `waiters != 0` and bumps `generation`, causing
+     `FUTEX_WAIT` to either return `EAGAIN` or be woken.
+
+2. **`Overflow::kBlock` publisher waiters (`deliver_blocking()` and standalone `wake_space()`)**:
+   - *Waiter*: in `deliver_blocking()`, increments `group.space.waiters`
+     (`seq_cst`), issues `atomic_thread_fence(seq_cst)`, loads
+     `group.space.generation` (`acquire`), re-attempts `deliver()` and checks
+     `same_incarnation(group, seen)`, and sleeps in `FUTEX_WAIT` only if the
+     queue is still full and the incarnation is still alive.
+   - *Standalone waker (`wake_space()`)*: called on its own when `take()` frees
+     a group queue cell or when a group close ends an incarnation. `wake_space()`
+     retains its own `atomic_thread_fence(seq_cst)` before calling
+     `wake_space_relaxed()`, which loads `group.space.waiters` (`relaxed`) and
+     bumps `generation` + `futex_wake` if non-zero.
+   - *No lost wake*: by the same total order of `seq_cst` fences, either the
+     freed cell / ended incarnation is visible to `deliver_blocking()`'s re-check,
+     or `wake_space()` observes `waiters != 0` and wakes the publisher.
+
+3. **Abnormal-recovery compensating wake (`wake_after_recovery()`)**:
+   - *Scope*: every return path of `recover()` and `collect_garbage()` calls
+     `wake_after_recovery()`, which checks every group's reader queue, every
+     group's `space` word, and every non-free private subscriber's reader queue
+     (up to `2 * kMaxGroups + kMaxSubscribers` wake words).
+   - *Single `seq_cst` fence*: `wake_after_recovery()` issues **one**
+     `atomic_thread_fence(seq_cst)` at entry, after all recovery/reclaim state
+     changes have completed and before the first `waiters` load, and then calls
+     `wake_readers_relaxed()` / `wake_space_relaxed()` for each target.
+   - *Why one fence is sufficient*: in C++11's memory model, a single `seq_cst`
+     fence `F_waker` at the start of `wake_after_recovery()` precedes every
+     subsequent `waiters.load(relaxed)` in program order and follows every
+     preceding state modification in program order. For any individual waiter
+     `W_i` with its own `seq_cst` fence `F_waiter`, either `F_waker` precedes
+     `F_waiter` in the global `seq_cst` total order (so the atomic state
+     each waiter re-checks is visible to `W_i`) or `F_waiter` precedes `F_waker`
+     (so `W_i`'s `waiters.fetch_add(1)` is visible to `wake_after_recovery()`'s
+     relaxed load of `W_i`'s wake word). Issuing an additional `seq_cst` fence
+     before each subsequent wake word would not strengthen this ordering.
+   - *Why it cannot be weakened*: `acquire`/`release` does not enforce StoreLoad
+     ordering between a store to queue/lifecycle state and a load of an unrelated
+     `waiters` atomic; weakening the fence would permit both sides to miss each
+     other and lose a wake-up. Waiter registration, condition re-check,
+     `generation`, futex, and lifecycle protocols are unchanged.
 
 `WaitSet` registers on several `WakeWord`s at once and sleeps in `futex_waitv`
 (Linux 5.16+) with an absolute `CLOCK_MONOTONIC` deadline.

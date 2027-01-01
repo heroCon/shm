@@ -2714,8 +2714,8 @@ class Topic {
       // W3 + W4: recover_locked() wakes waiters on every return path, so a
       // collect that runs no recovery must do the same itself. An earlier
       // recoverer may have cleared repair_pending and died before waking. The
-      // wake_after_recovery() call starts with a seq_cst fence, so this is
-      // not only relaxed loads.
+      // wake_after_recovery() call starts with a single seq_cst fence and
+      // then reads every wake word with relaxed loads.
       wake_after_recovery();
     }
     if (report) *report = rep;
@@ -2763,9 +2763,9 @@ class Topic {
   Status recover_locked(RecoveryReport* report, uint64_t wait_ns = kReclaimWaitNs) {
     const Status status = recover_locked_body(report, wait_ns);
     // W3 + W4: every return path compensates for a repairer that died after
-    // modifying shared state and before waking waiters. Each wake takes a
-    // seq_cst fence and then reads its wake word with a relaxed load; without
-    // waiters it makes no system call.
+    // modifying shared state and before waking waiters. wake_after_recovery()
+    // takes one seq_cst fence and then reads each wake word with a relaxed
+    // load; without waiters it makes no system call.
     wake_after_recovery();
     return status;
   }
@@ -3355,32 +3355,48 @@ class Topic {
 
   void wake_space(uint32_t g) { wake_space(group(g)); }
   void wake_space(GroupRecord& rec) {
-    detail::WakeWord& w = rec.space;
-    // Pairs with the fence in deliver_blocking().
+    // Pairs with the fence in deliver_blocking(). Callers that wake several
+    // words in a row use wake_space_relaxed() under one fence of their own;
+    // this entry point keeps its fence because take() and the publisher call
+    // it on its own.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    wake_space_relaxed(rec);
+  }
+
+  // Requires a seq_cst fence by the caller after every state change this wake
+  // must order and before the first wake word is read.
+  void wake_space_relaxed(GroupRecord& rec) {
+    detail::WakeWord& w = rec.space;
     if (w.waiters.load(std::memory_order_relaxed) == 0) return;
     w.generation.fetch_add(1, std::memory_order_release);
     detail::futex_wake(&w.generation, INT_MAX);
   }
 
-  void wake_readers(Queue& q) {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    Publisher::wake(q.wake, INT_MAX);
-  }
+  // Same requirement as wake_space_relaxed().
+  void wake_readers_relaxed(Queue& q) { Publisher::wake(q.wake, INT_MAX); }
 
   // W3 + W4: every recovery return wakes all readers and space waiters
-  // unconditionally. Each wake (readers and space waiters) takes a seq_cst
-  // fence that orders all state changes before its wake word read; without
-  // waiters the reads themselves are relaxed.
+  // unconditionally. ONE seq_cst fence at the start orders every state
+  // change made before this call against every wake word read below; the
+  // reads themselves are relaxed, and without waiters no system call is made.
+  //
+  // The fence is required, and it may not be weakened to acquire/release:
+  // waiters do `waiters.fetch_add` -> seq_cst fence -> recheck (see
+  // deliver_blocking() and wait_take()). The two fences are totally ordered,
+  // so either the waker's changes precede the waiter's recheck and the waiter
+  // sees them, or the waiter's increment precedes the waker's read and the
+  // waker sees `waiters != 0`. That is the Dekker pattern, which needs
+  // StoreLoad ordering. One fence per wake word would add no guarantee.
   void wake_after_recovery() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     for (uint32_t g = 1; g <= kMaxGroups; ++g) {
-      wake_readers(group(g).queue);
-      wake_space(g);
+      wake_readers_relaxed(group(g).queue);
+      wake_space_relaxed(group(g));
     }
     for (uint32_t j = kMaxPublishers; j < kSlots; ++j) {
       if (detail::lifecycle_state(slot(j).lifecycle.load(std::memory_order_acquire)) !=
           detail::kSlotFree) {
-        wake_readers(slot(j).queue);
+        wake_readers_relaxed(slot(j).queue);
       }
     }
   }

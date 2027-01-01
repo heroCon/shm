@@ -53,6 +53,15 @@ every process and rebuild the region when moving to layout 12.
 - A layout version mismatch names both versions
   (`shared-memory layout version mismatch: region 11, this build 12`), including
   when the region size differs.
+- `wake_after_recovery()` (called on every return path of `recover()` and
+  `collect_garbage()`) now issues a single `seq_cst` fence at entry followed by
+  relaxed wake-word checks across all group queues, group space words, and active
+  private queues, reducing the per-call fence count from one per wake word to 1.
+  Standalone `wake_space()` retains its own `seq_cst` fence; waiter registration,
+  condition re-check, `generation`, futex, lifecycle, layout, protocol, and
+  `config_hash` are unchanged. Formal performance acceptance is pending
+  calibrated bare-metal runs (shared-VM diagnostic runs were marked `INVALID`
+  due to A/A noise > 2%).
 
 ### Fixed
 
