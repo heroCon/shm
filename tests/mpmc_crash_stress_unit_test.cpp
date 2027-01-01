@@ -870,9 +870,8 @@ struct ScopedRawRegion {
     uint32_t n = 0;
     const uint32_t rows = Config::kMaxSubscribers * shm_pubsub::detail::loan_entries<Config>();
     for (uint32_t k = 0; k < rows; ++k) {
-      if (shm_pubsub::detail::pending_phase(
-              region_->pending.state[k].load(std::memory_order_acquire)) !=
-          shm_pubsub::detail::kPendingEmpty) {
+      if (shm_pubsub::detail::pending_phase(region_->pending.state[k].load(
+              std::memory_order_acquire)) != shm_pubsub::detail::kPendingEmpty) {
         ++n;
       }
     }
