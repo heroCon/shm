@@ -1,6 +1,9 @@
 // Deterministic unit and negative-verification tests for the PR-0.8 MPMC
 // continuous-fault stress test ledger, verifier, CLI, and sync helpers.
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -840,6 +843,189 @@ void test_p3_1_require_all_is_strict() {
   EXPECT_TRUE(missing_kill_points(l.get(), 0, mandatory_kill_points()) == std::vector<int>(1, 5));
 }
 
+struct ScopedRawRegion {
+  using Config = shm_pubsub::DefaultConfig;
+  using Region = shm_pubsub::detail::Region<Config>;
+
+  explicit ScopedRawRegion(const std::string& name)
+      : size_(shm_pubsub::detail::region_size<Config>()) {
+    const int fd = shm_open(name.c_str(), O_RDONLY, 0);
+    if (fd < 0) throw std::runtime_error("shm_open failed");
+    void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
+    region_ = static_cast<const Region*>(p);
+  }
+  ~ScopedRawRegion() {
+    if (region_ != nullptr) munmap(const_cast<Region*>(region_), size_);
+  }
+  const Region& region() const { return *region_; }
+  uint64_t group_size(uint32_t g) const {
+    const auto& q = region_->groups[g].queue;
+    const uint64_t d = q.dequeue_pos.load(std::memory_order_acquire);
+    const uint64_t e = q.enqueue_pos.load(std::memory_order_acquire);
+    return e > d ? e - d : 0;
+  }
+  uint32_t occupied_rows() const {
+    uint32_t n = 0;
+    const uint32_t rows = Config::kMaxSubscribers * shm_pubsub::detail::loan_entries<Config>();
+    for (uint32_t k = 0; k < rows; ++k) {
+      if (shm_pubsub::detail::pending_phase(region_->pending.state[k].load(
+              std::memory_order_acquire)) != shm_pubsub::detail::kPendingEmpty) {
+        ++n;
+      }
+    }
+    return n;
+  }
+  const Region* region_ = nullptr;
+  size_t size_ = 0;
+};
+
+// Spawn a child that joins durable group 1, takes one message and holds the
+// loan without releasing it, then SIGKILL it once it signals ready.
+void spawn_and_kill_durable_holder(const std::string& shm_name, uint32_t group_id) {
+  int pipefd[2] = {-1, -1};
+  EXPECT_TRUE(pipe(pipefd) == 0);
+  const pid_t pid = fork();
+  EXPECT_TRUE(pid >= 0);
+  if (pid == 0) {
+    close(pipefd[0]);
+    try {
+      using Topic = shm_pubsub::Topic<shm_pubsub::DefaultConfig>;
+      Topic topic(shm_name);
+      shm_pubsub::SubscriberOptions so;
+      so.group = group_id;
+      so.durable = true;
+      so.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+      Topic::Subscriber sub(topic, so);
+      char ready = 'R';
+      if (write(pipefd[1], &ready, 1) != 1) _exit(2);
+      Topic::ReadLoan loan;
+      bool got = false;
+      for (int tries = 0; tries < 200; ++tries) {
+        if (sub.wait_take(loan, std::chrono::milliseconds(50)) == Status::kOk) {
+          got = true;
+          break;
+        }
+      }
+      if (!got) _exit(5);
+      char held = 'H';
+      if (write(pipefd[1], &held, 1) != 1) _exit(3);
+      for (;;) pause();
+    } catch (...) {
+      _exit(4);
+    }
+  }
+  close(pipefd[1]);
+  char ch = 0;
+  EXPECT_TRUE(read(pipefd[0], &ch, 1) == 1 && ch == 'R');
+  {
+    using Topic = shm_pubsub::Topic<shm_pubsub::DefaultConfig>;
+    Topic topic(shm_name);
+    Topic::Publisher pub(topic);
+    Topic::WriteLoan loan;
+    EXPECT_TRUE(pub.loan(16, loan) == Status::kOk);
+    std::memset(loan.data(), 0x5a, 16);
+    EXPECT_TRUE(pub.publish(std::move(loan)).status == Status::kOk);
+  }
+  EXPECT_TRUE(read(pipefd[0], &ch, 1) == 1 && ch == 'H');
+  close(pipefd[0]);
+  EXPECT_TRUE(::kill(pid, SIGKILL) == 0);
+  int status = 0;
+  EXPECT_TRUE(waitpid(pid, &status, 0) == pid);
+  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+// Regression test for the nightly ASan/UBSan drain failure:
+// When a durable-group subscriber dies holding a loan, the group queue is empty
+// and occupied_rows() is 0, yet the dead slot still holds a block reference.
+// Reclaiming only after all live subscribers exit leaves the redelivered block
+// queued in the memberless durable group (255/256 free blocks, queue_refs=1).
+void test_durable_reclaim_after_exit_leaves_queued_block() {
+  using Config = shm_pubsub::DefaultConfig;
+  using Topic = shm_pubsub::Topic<Config>;
+  const std::string name =
+      "/shm_pubsub_unit_drain_neg_" + std::to_string(static_cast<long>(getpid()));
+  shm_unlink(name.c_str());
+  {
+    Topic topic(name);
+    ScopedRawRegion raw(name);
+    spawn_and_kill_durable_holder(name, 1);
+
+    // Queue is empty and no pending rows exist, but the dead holder still pins
+    // a block: all_blocks_unreferenced() must reject this state.
+    EXPECT_TRUE(raw.group_size(1) == 0);
+    EXPECT_TRUE(raw.occupied_rows() == 0);
+    EXPECT_FALSE(all_blocks_unreferenced(raw.region()));
+
+    // With no live durable member left, collect_garbage()/recover() rightly
+    // redelivers the dead holder's loan into G1, leaving depth=1 and 255/256 free.
+    EXPECT_TRUE(topic.collect_garbage());
+    EXPECT_TRUE(topic.recover() == Status::kOk);
+    EXPECT_TRUE(raw.group_size(1) == 1);
+    EXPECT_FALSE(all_blocks_unreferenced(raw.region()));
+    const FreeListAudit audit = audit_free_list(raw.region().free_list, Config::kBlockCount);
+    EXPECT_TRUE(audit.terminated);
+    EXPECT_TRUE(audit.entries == Config::kBlockCount - 1);
+  }
+  shm_unlink(name.c_str());
+}
+
+// Positive regression test: waiting for all_blocks_unreferenced() while a live
+// durable subscriber remains lets maintenance reclaim the dead slot, redeliver
+// the loan, and lets the live subscriber drain it before exiting so converge()
+// recovers all 256/256 blocks cleanly.
+void test_durable_drain_waits_for_dead_holder_reclaim() {
+  using Config = shm_pubsub::DefaultConfig;
+  using Topic = shm_pubsub::Topic<Config>;
+  const std::string name =
+      "/shm_pubsub_unit_drain_pos_" + std::to_string(static_cast<long>(getpid()));
+  shm_unlink(name.c_str());
+  {
+    Topic topic(name);
+    ScopedRawRegion raw(name);
+
+    // Keep a live durable member in G1 (like the stress test's protected member).
+    shm_pubsub::SubscriberOptions so;
+    so.group = 1;
+    so.durable = true;
+    so.delivery = shm_pubsub::Delivery::kAtLeastOnce;
+    std::unique_ptr<Topic::Subscriber> live_sub(new Topic::Subscriber(topic, so));
+
+    spawn_and_kill_durable_holder(name, 1);
+
+    // Before reclamation: queue is empty, occupied_rows is 0, but block is still held.
+    EXPECT_TRUE(raw.group_size(1) == 0);
+    EXPECT_TRUE(raw.occupied_rows() == 0);
+    EXPECT_FALSE(all_blocks_unreferenced(raw.region()));
+
+    // Maintenance reclaims the dead slot and redelivers into G1 while live_sub is alive.
+    EXPECT_TRUE(topic.collect_garbage());
+    EXPECT_TRUE(raw.group_size(1) == 1);
+    EXPECT_FALSE(all_blocks_unreferenced(raw.region()));
+
+    // Live member drains the redelivered message and releases its loan.
+    {
+      Topic::ReadLoan loan;
+      EXPECT_TRUE(live_sub->take(loan) == Status::kOk);
+      EXPECT_FALSE(all_blocks_unreferenced(raw.region()));
+    }
+    EXPECT_TRUE(raw.group_size(1) == 0);
+    EXPECT_TRUE(raw.occupied_rows() == 0);
+    EXPECT_TRUE(all_blocks_unreferenced(raw.region()));
+
+    // Now the live member may unsubscribe and converge() recovers 256/256 blocks.
+    live_sub.reset();
+    EXPECT_TRUE(topic.recover() == Status::kOk);
+    EXPECT_TRUE(raw.group_size(1) == 0);
+    EXPECT_TRUE(all_blocks_unreferenced(raw.region()));
+    const FreeListAudit audit = audit_free_list(raw.region().free_list, Config::kBlockCount);
+    EXPECT_TRUE(audit.terminated);
+    EXPECT_TRUE(audit.entries == Config::kBlockCount);
+  }
+  shm_unlink(name.c_str());
+}
+
 void test_ci_targets_cover_all_points() {
   std::vector<int> seen(kKillPointCount, 0);
   for (uint64_t run = 0; run < 4; ++run) {
@@ -886,12 +1072,14 @@ int main() {
   test_p3_4_cli_run_number_and_replay();
   test_p3_4_replay_round_trip_and_bad_numbers();
   test_p3_4_invalid_env_run_number();
+  test_durable_reclaim_after_exit_leaves_queued_block();
+  test_durable_drain_waits_for_dead_holder_reclaim();
   test_ci_targets_cover_all_points();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "mpmc_crash_stress_unit_test: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("mpmc_crash_stress_unit_test: all 27 deterministic/negative tests passed\n");
+  std::printf("mpmc_crash_stress_unit_test: all 29 deterministic/negative tests passed\n");
   return 0;
 }
